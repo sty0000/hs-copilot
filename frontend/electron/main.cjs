@@ -2,7 +2,7 @@ const { app, BrowserWindow, globalShortcut, ipcMain } = require('electron')
 const { spawn } = require('child_process')
 const fs = require('fs')
 const path = require('path')
-const { getRuntimeDirectories } = require('./runtime-paths.cjs')
+const { getPythonExecutable, getRuntimeDirectories } = require('./runtime-paths.cjs')
 
 let overlay
 let dashboard
@@ -36,7 +36,7 @@ function startBackend() {
   if (backendProcess && backendProcess.exitCode === null) return
 
   const root = resourceRoot()
-  const python = path.join(root, '.venv', 'Scripts', 'python.exe')
+  const python = getPythonExecutable({ isPackaged: app.isPackaged, resourceRoot: root })
   const backendDirectory = path.join(root, 'backend')
   const backendLogDirectory = logDirectory()
   fs.mkdirSync(backendLogDirectory, { recursive: true })

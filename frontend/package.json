@@ -51,8 +51,14 @@
         ]
       },
       {
-        "from": "../.venv",
-        "to": ".venv"
+        "from": "../runtime/python-embed",
+        "to": "python",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!Lib/site-packages/bin/**"
+        ]
       },
       {
         "from": "../resources",

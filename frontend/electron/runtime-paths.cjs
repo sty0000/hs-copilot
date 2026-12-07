@@ -1,5 +1,11 @@
 const path = require('path')
 
+function getPythonExecutable({ isPackaged, resourceRoot }) {
+  return isPackaged
+    ? path.join(resourceRoot, 'python', 'python.exe')
+    : path.join(resourceRoot, '.venv', 'Scripts', 'python.exe')
+}
+
 function getRuntimeDirectories({ isPackaged, userDataPath, projectRoot }) {
   if (isPackaged) {
     return {
@@ -14,4 +20,4 @@ function getRuntimeDirectories({ isPackaged, userDataPath, projectRoot }) {
   }
 }
 
-module.exports = { getRuntimeDirectories }
+module.exports = { getPythonExecutable, getRuntimeDirectories }
