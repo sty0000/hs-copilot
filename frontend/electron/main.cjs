@@ -26,10 +26,23 @@ function logDirectory() {
   return runtimeDirectories().logs
 }
 
+function rotateLog(logPath, maxBytes = 5 * 1024 * 1024) {
+  try {
+    if (!fs.existsSync(logPath) || fs.statSync(logPath).size < maxBytes) return
+    const rotatedPath = `${logPath}.1`
+    if (fs.existsSync(rotatedPath)) fs.unlinkSync(rotatedPath)
+    fs.renameSync(logPath, rotatedPath)
+  } catch (error) {
+    console.error(`日志轮转失败：${error.message}`)
+  }
+}
+
 function log(message) {
   const directory = logDirectory()
   fs.mkdirSync(directory, { recursive: true })
-  fs.appendFileSync(path.join(directory, 'electron.log'), `[${new Date().toISOString()}] ${message}\n`)
+  const logPath = path.join(directory, 'electron.log')
+  rotateLog(logPath)
+  fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${message}\n`)
 }
 
 function startBackend() {
@@ -50,7 +63,9 @@ function startBackend() {
     return
   }
 
-  const logFd = fs.openSync(path.join(backendLogDirectory, 'backend.log'), 'a')
+  const backendLogPath = path.join(backendLogDirectory, 'backend.log')
+  rotateLog(backendLogPath)
+  const logFd = fs.openSync(backendLogPath, 'a')
   const dataDirectory = runtimeDirectories().data
   fs.mkdirSync(dataDirectory, { recursive: true })
   backendProcess = spawn(python, ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8765'], {
@@ -93,7 +108,7 @@ function createOverlay() {
     alwaysOnTop: true,
     resizable: false,
     show: false,
-    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true },
+    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true },
   })
   setOverlayInteraction(true)
   void overlay.loadURL(appUrl('overlay'))
@@ -117,7 +132,7 @@ function createWindows() {
     width: 1280,
     height: 820,
     show: true,
-    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true },
+    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true },
   })
   void dashboard.loadURL(appUrl('dashboard'))
   dashboard.on('closed', () => {

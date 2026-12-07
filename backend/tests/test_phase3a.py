@@ -140,9 +140,10 @@ def test_aoe_reduces_surviving_minion_health_and_single_removal_is_targeted():
     assert [card.card_id for card in after_removal.opponent_board] == ["second"]
 
 
-def test_llama_local_registration_enables_explicit_disabled_thinking(monkeypatch):
+def test_llama_local_registration_enables_explicit_disabled_thinking(monkeypatch, tmp_path):
     from app import main
 
+    monkeypatch.setattr(main, "DATABASE_PATH", tmp_path / "llama-registration.db")
     async def fake_start():
         return {"running": True, "base_url": "http://127.0.0.1:8080"}
 

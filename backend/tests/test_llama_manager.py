@@ -3,7 +3,16 @@ from pathlib import Path
 
 import pytest
 
-from app.llm.llama_manager import LlamaServerConfig, LlamaServerManager
+from app.llm.llama_manager import LlamaServerConfig, LlamaServerManager, PROJECT_ROOT, get_runtime_dir
+
+
+def test_runtime_dir_uses_configured_data_directory_and_falls_back_to_project_root(monkeypatch, tmp_path: Path):
+    data_dir = tmp_path / "user-data"
+    monkeypatch.setenv("HS_COPILOT_DATA_DIR", str(data_dir))
+    assert get_runtime_dir() == data_dir / "runtime"
+
+    monkeypatch.delenv("HS_COPILOT_DATA_DIR")
+    assert get_runtime_dir() == PROJECT_ROOT / "runtime"
 
 
 def test_config_rejects_non_loopback_host(tmp_path: Path):

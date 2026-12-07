@@ -25,6 +25,7 @@ def test_three_roi_phash_and_sqlite_fuzzy_search(monkeypatch, tmp_path):
 
 
 def test_arena_api_requires_exact_roi_contract(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "DATABASE_PATH", tmp_path / "arena-api.db")
     with TestClient(main.app) as client:
         invalid = client.post("/api/arena/identify", json={"image": "not-an-image"})
         assert invalid.status_code == 422

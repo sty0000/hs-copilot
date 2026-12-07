@@ -4,6 +4,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 *.log
+*.log.*
 *.db
 *.sqlite
 *.sqlite3
@@ -17,6 +18,17 @@ frontend/node_modules/
 frontend/tsconfig.tsbuildinfo
 node_modules/
 runtime/
+models/
+dist-electron/
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.onnx
+*.exe
+*.zip
+*.key
+*.pem
 .agent_tmp/
 .claude/
 claude_tmp/
@@ -25,3 +37,5 @@ claude_tmp/
 .env.*
 data/*.db
 diagnostic-llama-server.log
+CLAUDE.md
+CLAUDE.local.md
