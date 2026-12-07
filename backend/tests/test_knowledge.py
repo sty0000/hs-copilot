@@ -1,6 +1,14 @@
 from app.knowledge import KnowledgeStore
 
 
+def test_file_store_uses_wal_and_busy_timeout(tmp_path):
+    store = KnowledgeStore(tmp_path / "knowledge.db")
+
+    assert store.connection.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    assert store.connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+
 def test_fts_and_override_injection():
     store = KnowledgeStore()
     store.seed([{"id": "A", "name": "测试牌", "text": "嘲讽", "cost": 2}], {"快攻": {"signature": ["A"]}}, [{"card_ids": ["A"], "keywords": [], "text": "机制覆盖", "status": "active"}])

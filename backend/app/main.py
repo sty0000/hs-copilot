@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, monte_carlo_outs, plan_routes
 from app.knowledge import DATABASE_PATH, KnowledgeStore, ensure_data_dir, get_database_path
+from app.knowledge.secrets import SecretEncryptionError
 from app.knowledge.paths import TEMPLATE_DATABASE_PATH
 from app.llm import AsyncDAG, DAGNode, LLMEndpoint, LLMRequest, LLMRouter, schedule_game_over_review
 from app.llm.llama_manager import LlamaServerManager
@@ -154,8 +155,11 @@ def route_to_dict(route: Any) -> dict[str, Any]:
 @app.post("/api/llm/endpoints")
 async def add_endpoint(request: EndpointRequest) -> dict[str, Any]:
     endpoint = LLMEndpoint(request.name, request.base_url, request.model, request.enabled, request.api_key_env, request.supports_thinking, request.api_key or None)
+    try:
+        _require_store().save_llm_endpoint(endpoint)
+    except SecretEncryptionError as exc:
+        raise HTTPException(status_code=503, detail="无法安全保存 API key") from exc
     router.register(endpoint)
-    _require_store().save_llm_endpoint(endpoint)
     return {"endpoints": [item.public_dict() for item in router.endpoints.values()]}
 
 

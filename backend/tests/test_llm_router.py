@@ -150,6 +150,21 @@ def test_endpoints_api_masks_saved_api_key(monkeypatch, tmp_path):
         assert "secret-key" not in str(item)
 
 
+def test_endpoint_registration_stops_when_dpapi_persistence_fails(monkeypatch, tmp_path):
+    from app import main
+    from app.knowledge.secrets import SecretEncryptionError
+
+    monkeypatch.setattr(main, "DATABASE_PATH", tmp_path / "llm.db")
+    monkeypatch.setattr(main, "router", LLMRouter())
+    monkeypatch.setattr("app.knowledge.engine.encrypt_secret", lambda value: (_ for _ in ()).throw(SecretEncryptionError("DPAPI unavailable")))
+    monkeypatch.setattr("app.knowledge.engine.sys.platform", "win32")
+    with TestClient(main.app) as client:
+        response = client.post("/api/llm/endpoints", json={"name": "cloud-failure", "base_url": "mock://cloud", "model": "mock", "api_key": "secret-key"})
+
+    assert response.status_code == 503
+    assert "cloud-failure" not in main.router.endpoints
+
+
 def test_llm_endpoints_and_binding_survive_fastapi_restart(monkeypatch, tmp_path):
     from app import main
 

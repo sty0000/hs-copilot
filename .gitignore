@@ -38,4 +38,5 @@ claude_tmp/
 data/*.db
 diagnostic-llama-server.log
 CLAUDE.md
+CLAUDE.local
 CLAUDE.local.md

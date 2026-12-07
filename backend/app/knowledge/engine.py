@@ -4,8 +4,11 @@ import hashlib
 import json
 import re
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any, Iterable
+
+from .secrets import SecretEncryptionError, decrypt_secret, encrypt_secret
 
 
 PERMANENT_RULES = (
@@ -46,8 +49,11 @@ DEFAULT_ARENA_TIER_SCORES = {
 
 class KnowledgeStore:
     def __init__(self, path: str | Path = ":memory:") -> None:
-        self.connection = sqlite3.connect(path)
+        self.connection = sqlite3.connect(path, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
+        self.connection.execute("PRAGMA busy_timeout = 5000")
+        if str(path) != ":memory:":
+            self.connection.execute("PRAGMA journal_mode = WAL")
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.executescript("""
         CREATE TABLE IF NOT EXISTS cards(
@@ -226,12 +232,28 @@ class KnowledgeStore:
                 enabled=excluded.enabled, api_key_env=excluded.api_key_env,
                 api_key=COALESCE(excluded.api_key, llm_endpoints.api_key),
                 supports_thinking=excluded.supports_thinking""",
-            (endpoint.name, endpoint.base_url, endpoint.model, int(endpoint.enabled), endpoint.api_key_env, endpoint.api_key, int(endpoint.supports_thinking)),
+            (endpoint.name, endpoint.base_url, endpoint.model, int(endpoint.enabled), endpoint.api_key_env, encrypt_secret(endpoint.api_key), int(endpoint.supports_thinking)),
         )
         self.connection.commit()
 
     def load_llm_endpoints(self) -> list[dict[str, Any]]:
-        return [dict(row) for row in self.connection.execute("SELECT * FROM llm_endpoints ORDER BY name")]
+        endpoints = [dict(row) for row in self.connection.execute("SELECT * FROM llm_endpoints ORDER BY name")]
+        migrations: list[tuple[str, str]] = []
+        for endpoint in endpoints:
+            stored_key = endpoint["api_key"]
+            decrypted_key = decrypt_secret(stored_key)
+            endpoint["api_key"] = decrypted_key
+            if stored_key and not stored_key.startswith("dpapi:") and sys.platform == "win32":
+                try:
+                    encrypted_key = encrypt_secret(stored_key)
+                except SecretEncryptionError:
+                    continue
+                if encrypted_key:
+                    migrations.append((encrypted_key, endpoint["name"]))
+        if migrations:
+            self.connection.executemany("UPDATE llm_endpoints SET api_key = ? WHERE name = ?", migrations)
+            self.connection.commit()
+        return endpoints
 
     def delete_llm_endpoint(self, name: str) -> bool:
         cursor = self.connection.execute("DELETE FROM llm_endpoints WHERE name = ?", (name,))

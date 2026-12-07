@@ -22,16 +22,16 @@ try:
     table_exists = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'llm_endpoints'"
     ).fetchone()
-    has_plaintext_key = table_exists and connection.execute(
+    has_stored_key = table_exists and connection.execute(
         "SELECT 1 FROM llm_endpoints WHERE api_key IS NOT NULL AND trim(api_key) <> '' LIMIT 1"
     ).fetchone()
 finally:
     connection.close()
-raise SystemExit(1 if has_plaintext_key else 0)
+raise SystemExit(1 if has_stored_key else 0)
 '@
   & $EmbedPython -c $ApiKeyCheck $DatabasePath
   if ($LASTEXITCODE -ne 0) {
-    throw '检测到 backend/data/hs-copilot.db 的 llm_endpoints 含非空明文 api_key，已中止打包。'
+    throw '检测到 backend/data/hs-copilot.db 的 llm_endpoints 含非空 api_key（明文或本机加密凭据），已中止打包。'
   }
 }
 
