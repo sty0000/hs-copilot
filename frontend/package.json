@@ -12,21 +12,21 @@
     "package:win": "electron-builder --win portable"
   },
   "dependencies": {
-    "@vitejs/plugin-react": "latest",
-    "framer-motion": "latest",
-    "lucide-react": "latest",
-    "react": "latest",
-    "react-dom": "latest",
-    "tailwindcss": "latest",
-    "vite": "latest"
+    "@vitejs/plugin-react": "^6.3.1",
+    "framer-motion": "^15.0.1",
+    "lucide-react": "^1.87.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwindcss": "^4.3.5",
+    "vite": "^8.4.1"
   },
   "devDependencies": {
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "electron": "latest",
-    "electron-builder": "^26.0.12",
-    "typescript": "latest",
-    "vitest": "latest"
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   },
   "build": {
     "appId": "com.hscopilot.desktop",
@@ -47,7 +47,12 @@
         "filter": [
           "**/*",
           "!**/__pycache__/**",
-          "!**/*.pyc"
+          "!**/*.pyc",
+          "!tests/**",
+          "!.pytest_cache/**",
+          "!data/cards_zhCN.json",
+          "!data/*.sqlite*",
+          "!requirements-dev.txt"
         ]
       },
       {

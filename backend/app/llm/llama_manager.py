@@ -13,7 +13,6 @@ from typing import Any
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-RUNTIME_DIR = PROJECT_ROOT / "runtime"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
 DEFAULT_ALIAS = "qwen-local"
@@ -71,17 +70,26 @@ class LlamaServerConfig:
         ]
 
 
+def get_runtime_dir() -> Path:
+    configured_data_dir = os.environ.get("HS_COPILOT_DATA_DIR")
+    if configured_data_dir:
+        return Path(configured_data_dir) / "runtime"
+    return PROJECT_ROOT / "runtime"
+
+
 def _default_executable() -> Path:
-    cuda_135 = RUNTIME_DIR / "llama-cpp" / "b13004" / "llama-server.exe"
+    runtime_dir = get_runtime_dir()
+    cuda_135 = runtime_dir / "llama-cpp" / "b13004" / "llama-server.exe"
     if cuda_135.is_file():
         return cuda_135
-    candidates = sorted((RUNTIME_DIR / "llama-cpp").glob("**/llama-server.exe"), reverse=True)
-    return candidates[0] if candidates else RUNTIME_DIR / "llama-cpp" / "llama-server.exe"
+    candidates = sorted((runtime_dir / "llama-cpp").glob("**/llama-server.exe"), reverse=True)
+    return candidates[0] if candidates else runtime_dir / "llama-cpp" / "llama-server.exe"
 
 
 def _default_model() -> Path:
-    candidates = sorted((RUNTIME_DIR / "models").glob("*Q4_K_M*.gguf"))
-    return candidates[0] if candidates else RUNTIME_DIR / "models" / "Qwen3.5-9B-Q4_K_M.gguf"
+    runtime_dir = get_runtime_dir()
+    candidates = sorted((runtime_dir / "models").glob("*Q4_K_M*.gguf"))
+    return candidates[0] if candidates else runtime_dir / "models" / "Qwen3.5-9B-Q4_K_M.gguf"
 
 
 def _port_is_available(host: str, port: int) -> bool:
