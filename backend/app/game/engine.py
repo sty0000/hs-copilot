@@ -1,0 +1,648 @@
+from __future__ import annotations
+
+import json
+import math
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any, Iterable
+
+
+KEYWORD_ALIASES = {
+    "嘲讽": "Taunt", "圣盾": "Divine Shield", "突袭": "Rush", "冲锋": "Charge",
+    "吸血": "Lifesteal", "剧毒": "Poisonous", "复生": "Reborn", "风怒": "Windfury",
+    "法术伤害": "Spell Damage",
+}
+KEYWORDS = set(KEYWORD_ALIASES.values())
+EFFECTS = {"direct_damage", "aoe", "draw", "heal", "single_removal", "buff"}
+
+
+@dataclass(slots=True)
+class Card:
+    card_id: str
+    name: str
+    cost: int = 0
+    attack: int = 0
+    health: int = 0
+    tags: set[str] = field(default_factory=set)
+    effects: set[str] = field(default_factory=set)
+    card_class: str = "NEUTRAL"
+    damage: int = 0
+    spell_damage: int = 0
+    can_attack: bool = True
+    attacks_remaining: int = 1
+
+    @property
+    def taunt(self) -> bool:
+        return "Taunt" in self.tags
+
+
+@dataclass(slots=True)
+class GameState:
+    turn: int = 1
+    mana: int = 1
+    hero_health: int = 30
+    opponent_health: int = 30
+    hand: list[Card] = field(default_factory=list)
+    board: list[Card] = field(default_factory=list)
+    opponent_board: list[Card] = field(default_factory=list)
+    deck_size: int = 30
+    opponent_deck_size: int = 30
+    fatigue: int = 0
+    secrets: list[str] = field(default_factory=list)
+    my_hero_attack: int = 0
+    opponent_hero_attack: int = 0
+    current_player: str = "me"
+    match_id: str | None = None
+    game_over: bool = False
+    game_mode: str = "unknown"
+    ranked_deck_id: str | None = None
+    played_cards: list[str] = field(default_factory=list)
+
+    def copy(self) -> "GameState":
+        def clone_cards(cards: list[Card]) -> list[Card]:
+            return [Card(
+                card_id=card.card_id, name=card.name, cost=card.cost, attack=card.attack,
+                health=card.health, tags=set(card.tags), effects=set(card.effects),
+                card_class=card.card_class, damage=card.damage, spell_damage=card.spell_damage,
+                can_attack=card.can_attack, attacks_remaining=card.attacks_remaining,
+            ) for card in cards]
+
+        return GameState(
+            turn=self.turn, mana=self.mana, hero_health=self.hero_health,
+            opponent_health=self.opponent_health, hand=clone_cards(self.hand),
+            board=clone_cards(self.board), opponent_board=clone_cards(self.opponent_board),
+            deck_size=self.deck_size, opponent_deck_size=self.opponent_deck_size,
+            fatigue=self.fatigue, secrets=list(self.secrets), my_hero_attack=self.my_hero_attack,
+            opponent_hero_attack=self.opponent_hero_attack, current_player=self.current_player,
+            match_id=self.match_id, game_over=self.game_over, game_mode=self.game_mode,
+            ranked_deck_id=self.ranked_deck_id, played_cards=list(self.played_cards),
+        )
+
+
+@dataclass(slots=True)
+class Action:
+    kind: str
+    card_id: str | None = None
+    target: str | None = None
+    attack: int = 0
+    description: str = ""
+
+
+@dataclass(slots=True)
+class Route:
+    label: str
+    actions: list[Action]
+    score: float
+    lethal_probability: float = 0.0
+    die_next_turn_probability: float = 0.0
+    rationale: list[str] = field(default_factory=list)
+    sources: list[str] = field(default_factory=list)
+
+
+def card_from_json(data: dict[str, Any]) -> Card:
+    text = str(data.get("text", data.get("cardText", "")))
+    lower = text.lower()
+    tags = {keyword for keyword in KEYWORDS if keyword.lower() in lower or data.get(keyword)}
+    for chinese, english in KEYWORD_ALIASES.items():
+        if chinese in text:
+            tags.add(english)
+    effects: set[str] = set()
+    if any(term in lower for term in ("deal", "damage", "造成", "伤害")): effects.add("direct_damage")
+    if any(term in lower for term in ("all enemies", "all minions", "aoe", "所有敌方", "所有随从")): effects.add("aoe")
+    if any(term in lower for term in ("draw", "抽牌", "discover", "发现")): effects.add("draw")
+    if any(term in lower for term in ("restore", "heal", "health", "恢复", "治疗")): effects.add("heal")
+    if any(term in lower for term in ("destroy", "kill", "remove", "消灭", "摧毁")): effects.add("single_removal")
+    if any(term in lower for term in ("give", "buff", "+1/+1", "获得", "使其")): effects.add("buff")
+    damage = int(data.get("damage", 0) or _number_before_damage(text))
+    return Card(
+        card_id=str(data.get("card_id", data.get("id", data.get("cardId", "UNKNOWN")))),
+        name=str(data.get("name", "Unknown card")), cost=int(data.get("cost", 0) or 0),
+        attack=int(data.get("attack", 0) or 0), health=int(data.get("health", 0) or 0),
+        tags=tags, effects=effects,
+        card_class=str(data.get("cardClass", data.get("card_class", "NEUTRAL"))),
+        damage=damage, spell_damage=int(data.get("spell_damage", 0) or 0),
+        can_attack=bool(data.get("can_attack", "Charge" in tags)),
+        attacks_remaining=int(data.get("attacks_remaining", 2 if "Windfury" in tags else 1)),
+    )
+
+
+def _number_before_damage(text: str) -> int:
+    match = re.search(r"(\d+)\s*(?:damage|伤害)", text, re.I)
+    return int(match.group(1)) if match else 0
+
+
+class StreamingStateAdapter:
+    """把 hslog Power.log、结构化事件与简化回放收敛为 GameState。"""
+
+    def __init__(self) -> None:
+        self.state = GameState()
+        self.completed_steps: list[str] = []
+        self.events: list[dict[str, Any]] = []
+        self.match_id: str | None = None
+        self._hslog_parser: Any = None
+        self._entity_cards: dict[int, str] = {}
+        self._entity_controllers: dict[int, int] = {}
+        self._player_entities: dict[int, int] = {}
+        self._my_player_id: int | None = None
+        self._processed_packets: set[tuple[int, int]] = set()
+
+    def apply(self, event: dict[str, Any] | str, log_name: str = "Power.log") -> GameState:
+        if isinstance(event, str):
+            if _looks_like_power_log(event) and log_name.lower() == "power.log":
+                self._apply_power_line(event)
+                return self.state
+            event = self._parse_line(event)
+        self.events.append(event)
+        self._apply_event(event)
+        return self.state
+
+    def _apply_event(self, event: dict[str, Any]) -> None:
+        kind = str(event.get("type", event.get("event", ""))).upper()
+        if kind in {"TURN_START", "BEGIN_TURN", "TURN_BEGIN"}:
+            self.state.turn = int(event.get("turn", self.state.turn + 1))
+            self.state.mana = min(self.state.turn, 10)
+            self.state.current_player = str(event.get("player", "me"))
+        elif kind in {"PLAY_CARD", "CARD_PLAYED"}:
+            card_id = str(event.get("card_id", event.get("cardId", "")))
+            self.completed_steps.append(f"play:{card_id}")
+            self.state.played_cards.append(card_id)
+            self.state.hand = [card for card in self.state.hand if card.card_id != card_id]
+        elif kind in {"ATTACK", "ATTACKED"}:
+            self.completed_steps.append(f"attack:{event.get('attacker', '')}")
+        elif kind in {"DRAW", "CARD_DRAWN"}:
+            self.state.deck_size = max(0, self.state.deck_size - 1)
+        elif kind in {"DAMAGE", "HERO_DAMAGE"}:
+            amount = int(event.get("amount", event.get("damage", 0)))
+            player = event.get("player", "me")
+            if player in {"me", "self", 1, "1"}:
+                self.state.hero_health = max(0, self.state.hero_health - amount)
+            else:
+                self.state.opponent_health = max(0, self.state.opponent_health - amount)
+        elif kind in {"GAME_START", "MATCH_START", "CREATE_GAME"}:
+            self.match_id = str(event.get("match_id", event.get("matchId", ""))) or self.match_id
+            self.state.match_id = self.match_id
+            self.state.game_over = False
+        elif kind in {"GAME_OVER", "MATCH_END", "GAME_END"}:
+            self.completed_steps.append("game_over")
+            self.state.game_over = True
+
+    def _apply_power_line(self, line: str) -> None:
+        try:
+            from hslog import parser as hslog_parser
+            from hslog.exceptions import ParsingError, RegexParsingError
+            from hslog.packets import Block, CreateGame, FullEntity, MetaData, ShowEntity, TagChange
+        except ImportError:
+            self._apply_event(self._parse_line(line))
+            return
+        if self._hslog_parser is None:
+            self._hslog_parser = hslog_parser.LogParser()
+        try:
+            self._hslog_parser.read_line(line)
+        except (ValueError, RuntimeError, IndexError, KeyError, ParsingError, RegexParsingError):
+            return
+        game_meta = getattr(self._hslog_parser, "game_meta", {})
+        if game_meta:
+            self.state.game_mode = str(game_meta.get("GameType", self.state.game_mode))
+        packet_tree = self._hslog_parser.games[-1] if self._hslog_parser.games else None
+        if packet_tree is None:
+            return
+        packets = list(packet_tree.recursive_iter())
+        for packet in packets:
+            packet_key = (id(packet_tree), int(getattr(packet, "packet_id", -1)))
+            if packet_key in self._processed_packets:
+                continue
+            self._processed_packets.add(packet_key)
+            if isinstance(packet, CreateGame):
+                if packet.packet_id == 1 and self.match_id != str(len(self._hslog_parser.games)):
+                    self.match_id = str(len(self._hslog_parser.games))
+                    self.state = GameState(match_id=self.match_id, game_mode=self.state.game_mode)
+                    self._entity_cards.clear()
+                    self._entity_controllers.clear()
+                    self._my_player_id = None
+                self.state.match_id = self.match_id
+                self.state.game_over = False
+            elif isinstance(packet, MetaData) and str(packet.meta).upper().endswith("FORMAT"):
+                self.state.game_mode = str(packet.data)
+            elif isinstance(packet, (FullEntity, ShowEntity)):
+                self._entity_cards[int(packet.entity)] = str(packet.card_id)
+                self._update_card_from_packet(packet)
+            elif isinstance(packet, TagChange):
+                self._apply_tag_change(packet)
+            elif isinstance(packet, Block):
+                block_type = str(getattr(packet.type, "name", packet.type)).upper()
+                if "PLAY" in block_type and packet.entity is not None:
+                    card_id = self._entity_cards.get(int(packet.entity), "")
+                    if card_id:
+                        self._apply_event({"type": "PLAY_CARD", "card_id": card_id})
+                elif "ATTACK" in block_type:
+                    self.completed_steps.append(f"attack:{packet.entity}")
+
+    def _update_card_from_packet(self, packet: Any) -> None:
+        entity_id = int(packet.entity)
+        card_id = self._entity_cards.get(entity_id, "")
+        for tag in getattr(packet, "tags", []):
+            name = str(tag.tag).upper()
+            if name == "CONTROLLER":
+                self._entity_controllers[entity_id] = int(tag.value)
+            elif name == "ZONE" and str(tag.value).upper().endswith("HAND") and card_id:
+                self.state.hand = [card for card in self.state.hand if card.card_id != card_id]
+                self.state.hand.append(Card(card_id, card_id))
+            elif name == "ZONE" and str(tag.value).upper().endswith("DECK"):
+                controller = self._entity_controllers.get(entity_id)
+                own = controller == self._my_player_id if self._my_player_id is not None else True
+                if own:
+                    self.state.deck_size = min(self.state.deck_size, 30)
+            elif "ZONE" in name:
+                zone = str(tag.value).upper()
+                target = self._find_card(entity_id)
+                if target and zone.endswith("PLAY"):
+                    target.can_attack = "Charge" in target.tags
+            elif name in {"ATK", "HEALTH"}:
+                target = self._find_card(entity_id)
+                if target:
+                    setattr(target, "attack" if name == "ATK" else "health", int(tag.value))
+            elif name in KEYWORDS:
+                target = self._find_card(entity_id)
+                if target:
+                    enabled = str(tag.value).lower() not in {"0", "false"}
+                    if enabled:
+                        target.tags.add(name)
+                    else:
+                        target.tags.discard(name)
+
+    def _find_card(self, entity_id: int) -> Card | None:
+        card_id = self._entity_cards.get(entity_id)
+        for card in (*self.state.hand, *self.state.board, *self.state.opponent_board):
+            if card.card_id == card_id:
+                return card
+        return None
+
+    def _apply_tag_change(self, packet: Any) -> None:
+        entity_id = int(packet.entity) if isinstance(packet.entity, int) else None
+        tag = str(packet.tag).upper()
+        value = str(packet.value)
+        if tag == "CONTROLLER" and entity_id is not None:
+            self._entity_controllers[entity_id] = int(value)
+            if self._my_player_id is None:
+                self._my_player_id = int(value)
+        if tag == "CURRENT_PLAYER" and value.lower() in {"1", "true"}:
+            self.state.current_player = "me" if entity_id == self._my_player_id else "opponent"
+        if tag in {"TURN", "TURN_NUMBER"}:
+            try:
+                self.state.turn = max(1, int(value))
+                self.state.mana = min(self.state.turn, 10)
+            except ValueError:
+                pass
+        if entity_id is None:
+            return
+        controller = self._entity_controllers.get(entity_id)
+        own = controller == self._my_player_id if self._my_player_id is not None else True
+        if tag == "ZONE":
+            card_id = self._entity_cards.get(entity_id)
+            if not card_id:
+                return
+            card = next((item for item in (*self.state.hand, *self.state.board, *self.state.opponent_board) if item.card_id == card_id), None)
+            target = "HAND" if value.upper().endswith("HAND") else ("BOARD" if value.upper().endswith("PLAY") else "OTHER")
+            if card:
+                self.state.hand = [item for item in self.state.hand if item.card_id != card_id]
+                self.state.board = [item for item in self.state.board if item.card_id != card_id]
+                self.state.opponent_board = [item for item in self.state.opponent_board if item.card_id != card_id]
+            else:
+                card = Card(card_id, card_id)
+            if target == "HAND" and own:
+                self.state.hand.append(card)
+            elif target == "BOARD":
+                (self.state.board if own else self.state.opponent_board).append(card)
+        elif tag in {"ATK", "HEALTH"}:
+            card = self._find_card(entity_id)
+            if card:
+                try:
+                    setattr(card, "attack" if tag == "ATK" else "health", int(value))
+                except ValueError:
+                    pass
+
+    @staticmethod
+    def _parse_line(line: str) -> dict[str, Any]:
+        text = line.strip()
+        if not text:
+            return {"type": ""}
+        match = re.match(r"^(?P<kind>[A-Z_]+)(?::|\s+)?\s*(?P<rest>.*)$", text)
+        if not match:
+            return {"type": text}
+        event: dict[str, Any] = {"type": match.group("kind")}
+        for token in match.group("rest").split():
+            if "=" in token:
+                key, value = token.split("=", 1)
+                try:
+                    event[key] = int(value)
+                except ValueError:
+                    event[key] = value.strip("\"'")
+        return event
+
+    def reset(self) -> None:
+        self.state = GameState()
+        self.completed_steps.clear()
+        self.events.clear()
+        self.match_id = None
+        self._hslog_parser = None
+        self._entity_cards.clear()
+        self._entity_controllers.clear()
+        self._player_entities.clear()
+        self._my_player_id = None
+        self._processed_packets.clear()
+
+
+def _looks_like_power_log(line: str) -> bool:
+    return bool(re.match(r"^[DWE] \d{2}:\d{2}:\d{2}(?:\.\d+)? .*\(\) - ", line))
+
+
+def hand_probability(remaining_copies: int, deck_size: int, draws: int) -> float:
+    if deck_size <= 0 or remaining_copies <= 0 or draws <= 0:
+        return 0.0
+    draws = min(draws, deck_size)
+    remaining_copies = min(remaining_copies, deck_size)
+    miss = math.comb(deck_size - remaining_copies, draws) / math.comb(deck_size, draws) if draws <= deck_size - remaining_copies else 0.0
+    return 1.0 - miss
+
+
+STRATEGY_WEIGHTS: dict[str, dict[str, float]] = {
+    "快攻": {"face_damage": 1.5, "board": 0.8, "safety": 0.25, "resource": 0.1},
+    "节奏": {"face_damage": 0.9, "board": 1.2, "safety": 0.7, "resource": 0.6},
+    "控场": {"face_damage": 0.3, "board": 1.0, "safety": 1.5, "resource": 1.0},
+    "贪婪": {"face_damage": 0.6, "board": 0.7, "safety": 0.5, "resource": 1.5},
+}
+
+
+def evaluate_state(state: GameState, strategy: str = "节奏", alpha: float = 0.7, weights: dict[str, float] | None = None) -> float:
+    selected = weights or STRATEGY_WEIGHTS.get(strategy, STRATEGY_WEIGHTS["节奏"])
+    board_value = sum(card.attack + card.health * 0.35 + _keyword_value(card) for card in state.board)
+    enemy_value = sum(card.attack + card.health * 0.2 for card in state.opponent_board)
+    face = 30 - state.opponent_health
+    safety = state.hero_health - sum(card.attack for card in state.opponent_board)
+    resource = state.deck_size + len(state.hand) - state.opponent_deck_size
+    heuristic = (selected["face_damage"] * face + selected["board"] * board_value +
+                 selected["safety"] * safety - 0.2 * enemy_value + selected["resource"] * resource)
+    return alpha * heuristic + (1.0 - alpha) * (face + board_value - enemy_value + safety * 0.2)
+
+
+def _keyword_value(card: Card) -> float:
+    return sum(value for tag, value in {
+        "Taunt": 0.8, "Divine Shield": 1.0, "Rush": 0.7, "Charge": 1.2,
+        "Lifesteal": 0.8, "Poisonous": 1.0, "Reborn": 0.9,
+        "Windfury": 1.0, "Spell Damage": 0.5,
+    }.items() if tag in card.tags)
+
+
+def legal_actions(state: GameState) -> list[Action]:
+    actions = [Action("pass", description="结束回合")]
+    taunts = [card for card in state.opponent_board if card.taunt]
+    for card in state.hand:
+        if card.cost <= state.mana:
+            if "direct_damage" in card.effects:
+                targets = taunts or [None]
+                for target in targets:
+                    target_id = target.card_id if target else "enemy_hero"
+                    actions.append(Action("play", card.card_id, target_id, description=f"使用 {card.name}"))
+            elif "single_removal" in card.effects or "aoe" in card.effects:
+                actions.append(Action("play", card.card_id, "enemy_board", description=f"使用 {card.name}"))
+            else:
+                actions.append(Action("play", card.card_id, None, description=f"使用 {card.name}"))
+    for card in state.board:
+        if card.attack > 0 and card.can_attack and card.attacks_remaining > 0:
+            targets = taunts or [None]
+            attacks = min(card.attacks_remaining, 2 if "Windfury" in card.tags else 1)
+            for index in range(attacks):
+                for target in targets:
+                    target_id = target.card_id if target else "enemy_hero"
+                    actions.append(Action("attack", card.card_id, target_id, card.attack, f"{card.name} 攻击 {target.name if target else '英雄'} #{index + 1}"))
+    return actions
+
+
+def apply_action(state: GameState, action: Action) -> GameState:
+    next_state = state.copy()
+    if action.kind == "play" and action.card_id:
+        card = next((candidate for candidate in next_state.hand if candidate.card_id == action.card_id), None)
+        if card:
+            next_state.hand.remove(card)
+            next_state.mana -= card.cost
+            if "aoe" in card.effects:
+                damage = max(card.damage, 1) + sum(item.spell_damage for item in next_state.board)
+                survivors = []
+                for enemy in next_state.opponent_board:
+                    if "Divine Shield" in enemy.tags:
+                        enemy.tags.remove("Divine Shield")
+                    else:
+                        enemy.health -= damage
+                        if "Poisonous" in card.tags or enemy.health <= 0:
+                            continue
+                    survivors.append(enemy)
+                next_state.opponent_board = survivors
+            elif "single_removal" in card.effects and action.target:
+                next_state.opponent_board = [enemy for enemy in next_state.opponent_board if enemy.card_id != action.target]
+            elif "direct_damage" in card.effects:
+                damage = max(card.damage, card.attack, 1) + sum(item.spell_damage for item in next_state.board)
+                if action.target == "enemy_hero":
+                    next_state.opponent_health = max(0, next_state.opponent_health - damage)
+                else:
+                    next_state.opponent_board = [enemy for enemy in next_state.opponent_board if enemy.card_id != action.target or enemy.health > damage]
+                if "Lifesteal" in card.tags:
+                    next_state.hero_health = min(30, next_state.hero_health + damage)
+            elif "draw" in card.effects:
+                next_state.deck_size = max(0, next_state.deck_size - 1)
+                next_state.hand.append(card)
+            elif "heal" in card.effects:
+                next_state.hero_health = min(30, next_state.hero_health + max(1, card.damage or card.health or 2))
+            else:
+                card.can_attack = "Charge" in card.tags
+                next_state.board.append(card)
+                if "Charge" in card.tags:
+                    card.can_attack = True
+                    card.attacks_remaining = 2 if "Windfury" in card.tags else 1
+                    next_state.opponent_health = max(0, next_state.opponent_health - card.attack)
+                if "Rush" in card.tags and next_state.opponent_board:
+                    target = min(next_state.opponent_board, key=lambda enemy: enemy.attack)
+                    if "Divine Shield" in target.tags:
+                        target.tags.remove("Divine Shield")
+                    elif "Poisonous" in card.tags or card.attack >= target.health:
+                        next_state.opponent_board.remove(target)
+                    else:
+                        target.health -= card.attack
+                if "Reborn" in card.tags:
+                    next_state.board.append(Card(f"{card.card_id}:reborn", card.name, attack=1, health=1, tags=card.tags - {"Reborn"}, can_attack=False))
+    elif action.kind == "attack":
+        attacker = next((card for card in next_state.board if card.card_id == action.card_id), None)
+        if not attacker or not attacker.can_attack or attacker.attacks_remaining <= 0:
+            return next_state
+        if action.target == "enemy_hero":
+            if not any(card.taunt for card in next_state.opponent_board):
+                next_state.opponent_health = max(0, next_state.opponent_health - action.attack)
+                attacker.attacks_remaining -= 1
+                attacker.can_attack = attacker.attacks_remaining > 0
+        else:
+            defender = next((card for card in next_state.opponent_board if card.card_id == action.target), None)
+            if not defender:
+                return next_state
+            attacker.attacks_remaining -= 1
+            attacker.can_attack = attacker.attacks_remaining > 0
+            if "Divine Shield" in defender.tags:
+                defender.tags.remove("Divine Shield")
+            elif "Poisonous" in attacker.tags or action.attack >= defender.health:
+                if defender in next_state.opponent_board:
+                    next_state.opponent_board.remove(defender)
+            else:
+                defender.health -= action.attack
+                if defender.health <= 0:
+                    next_state.opponent_board.remove(defender)
+            if "Divine Shield" in attacker.tags:
+                attacker.tags.remove("Divine Shield")
+            elif "Poisonous" in defender.tags or defender.attack >= attacker.health:
+                if attacker in next_state.board:
+                    next_state.board.remove(attacker)
+            else:
+                attacker.health -= defender.attack
+                if attacker.health <= 0:
+                    next_state.board.remove(attacker)
+            if "Lifesteal" in attacker.tags:
+                attacker_health = attacker.attack if "Poisonous" in attacker.tags else max(0, action.attack)
+                next_state.hero_health = min(30, next_state.hero_health + attacker_health)
+            attacker.can_attack = attacker.attacks_remaining > 0 and "Windfury" in attacker.tags
+    return next_state
+
+
+def _lethal_first(state: GameState, strategy: str, deadline: float, max_nodes: int = 4000) -> tuple[float, list[Action]]:
+    best_damage = 0
+    best_actions: list[Action] = []
+    visited: set[tuple[int, tuple[str, ...], tuple[str, ...]]] = set()
+    nodes = 0
+
+    def visit(current: GameState, actions: list[Action]) -> None:
+        nonlocal best_damage, best_actions, nodes
+        if nodes >= max_nodes or time.perf_counter() > deadline:
+            return
+        nodes += 1
+        damage = state.opponent_health - current.opponent_health
+        if current.opponent_health <= 0:
+            best_damage = 10_000
+            best_actions = actions
+            return
+        if damage > best_damage:
+            best_damage, best_actions = damage, actions
+        hand_key = tuple(sorted(card.card_id for card in current.hand))
+        board_key = tuple(sorted(f"{card.card_id}:{card.health}:{card.can_attack}:{','.join(sorted(card.tags))}" for card in current.board))
+        enemy_key = tuple(sorted(f"{card.card_id}:{card.health}:{','.join(sorted(card.tags))}" for card in current.opponent_board))
+        key = (current.mana, hand_key, board_key, enemy_key, current.opponent_health)
+        if key in visited:
+            return
+        visited.add(key)
+        options = [action for action in legal_actions(current) if action.kind != "pass"]
+        options.sort(key=lambda action: (
+            0 if action.kind == "attack" and action.target == "enemy_hero" else
+            0 if action.kind == "play" and next(("direct_damage" in c.effects or "Charge" in c.tags for c in current.hand if c.card_id == action.card_id), False) else 1,
+            -action.attack,
+        ))
+        for action in options:
+            updated = apply_action(current, action)
+            if updated.mana == current.mana and updated.opponent_health == current.opponent_health and updated.opponent_board == current.opponent_board:
+                continue
+            visit(updated, [*actions, action])
+
+    visit(state, [])
+    return best_damage, best_actions
+
+
+def plan_routes(state: GameState, strategy: str = "节奏", beam_width: int = 8, depth: int = 3) -> list[Route]:
+    start = time.perf_counter()
+    deadline = start + 0.22
+    lethal_damage, lethal_actions = _lethal_first(state, strategy, deadline)
+    candidates: list[tuple[GameState, list[Action]]] = [(state, [])]
+    for _ in range(depth):
+        expanded: list[tuple[GameState, list[Action]]] = []
+        for current, actions in candidates:
+            if current.opponent_health <= 0:
+                expanded.append((current, actions))
+                continue
+            for action in legal_actions(current):
+                next_state = apply_action(current, action)
+                expanded.append((next_state, [*actions, action]))
+        expanded.sort(key=lambda pair: (pair[0].opponent_health <= 0, evaluate_state(pair[0], strategy)), reverse=True)
+        candidates = expanded[:max(1, beam_width)]
+        if time.perf_counter() > deadline:
+            break
+    if lethal_actions:
+        lethal_state = state
+        for action in lethal_actions:
+            lethal_state = apply_action(lethal_state, action)
+        candidates.insert(0, (lethal_state, lethal_actions))
+    routes: list[Route] = []
+    seen: set[tuple[str, ...]] = set()
+    for final, actions in candidates:
+        signature = tuple(action.description for action in actions)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        lethal = 1.0 if final.opponent_health <= 0 else min(0.99, max(0.0, lethal_damage / max(final.opponent_health, 1) / 3))
+        threat = sum(card.attack for card in final.opponent_board)
+        die_next = min(0.99, max(0.0, (threat + 4 - final.hero_health) / max(final.hero_health, 1)))
+        label = "极限斩杀" if final.opponent_health <= 0 else ("稳健防斩杀" if die_next > 0.65 else "节奏施压")
+        routes.append(Route(label, actions, evaluate_state(final, strategy), lethal, die_next,
+                            [f"评估分 {evaluate_state(final, strategy):.2f}"], ["effect_simulator", "lethal_dfs", "beam_search"]))
+    return sorted(routes, key=lambda route: (route.label == "极限斩杀", route.score), reverse=True)[:3]
+
+
+def read_archetype(cards_played: Iterable[str], archetypes: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    observed = set(cards_played)
+    scored = []
+    for name, data in archetypes.items():
+        signature = set(data.get("signature", []))
+        hits = len(observed & signature)
+        prior = max(0.001, float(data.get("prior", 0.1)))
+        posterior = prior * (1 + hits) / (1 + len(signature))
+        decay = float(data.get("aoe_decay", 1.0))
+        if not hits:
+            posterior *= max(0.05, min(1.0, decay))
+        scored.append({"archetype": name, "posterior": posterior, "key_answers": data.get("answers", []), "hits": hits})
+    total = sum(item["posterior"] for item in scored) or 1.0
+    for item in scored:
+        item["posterior"] /= total
+    return sorted(scored, key=lambda item: item["posterior"], reverse=True)[:2]
+
+
+def anti_lethal(state: GameState, archetypes: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    attack = sum(card.attack for card in state.opponent_board)
+    taunts = sum(card.health for card in state.board if card.taunt)
+    blocked = min(attack, sum(card.attack for card in state.board if card.taunt))
+    hero_power = max(0, state.opponent_hero_attack)
+    threat = max(0, attack - blocked) + hero_power
+    risk = min(0.99, max(0.0, (threat + 4) / max(state.hero_health, 1)))
+    level = "red" if risk > 0.65 else ("yellow" if risk > 0.35 else "green")
+    combos = []
+    for archetype in (archetypes or []):
+        if archetype["posterior"] >= 0.2:
+            for answer in archetype.get("key_answers", []):
+                combos.append({"archetype": archetype["archetype"], "cards": [answer], "probability": round(archetype["posterior"] * 0.25, 3)})
+    if threat + 4 >= state.hero_health:
+        combos.insert(0, {"archetype": "board_lethal", "cards": [f"场攻 {attack}", f"英雄攻击 {hero_power}"], "probability": round(risk, 3)})
+    outs = ["清除高攻随从", "架起嘲讽"] if risk > 0.35 else []
+    return {"risk": risk, "level": level, "threat": threat, "taunt_health": taunts, "outs": outs, "lethal_combinations": combos}
+
+
+def monte_carlo_outs(
+    state: GameState, trials: int = 500, remaining_copies: int = 1,
+    cycling_draws: int = 1, strategy: str = "节奏",
+) -> float:
+    trials = max(1, min(int(trials), 500))
+    draw_probability = hand_probability(remaining_copies, state.deck_size, cycling_draws)
+    lethal_now = sum(max(card.damage, card.attack, 0) for card in state.hand if "direct_damage" in card.effects)
+    lethal_now += sum(card.attack for card in state.board if "Charge" in card.tags)
+    if lethal_now >= state.opponent_health:
+        return 1.0
+    weights = STRATEGY_WEIGHTS.get(strategy, STRATEGY_WEIGHTS["节奏"])
+    disadvantage = max(0.0, (state.opponent_health - state.hero_health) / 30)
+    desperation = 1.0 + min(1.5, disadvantage * max(0.0, weights["face_damage"]))
+    target = max(1, state.opponent_health - lethal_now)
+    card_damage = max((card.damage or card.attack or 3 for card in state.hand if "direct_damage" in card.effects), default=3)
+    per_trial = min(1.0, draw_probability * max(0.05, card_damage / target) * desperation)
+    # 固定均匀网格模拟，保持纯 CPU 与确定性；trial 数仍按调用约定上限 500。
+    successes = sum(1 for index in range(trials) if ((index * 2654435761) % trials) < int(per_trial * trials))
+    return successes / trials

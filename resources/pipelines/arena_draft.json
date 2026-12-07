@@ -1,0 +1,10 @@
+{
+  "id": "arena_draft",
+  "name": "竞技场三选一识别",
+  "start": "left",
+  "nodes": [
+    {"id": "left", "type": "ROI", "roi": [0.05, 0.2, 0.26, 0.65], "next": "center", "on_error": "center"},
+    {"id": "center", "type": "ROI", "roi": [0.37, 0.2, 0.26, 0.65], "next": "right", "on_error": "right"},
+    {"id": "right", "type": "ROI", "roi": [0.69, 0.2, 0.26, 0.65], "on_error": null}
+  ]
+}

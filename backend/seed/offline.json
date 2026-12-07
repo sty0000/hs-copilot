@@ -1,0 +1,14 @@
+{
+  "cards": [
+    {"id": "CS2_001", "name": "训练木偶", "cost": 2, "attack": 2, "health": 2, "text": "嘲讽"},
+    {"id": "CS2_002", "name": "奥术射击", "cost": 1, "text": "对一个敌人造成 2 点伤害。"},
+    {"id": "CS2_003", "name": "智慧祝福", "cost": 3, "text": "抽一张牌并使一个友方随从获得 +1/+1。"}
+  ],
+  "archetypes": {
+    "快攻": {"prior": 0.35, "signature": ["CS2_002"], "answers": ["低费直伤", "冲锋"]},
+    "控场": {"prior": 0.25, "signature": ["CS2_003"], "answers": ["AOE", "单解"]}
+  },
+  "overrides": [
+    {"card_ids": ["CS2_001"], "keywords": ["嘲讽"], "text": "常驻规则：死亡结算后再检查光环。", "status": "permanent", "patch": "seed"}
+  ]
+}

@@ -1,0 +1,340 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, Field
+
+from app.deck import DeckCodec, build_deck, decode_deckstring
+from app.arena import tiered_arena_picks
+from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_json, monte_carlo_outs, plan_routes
+from app.knowledge import KnowledgeStore
+from app.llm import ContextAssembler, LLMEndpoint, LLMRouter, analyze_with_dag, review_game_over
+from app.logs import LogModeAdapter
+
+
+def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter) -> dict[str, Any]:
+    state = adapter.state
+    return {
+        "turn": state.turn, "mana": state.mana, "hero_health": state.hero_health,
+        "opponent_health": state.opponent_health, "deck_size": state.deck_size,
+        "opponent_deck_size": state.opponent_deck_size, "game_mode": mode_adapter.state.mode,
+        "ranked_deck_id": state.ranked_deck_id or mode_adapter.state.decks.ranked_deck_id, "game_over": state.game_over,
+        "hand": [card.card_id for card in state.hand],
+        "board": [card.card_id for card in state.board],
+        "opponent_board": [card.card_id for card in state.opponent_board],
+        "played_cards": list(state.played_cards), "completed_steps": adapter.completed_steps[-20:],
+    }
+
+
+def add_phase3a_routes(
+    app: FastAPI,
+    *,
+    get_store,
+    adapter: StreamingStateAdapter,
+    mode_adapter: LogModeAdapter,
+    router: LLMRouter,
+) -> None:
+    class OverrideRequest(BaseModel):
+        title: str = ""
+        text: str
+        card_ids: list[str] = Field(default_factory=list)
+        keywords: list[str] = Field(default_factory=list)
+        patch: str = "current"
+        status: str = "active"
+
+    class DeckValidateRequest(BaseModel):
+        cards: list[int]
+        heroes: list[int]
+        allowed: set[int] | None = None
+
+    class DeckBuildRequest(BaseModel):
+        hero_id: int
+        strategy: str = "节奏"
+        mode: str = "standard"
+        collection: list[int] = Field(default_factory=list)
+        cards: list[dict[str, Any]] | None = None
+
+    class AnalysisRequest(BaseModel):
+        state: dict[str, Any] = Field(default_factory=dict)
+        strategy: str = "节奏"
+        mode: int = 0
+        deck_ids: list[str] = Field(default_factory=list)
+        notes: str = ""
+        local_endpoint: str | None = None
+        cloud_endpoint: str | None = None
+
+    @app.get("/api/knowledge/cards")
+    async def search_cards(q: str = "", limit: int = 20) -> dict[str, Any]:
+        db: KnowledgeStore = get_store()
+        cards = db.search_cards(q, limit)
+        return {"cards": cards, "returned": len(cards), "total": db.connection.execute("SELECT COUNT(*) FROM cards").fetchone()[0]}
+
+    @app.get("/api/knowledge/archetypes")
+    async def get_archetypes() -> dict[str, Any]:
+        return {"archetypes": get_store().archetypes()}
+
+    @app.get("/api/knowledge/overrides")
+    async def get_overrides(card_ids: str = "", text: str = "") -> dict[str, Any]:
+        ids = [item for item in card_ids.split(",") if item]
+        return {"overrides": get_store().active_overrides(ids, text)}
+
+    @app.post("/api/knowledge/overrides")
+    async def add_override(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            text = str(request["text"])
+            card_ids = [str(item) for item in request.get("card_ids", [])]
+            keywords = [str(item) for item in request.get("keywords", [])]
+            override_id = get_store().add_override(title=str(request.get("title", "")), text=text, card_ids=card_ids, keywords=keywords, patch=str(request.get("patch", "current")), status=str(request.get("status", "active")))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"id": override_id, "status": "resolved" if "[Resolved]" in text else str(request.get("status", "active"))}
+
+    @app.post("/api/knowledge/overrides/{override_id}/resolve")
+    async def resolve_override(override_id: int) -> dict[str, Any]:
+        return {"id": override_id, "resolved": get_store().resolve_override(override_id)}
+
+    @app.get("/api/arena/tiers")
+    async def arena_tiers() -> dict[str, Any]:
+        return {"scores": get_store().arena_tier_scores()}
+
+    @app.post("/api/arena/score")
+    async def arena_score(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        cards = request.get("cards", [])
+        picked = request.get("picked", [])
+        if not isinstance(cards, list) or not isinstance(picked, list):
+            raise HTTPException(status_code=422, detail="cards 和 picked 必须为列表")
+        scores = {row["card_id"]: row["score"] for row in get_store().arena_tier_scores()}
+        picks = tiered_arena_picks([card_from_json(card) for card in cards], [card_from_json(card) for card in picked], scores, str(request.get("phase", "early")))
+        return {"picks": [{"name": pick.name, "score": pick.score, "reasons": pick.reasons} for pick in picks]}
+
+    @app.post("/api/deck/validate")
+    async def validate_deck(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            cards = [int(item) for item in request["cards"]]
+            heroes = [int(item) for item in request["heroes"]]
+            allowed = set(int(item) for item in request["allowed"]) if request.get("allowed") is not None else None
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="cards/heroes/allowed 必须是数字列表") from exc
+        errors = DeckCodec.validate(cards, heroes, allowed)
+        deckstring = DeckCodec.encode(cards, heroes) if not errors else None
+        return {"valid": not errors, "errors": errors, "deckstring": deckstring}
+
+    @app.post("/api/deck/decode")
+    async def decode_deck(request: dict[str, str] = Body(...)) -> dict[str, Any]:
+        try:
+            deck = decode_deckstring(request["deckstring"])
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="无效的 Deckstring") from exc
+        return {"cards": deck.cards, "heroes": deck.heroes, "format": deck.format}
+
+    @app.post("/api/deck/build")
+    async def make_deck(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            hero_id = int(request["hero_id"])
+            strategy = str(request.get("strategy", "节奏"))
+            mode = str(request.get("mode", "standard"))
+            collection = [int(item) for item in request.get("collection", [])]
+            cards = request.get("cards")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="hero_id 和 collection 格式无效") from exc
+        if cards is None:
+            hero = get_store().connection.execute(
+                "SELECT card_class FROM cards WHERE dbf_id = ? AND card_type = 'HERO' LIMIT 1", (hero_id,)
+            ).fetchone()
+            if hero is None:
+                raise HTTPException(status_code=422, detail="hero_id 未对应可识别职业英雄")
+            rows = get_store().connection.execute(
+                "SELECT card_id, name, text, cost, dbf_id, card_class, card_type, collectible, attack, health, rarity "
+                "FROM cards WHERE collectible = 1 AND dbf_id IS NOT NULL AND card_type NOT IN ('HERO', 'HERO_POWER') "
+                "AND card_class IN (?, 'NEUTRAL')",
+                (hero["card_class"],),
+            ).fetchall()
+            cards = [dict(row) for row in rows]
+        else:
+            hero = None
+        if strategy not in {"快攻", "节奏", "控场", "贪婪"}:
+            raise HTTPException(status_code=422, detail="未知组牌策略")
+        try:
+            result = build_deck(cards, hero_id, mode=mode, collection=collection, hero_class=hero["card_class"] if hero else None)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"deckstring": result.deckstring, "cards": result.deck.cards, "heroes": result.deck.heroes, "substitutions": result.substitutions, "score": result.score}
+
+    @app.get("/api/mode/status")
+    async def mode_status() -> dict[str, Any]:
+        return {"mode": mode_adapter.state.mode, "ranked_deck_id": mode_adapter.state.decks.ranked_deck_id, "arena": {"mode": mode_adapter.state.arena.mode, "draft_status": mode_adapter.state.arena.draft_status, "wins": mode_adapter.state.arena.wins, "losses": mode_adapter.state.arena.losses, "redraft_available": mode_adapter.state.arena.redraft_available, "first_pick_legendary_pack": mode_adapter.state.arena.first_pick_legendary_pack}}
+
+    @app.post("/api/llm/analysis/mode")
+    async def analysis_mode(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        state = state_from_payload(request.get("state", {}))
+        state.game_mode = mode_adapter.state.mode
+        state.ranked_deck_id = mode_adapter.state.decks.ranked_deck_id
+        context = ContextAssembler(get_store()).assemble(state, strategy=str(request.get("strategy", "节奏")), deck_ids=request.get("deck_ids", []), notes=str(request.get("notes", "")))
+        db = get_store()
+        bindings = db.llm_bindings()
+        local_endpoint = request.get("local_endpoint") or bindings.get("local_endpoint") or "llama-local"
+        cloud_endpoint = request.get("cloud_endpoint") or bindings.get("cloud_endpoint") or ""
+        try:
+            return await analyze_with_dag(int(request.get("mode", 0)), context, router, local_endpoint=local_endpoint, cloud_endpoint=cloud_endpoint)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/matches/{match_id}/review")
+    async def game_over_review(match_id: str, request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        state = state_from_payload(request.get("state", {}))
+        state.match_id = match_id
+        result = await review_game_over(get_store(), state, float(request.get("expected_win_probability", 0.5)), str(request.get("result", "unknown")))
+        return result
+
+    @app.get("/api/matches")
+    async def match_history(deck_id: str | None = None, limit: int = 20) -> dict[str, Any]:
+        matches = get_store().match_history(deck_id, max(1, min(limit, 100)))
+        return {"matches": matches, "returned": len(matches)}
+
+    @app.get("/api/strategy/weights")
+    async def get_strategy_weights(strategy: str | None = None, version: int | None = None) -> dict[str, Any]:
+        db: KnowledgeStore = get_store()
+        if strategy is None:
+            rows = db.connection.execute("SELECT strategy, weights, version FROM strategy_weights ORDER BY strategy").fetchall()
+            return {"weights": {row["strategy"]: json.loads(row["weights"]) for row in rows}, "versions": {row["strategy"]: row["version"] for row in rows}}
+        weights = db.strategy_weights(strategy, version)
+        if weights is None:
+            raise HTTPException(status_code=404, detail="策略权重不存在")
+        return {"strategy": strategy, "version": version, "weights": weights}
+
+    @app.post("/api/strategy/weights/{strategy}/tune")
+    async def tune_strategy_weights(strategy: str, request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        weights = request.get("weights")
+        if not isinstance(weights, dict) or not all(isinstance(value, (int, float)) for value in weights.values()):
+            raise HTTPException(status_code=422, detail="weights 必须为数字映射")
+        version = get_store().tune_strategy_weights(strategy, weights, str(request.get("source", "manual")))
+        return {"strategy": strategy, "version": version, "weights": weights}
+
+    @app.post("/api/strategy/weights/{strategy}/learn")
+    async def learn_strategy_weights(strategy: str, request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        base = request.get("base", {})
+        if not isinstance(base, dict) or not all(isinstance(value, (int, float)) for value in base.values()):
+            raise HTTPException(status_code=422, detail="base 必须为数字映射")
+        version = get_store().learn_strategy_weights(strategy, base)
+        return {"strategy": strategy, "version": version, "weights": get_store().strategy_weights(strategy)}
+
+    @app.post("/api/strategy/weights/{strategy}/restore/{version}")
+    async def restore_strategy_weights(strategy: str, version: int) -> dict[str, Any]:
+        if not get_store().restore_strategy_weights(strategy, version):
+            raise HTTPException(status_code=404, detail="策略权重版本不存在")
+        return {"strategy": strategy, "version": version, "weights": get_store().strategy_weights(strategy)}
+
+    @app.get("/api/vision/pipelines")
+    async def vision_pipelines() -> dict[str, Any]:
+        from app.vision import list_pipelines
+        return list_pipelines()
+
+    @app.post("/api/vision/reload")
+    async def vision_reload() -> dict[str, Any]:
+        from app.vision import reload_pipelines
+        try:
+            return reload_pipelines()
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/arena/identify")
+    async def identify_arena(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from app.arena.vision import recognize_screenshot
+        try:
+            result = recognize_screenshot(request.get("image"), get_store())
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"cards": result}
+
+    @app.get("/api/arena/fuzzy")
+    async def fuzzy_arena(q: str, roi: str = "center", limit: int = 10) -> dict[str, Any]:
+        if roi not in {"left", "center", "right"}:
+            raise HTTPException(status_code=422, detail="roi 必须为 left、center 或 right")
+        db: KnowledgeStore = get_store()
+        cards = db.search_cards(q, max(1, min(limit, 100)))
+        return {"cards": cards, "returned": len(cards), "roi": roi}
+
+    @app.get("/api/arena/tiers")
+    async def arena_tiers() -> dict[str, Any]:
+        return {"scores": get_store().arena_tier_scores()}
+
+    @app.post("/api/packs/scan-roi")
+    async def scan_pack_roi(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from app.arena.vision import _image_from_input
+        from app.vision import run_pipeline
+        try:
+            image = _image_from_input(request["image"])
+            result = run_pipeline("pack_opening", image)
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"pipeline": "pack_opening", "candidates": result["results"]}
+
+    @app.get("/api/packs/types")
+    async def pack_types() -> dict[str, Any]:
+        from app.packs import PackStore
+        return {"types": PackStore(get_store().connection).types()}
+
+    @app.post("/api/packs/types")
+    async def add_pack_type(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from app.packs import PackStore
+        try:
+            return PackStore(get_store().connection).add_type(request)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/packs/open")
+    async def open_pack(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from app.packs import PackStore
+        try:
+            return PackStore(get_store().connection).open(str(request["pack_type_id"]), request["pulls"], request.get("opened_at"))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.delete("/api/packs/open/{opening_id}")
+    async def delete_pack(opening_id: int) -> dict[str, Any]:
+        from app.packs import PackStore
+        if not PackStore(get_store().connection).delete(opening_id):
+            raise HTTPException(status_code=404, detail="开包记录不存在")
+        return {"id": opening_id, "deleted": True}
+
+    @app.post("/api/packs/calibrate")
+    async def calibrate_packs(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from app.packs import PackStore
+        try:
+            return PackStore(get_store().connection).calibrate(str(request["pack_type_id"]), str(request["finish"]), str(request["rarity"]), int(request["offset"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/packs/stats")
+    async def packs_stats(pack_type_id: str | None = None) -> dict[str, Any]:
+        from app.packs import PackStore
+        try:
+            return PackStore(get_store().connection).stats(pack_type_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.websocket("/ws/knowledge")
+    async def knowledge_events(websocket: WebSocket) -> None:
+        await websocket.accept()
+        try:
+            await websocket.send_json({"type": "knowledge", "cards": get_store().connection.execute("SELECT COUNT(*) FROM cards").fetchone()[0], "mode": mode_adapter.state.mode})
+            while True:
+                message = await websocket.receive_json()
+                query = str(message.get("q", ""))
+                await websocket.send_json({"type": "search", "cards": get_store().search_cards(query, int(message.get("limit", 20)))})
+        except (WebSocketDisconnect, RuntimeError):
+            return
+
+
+def state_from_payload(payload: dict[str, Any]) -> GameState:
+    def cards(items: list[dict[str, Any]]) -> list[Card]:
+        return [Card(card_id=str(item.get("card_id", item.get("id", "unknown"))), name=str(item.get("name", "未知牌")), cost=int(item.get("cost", 0)), attack=int(item.get("attack", 0)), health=int(item.get("health", 0)), tags=set(item.get("tags", [])), effects=set(item.get("effects", [])), damage=int(item.get("damage", 0))) for item in items]
+    return GameState(
+        turn=int(payload.get("turn", 1)), mana=int(payload.get("mana", 1)),
+        hero_health=int(payload.get("hero_health", 30)), opponent_health=int(payload.get("opponent_health", 30)),
+        hand=cards(payload.get("hand", [])), board=cards(payload.get("board", [])),
+        opponent_board=cards(payload.get("opponent_board", [])), deck_size=int(payload.get("deck_size", 30)),
+        opponent_deck_size=int(payload.get("opponent_deck_size", 30)),
+    )

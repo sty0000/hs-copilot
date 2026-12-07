@@ -1,0 +1,22 @@
+const { contextBridge, ipcRenderer } = require('electron')
+const analyzeListeners = new Map()
+let nextListenerId = 0
+
+contextBridge.exposeInMainWorld('hsCopilot', {
+  openDashboard: () => ipcRenderer.send('open-dashboard'),
+  toggleOverlay: () => ipcRenderer.send('toggle-overlay'),
+  minimizeOverlay: () => ipcRenderer.send('minimize-overlay'),
+  closeOverlay: () => ipcRenderer.send('close-overlay'),
+  setIgnoreMouseEvents: (ignore) => ipcRenderer.send('set-ignore-mouse-events', Boolean(ignore)),
+  onAnalyze: (callback) => {
+    const listenerId = ++nextListenerId
+    const listener = () => callback()
+    analyzeListeners.set(listenerId, listener)
+    ipcRenderer.on('analyze', listener)
+    return () => {
+      const registered = analyzeListeners.get(listenerId)
+      if (registered) ipcRenderer.removeListener('analyze', registered)
+      analyzeListeners.delete(listenerId)
+    }
+  },
+})

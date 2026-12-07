@@ -1,0 +1,151 @@
+const { app, BrowserWindow, globalShortcut, ipcMain } = require('electron')
+const { spawn } = require('child_process')
+const fs = require('fs')
+const path = require('path')
+const { getRuntimeDirectories } = require('./runtime-paths.cjs')
+
+let overlay
+let dashboard
+let backendProcess
+let overlayInteractive = false
+const isDevelopment = process.env.HS_DEV === '1'
+
+function resourceRoot() {
+  return app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..', '..')
+}
+
+function runtimeDirectories() {
+  return getRuntimeDirectories({
+    isPackaged: app.isPackaged,
+    userDataPath: app.getPath('userData'),
+    projectRoot: resourceRoot(),
+  })
+}
+
+function logDirectory() {
+  return runtimeDirectories().logs
+}
+
+function log(message) {
+  const directory = logDirectory()
+  fs.mkdirSync(directory, { recursive: true })
+  fs.appendFileSync(path.join(directory, 'electron.log'), `[${new Date().toISOString()}] ${message}\n`)
+}
+
+function startBackend() {
+  if (backendProcess && backendProcess.exitCode === null) return
+
+  const root = resourceRoot()
+  const python = path.join(root, '.venv', 'Scripts', 'python.exe')
+  const backendDirectory = path.join(root, 'backend')
+  const backendLogDirectory = logDirectory()
+  fs.mkdirSync(backendLogDirectory, { recursive: true })
+
+  if (!fs.existsSync(python)) {
+    log(`未启动后端：找不到 Python 解释器 ${python}`)
+    return
+  }
+  if (!fs.existsSync(backendDirectory)) {
+    log(`未启动后端：找不到后端目录 ${backendDirectory}`)
+    return
+  }
+
+  const logFd = fs.openSync(path.join(backendLogDirectory, 'backend.log'), 'a')
+  const dataDirectory = runtimeDirectories().data
+  fs.mkdirSync(dataDirectory, { recursive: true })
+  backendProcess = spawn(python, ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8765'], {
+    cwd: backendDirectory,
+    env: { ...process.env, HS_COPILOT_ROOT: root, HS_COPILOT_DATA_DIR: dataDirectory, PYTHONPATH: backendDirectory },
+    windowsHide: true,
+    stdio: ['ignore', logFd, logFd],
+  })
+  backendProcess.on('error', error => log(`后端启动失败：${error.message}`))
+  backendProcess.on('exit', (code, signal) => {
+    log(`后端已退出：code=${code ?? 'null'}, signal=${signal ?? 'null'}`)
+    backendProcess = undefined
+  })
+  log(`已启动后端 PID ${backendProcess.pid}`)
+}
+
+function stopBackend() {
+  if (!backendProcess || backendProcess.exitCode !== null) return
+  log(`正在停止后端 PID ${backendProcess.pid}`)
+  backendProcess.kill()
+}
+
+function appUrl(route) {
+  if (isDevelopment) return `http://127.0.0.1:5173/#/${route}`
+  return `file://${path.join(app.getAppPath(), 'dist', 'index.html').replace(/\\/g, '/')}#/${route}`
+}
+
+function setOverlayInteraction(ignore) {
+  if (!overlay || overlay.isDestroyed()) return
+  overlayInteractive = !ignore
+  overlay.setIgnoreMouseEvents(ignore, { forward: true })
+}
+
+function createOverlay() {
+  overlay = new BrowserWindow({
+    width: 420,
+    height: 720,
+    frame: false,
+    transparent: true,
+    alwaysOnTop: true,
+    resizable: false,
+    show: false,
+    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true },
+  })
+  setOverlayInteraction(true)
+  void overlay.loadURL(appUrl('overlay'))
+  overlay.on('closed', () => { overlay = undefined })
+  return overlay
+}
+
+function showOverlay() {
+  const window = overlay && !overlay.isDestroyed() ? overlay : createOverlay()
+  window.show()
+  window.focus()
+}
+
+function toggleOverlay() {
+  if (overlay && !overlay.isDestroyed() && overlay.isVisible()) overlay.hide()
+  else showOverlay()
+}
+
+function createWindows() {
+  dashboard = new BrowserWindow({
+    width: 1280,
+    height: 820,
+    show: true,
+    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true },
+  })
+  void dashboard.loadURL(appUrl('dashboard'))
+  dashboard.on('closed', () => {
+    dashboard = undefined
+    app.quit()
+  })
+}
+
+app.whenReady().then(() => {
+  startBackend()
+  createWindows()
+  globalShortcut.register('Alt+H', toggleOverlay)
+  globalShortcut.register('Alt+L', () => setOverlayInteraction(!overlayInteractive))
+  globalShortcut.register('Alt+A', () => overlay?.webContents.send('analyze'))
+})
+
+ipcMain.on('open-dashboard', () => {
+  if (!dashboard || dashboard.isDestroyed()) return
+  dashboard.show()
+  dashboard.focus()
+})
+ipcMain.on('toggle-overlay', toggleOverlay)
+ipcMain.on('minimize-overlay', () => overlay?.minimize())
+ipcMain.on('close-overlay', () => overlay?.close())
+ipcMain.on('set-ignore-mouse-events', (_event, ignore) => setOverlayInteraction(Boolean(ignore)))
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll()
+  ipcMain.removeAllListeners()
+  stopBackend()
+})

@@ -1,0 +1,167 @@
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+
+MODE_RANKED = "ranked"
+MODE_ARENA = "arena"
+MODE_UNDERGROUND = "underground"
+MODE_PACK_OPENING = "pack_opening"
+MODE_UNKNOWN = "unknown"
+
+
+@dataclass(slots=True)
+class DeckLogState:
+    ranked_deck_id: str | None = None
+    deck_name: str | None = None
+    card_ids: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ArenaLogState:
+    mode: str = MODE_UNKNOWN
+    draft_status: str = "idle"
+    wins: int = 0
+    losses: int = 0
+    redraft_available: bool = False
+    first_pick_legendary_pack: bool = False
+    picks: list[str] = field(default_factory=list)
+
+
+class DecksLogParser:
+    """只读解析 Decks.log 中活动的构筑卡组标识与牌表。"""
+
+    def __init__(self) -> None:
+        self.state = DeckLogState()
+
+    def parse(self, line: str) -> DeckLogState:
+        text = line.strip()
+        if not text:
+            return self.state
+        try:
+            data = json.loads(text)
+        except (json.JSONDecodeError, TypeError):
+            data = None
+        if isinstance(data, dict):
+            deck_id = data.get("deckId", data.get("deck_id", data.get("selectedDeckId")))
+            if deck_id is not None:
+                self.state.ranked_deck_id = str(deck_id)
+            if data.get("name") or data.get("deckName"):
+                self.state.deck_name = str(data.get("name", data.get("deckName")))
+            cards = data.get("cards", data.get("cardIds"))
+            if isinstance(cards, list):
+                self.state.card_ids = [str(item.get("id", item.get("cardId", ""))) if isinstance(item, dict) else str(item) for item in cards]
+        match = re.search(r"(?:selected|active|current)[_ ]?deck(?:id)?\s*[=:]\s*[\"']?([\w-]+)", text, re.I)
+        if match:
+            self.state.ranked_deck_id = match.group(1)
+        deck_card = re.search(r"CardID=([A-Z0-9_]+)", text)
+        if deck_card and self.state.ranked_deck_id:
+            self.state.card_ids.append(deck_card.group(1))
+        return self.state
+
+
+class ArenaLogParser:
+    """解析两类竞技场模式、选牌、传说首抓及败局重选状态。"""
+
+    def __init__(self) -> None:
+        self.state = ArenaLogState()
+
+    def parse(self, line: str) -> ArenaLogState:
+        text = line.strip()
+        lower = text.lower()
+        try:
+            data = json.loads(text)
+        except (json.JSONDecodeError, TypeError):
+            data = None
+        if isinstance(data, dict):
+            lower += " " + " ".join(str(value) for value in data.values() if isinstance(value, (str, int)))
+            event = str(data.get("event", data.get("type", ""))).lower()
+            if event:
+                lower += " " + event
+            mode = str(data.get("mode", "")).lower()
+            if mode in {"arena", "the arena", "普通竞技场"}:
+                self.state.mode = MODE_ARENA
+            elif mode in {"underground", "the underground", "地下竞技场"}:
+                self.state.mode = MODE_UNDERGROUND
+            for key, attr in (("wins", "wins"), ("losses", "losses")):
+                if key in data:
+                    setattr(self.state, attr, max(0, int(data[key])))
+            if isinstance(data.get("cards"), list):
+                self.state.picks = [str(card.get("id", card.get("cardId", ""))) if isinstance(card, dict) else str(card) for card in data["cards"]]
+        if "the underground" in lower or "underground" in lower or "地下竞技场" in text:
+            self.state.mode = MODE_UNDERGROUND
+        elif "the arena" in lower or "arena" in lower or "普通竞技场" in text or "竞技场" in text:
+            self.state.mode = MODE_ARENA
+        if any(token in lower for token in ("draft_start", "draft start", "drafting", "pick_offer", "pick offer", "开始选牌")):
+            self.state.draft_status = "drafting"
+        elif any(token in lower for token in ("draft_complete", "draft complete", "deck complete", "选牌完成")):
+            self.state.draft_status = "complete"
+            if self.state.redraft_available and self.state.arena.mode == MODE_UNKNOWN:
+                self.state.mode = MODE_UNKNOWN
+        if any(token in lower for token in ("legendary pack", "legendary_pack", "首抓传说", "传说包")):
+            self.state.first_pick_legendary_pack = True
+            self.state.draft_status = "drafting"
+        if any(token in lower for token in ("redraft", "re-draft", "败局重选", "重选")):
+            self.state.redraft_available = True
+            self.state.draft_status = "redraft"
+        if isinstance(data, dict) and data.get("redraft") is not None:
+            self.state.redraft_available = bool(data["redraft"])
+            if self.state.redraft_available:
+                self.state.draft_status = "redraft"
+        if "win" in lower or "胜场" in text:
+            match = re.search(r"(?:wins?|胜场)\s*[=:]?\s*(\d+)", lower)
+            if match:
+                self.state.wins = int(match.group(1))
+            elif isinstance(data, dict) and "wins" not in data:
+                self.state.wins = max(self.state.wins, 1)
+        if "loss" in lower or "败场" in text or "败局" in text:
+            match = re.search(r"(?:loss(?:es)?|败场)\s*[=:]?\s*(\d+)", lower)
+            if match:
+                self.state.losses = int(match.group(1))
+            elif isinstance(data, dict) and "losses" not in data:
+                self.state.losses = max(self.state.losses, 1)
+        pick = re.search(r"(?:picked|pick|cardid|card_id)\s*[=: ]\s*[\"']?([A-Z0-9_]+)", text, re.I)
+        if pick and self.state.draft_status in {"drafting", "redraft"}:
+            self.state.picks.append(pick.group(1))
+        return self.state
+
+
+@dataclass(slots=True)
+class LogModeState:
+    mode: str = MODE_UNKNOWN
+    decks: DeckLogState = field(default_factory=DeckLogState)
+    arena: ArenaLogState = field(default_factory=ArenaLogState)
+
+
+class LogModeAdapter:
+    def __init__(self) -> None:
+        self.decks = DecksLogParser()
+        self.arena = ArenaLogParser()
+        self.state = LogModeState()
+
+    def apply(self, log_name: str, line: str) -> LogModeState:
+        if log_name.lower() == "decks.log":
+            self.state.decks = self.decks.parse(line)
+        elif log_name.lower() == "arena.log":
+            self.state.arena = self.arena.parse(line)
+        elif log_name.lower() == "loadingscreen.log":
+            scene = line.strip().lower()
+            if "packopening" in scene:
+                self.state.mode = MODE_PACK_OPENING
+            elif any(token in scene for token in ("hub", "gameplay", "draft", "collectionmanager")):
+                if "draft" in scene:
+                    self.state.mode = self.state.arena.mode if self.state.arena.mode != MODE_UNKNOWN else MODE_UNKNOWN
+                elif "gameplay" in scene:
+                    self.state.mode = MODE_UNKNOWN
+                elif self.state.decks.ranked_deck_id:
+                    self.state.mode = MODE_RANKED
+                else:
+                    self.state.mode = MODE_UNKNOWN
+        if self.state.arena.mode != MODE_UNKNOWN and self.state.arena.draft_status in {"drafting", "redraft", "complete"}:
+            self.state.mode = self.state.arena.mode
+        elif log_name.lower() == "decks.log" and self.state.decks.ranked_deck_id:
+            self.state.mode = MODE_RANKED
+        return self.state

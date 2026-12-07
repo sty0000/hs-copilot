@@ -1,0 +1,162 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import sys
+from collections.abc import Awaitable, Callable, Iterable
+from pathlib import Path
+
+LOG_NAMES = ("Power.log", "Zone.log", "LoadingScreen.log", "Decks.log", "Arena.log")
+SESSION_PATTERN = re.compile(r"^Hearthstone_(\d{4}_\d{2}_\d{2}_\d{2}_\d{2}_\d{2})$")
+_REGISTRY_UNINSTALL_KEYS = (
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Hearthstone",
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Hearthstone",
+)
+
+
+def _registry_logs_roots() -> Iterable[Path]:
+    """从已知 Hearthstone 卸载项只读推导 Logs 目录。"""
+    if sys.platform != "win32":
+        return ()
+    try:
+        import winreg
+    except ImportError:
+        return ()
+
+    roots: list[Path] = []
+    for subkey in _REGISTRY_UNINSTALL_KEYS:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey) as key:
+                install_location, _ = winreg.QueryValueEx(key, "InstallLocation")
+        except OSError:
+            continue
+        if isinstance(install_location, str) and install_location.strip():
+            roots.append(Path(install_location) / "Logs")
+    return roots
+
+
+def _candidate_logs_roots() -> Iterable[Path]:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    program_data = os.environ.get("PROGRAMDATA")
+    program_files = os.environ.get("PROGRAMFILES")
+    program_files_x86 = os.environ.get("PROGRAMFILES(X86)")
+    for base in (local_app_data, program_data, program_files, program_files_x86):
+        if base:
+            root = Path(base)
+            yield root / "Blizzard" / "Hearthstone" / "Logs"
+            yield root / "Hearthstone" / "Logs"
+            yield root / "Battle.net" / "Hearthstone" / "Logs"
+
+
+def discover_logs_roots(extra_roots: Iterable[str | Path] = ()) -> list[Path]:
+    """返回可访问的 Logs 根目录；不会创建、修改或删除用户文件。"""
+    override = os.environ.get("HS_LOGS_DIR")
+    if override is not None:
+        candidates = [Path(override).expanduser()] if override.strip() else []
+    else:
+        candidates = [Path(item).expanduser() for item in extra_roots]
+        candidates.extend(_registry_logs_roots())
+        candidates.extend(_candidate_logs_roots())
+
+    found: list[Path] = []
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved.is_dir() and resolved not in found:
+            found.append(resolved)
+    return found
+
+
+def newest_session(logs_root: str | Path) -> Path | None:
+    root = Path(logs_root)
+    sessions: list[tuple[str, Path]] = []
+    try:
+        children = root.iterdir()
+    except OSError:
+        return None
+    for child in children:
+        if not child.is_dir():
+            continue
+        match = SESSION_PATTERN.match(child.name)
+        if match:
+            sessions.append((match.group(1), child))
+    return max(sessions, key=lambda item: item[0])[1] if sessions else None
+
+
+class HearthstoneLogWatcher:
+    """轮询最新日志会话，只读增量读取并回调原始日志行。"""
+
+    LOG_NAMES = LOG_NAMES
+
+    def __init__(
+        self,
+        roots: Iterable[str | Path] = (),
+        callback: Callable[[str, str, Path], Awaitable[None] | None] | None = None,
+        interval: float = 0.5,
+    ) -> None:
+        self._configured_roots = [Path(root).expanduser() for root in roots]
+        self.callback = callback
+        self.interval = max(0.05, interval)
+        self.active_root: Path | None = None
+        self.active_session: Path | None = None
+        self._offsets: dict[Path, int] = {}
+        self._stop = asyncio.Event()
+
+    @property
+    def discovered_roots(self) -> list[Path]:
+        return discover_logs_roots(self._configured_roots)
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    async def poll_once(self) -> list[tuple[str, str, Path]]:
+        roots = self.discovered_roots
+        events: list[tuple[str, str, Path]] = []
+        sessions = [(session, root) for root in roots if (session := newest_session(root))]
+        if not sessions:
+            self.active_root = None
+            self.active_session = None
+            return events
+        session, root = max(sessions, key=lambda item: item[0].name)
+        if session != self.active_session:
+            self._offsets.clear()
+            self.active_session = session
+        self.active_root = root
+        for name in LOG_NAMES:
+            path = session / name
+            try:
+                size = path.stat().st_size
+                offset = self._offsets.get(path, 0)
+                if size < offset:
+                    offset = 0
+                with path.open("r", encoding="utf-8", errors="replace") as handle:
+                    handle.seek(offset)
+                    lines = handle.readlines()
+                    self._offsets[path] = handle.tell()
+            except OSError:
+                continue
+            for line in lines:
+                event = (name, line.rstrip("\r\n"), path)
+                events.append(event)
+                if self.callback:
+                    result = self.callback(*event)
+                    if asyncio.iscoroutine(result):
+                        await result
+        return events
+
+    async def run(self) -> None:
+        while not self._stop.is_set():
+            await self.poll_once()
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=self.interval)
+            except asyncio.TimeoutError:
+                pass
+
+
+if __name__ == "__main__":
+    roots = discover_logs_roots(sys.argv[1:])
+    for root in roots:
+        print(root)

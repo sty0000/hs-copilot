@@ -1,0 +1,12 @@
+{
+  "id": "pack_opening",
+  "name": "开包五槽颜色识别",
+  "start": "slot1",
+  "nodes": [
+    {"id": "slot1", "type": "ColorMatch", "roi": [0.08, 0.24, 0.14, 0.5], "color": [255, 215, 0], "hsv": {"h": [35, 65], "s": [40, 100], "v": [40, 100]}, "min_pixels": 1, "next": "slot2", "on_error": "slot2"},
+    {"id": "slot2", "type": "ColorMatch", "roi": [0.25, 0.24, 0.14, 0.5], "color": [255, 215, 0], "hsv": {"h": [35, 65], "s": [40, 100], "v": [40, 100]}, "min_pixels": 1, "next": "slot3", "on_error": "slot3"},
+    {"id": "slot3", "type": "ColorMatch", "roi": [0.42, 0.24, 0.14, 0.5], "color": [255, 215, 0], "hsv": {"h": [35, 65], "s": [40, 100], "v": [40, 100]}, "min_pixels": 1, "next": "slot4", "on_error": "slot4"},
+    {"id": "slot4", "type": "ColorMatch", "roi": [0.59, 0.24, 0.14, 0.5], "color": [255, 215, 0], "hsv": {"h": [35, 65], "s": [40, 100], "v": [40, 100]}, "min_pixels": 1, "next": "slot5", "on_error": "slot5"},
+    {"id": "slot5", "type": "ColorMatch", "roi": [0.76, 0.24, 0.14, 0.5], "color": [255, 215, 0], "hsv": {"h": [35, 65], "s": [40, 100], "v": [40, 100]}, "min_pixels": 1, "next": null, "on_error": null}
+  ]
+}
