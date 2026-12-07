@@ -150,6 +150,12 @@ def _box(image: Image.Image, node: dict[str, Any]) -> Image.Image:
     return image.crop((max(0, round(x)), max(0, round(y)), min(image.width, round(x + w)), min(image.height, round(y + h))))
 
 
+def _rgb_pixels(image: Image.Image):
+    rgb = image.convert("RGB")
+    flattened = getattr(rgb, "get_flattened_data", None)
+    return flattened() if flattened else rgb.getdata()
+
+
 def _run_node(node: dict[str, Any], image: Image.Image) -> dict[str, Any]:
     kind = str(node.get("type", "")).lower()
     patch = _box(image, node)
@@ -158,7 +164,8 @@ def _run_node(node: dict[str, Any], image: Image.Image) -> dict[str, Any]:
     if kind == "anchor":
         target = tuple(node.get("color", [255, 255, 255]))
         tolerance = int(node.get("tolerance", 12))
-        hits = sum(1 for pixel in patch.resize((min(patch.width, 80), min(patch.height, 80))).convert("RGB").getdata() if max(abs(pixel[i] - target[i]) for i in range(3)) <= tolerance)
+        pixels = _rgb_pixels(patch.resize((min(patch.width, 80), min(patch.height, 80))))
+        hits = sum(1 for pixel in pixels if max(abs(pixel[i] - target[i]) for i in range(3)) <= tolerance)
         return {"matched": hits >= int(node.get("min_pixels", 1)), "pixels": hits}
     if kind == "colormatch":
         # RGB target is used to keep this dependency-free, then hue/saturation/value bounds are tested.
@@ -167,7 +174,7 @@ def _run_node(node: dict[str, Any], image: Image.Image) -> dict[str, Any]:
         hsv = colorsys.rgb_to_hsv(*(v / 255 for v in target))
         target_hsv = [hsv[0] * 360, hsv[1] * 100, hsv[2] * 100]
         bounds = node.get("hsv", {"h": [target_hsv[0] - 12, target_hsv[0] + 12], "s": [max(0, target_hsv[1] - 20), 100], "v": [max(0, target_hsv[2] - 20), 100]})
-        pixels = patch.convert("RGB").resize((min(patch.width, 80), min(patch.height, 80))).getdata()
+        pixels = _rgb_pixels(patch.resize((min(patch.width, 80), min(patch.height, 80))))
         hits = 0
         for rgb in pixels:
             h, s, v = colorsys.rgb_to_hsv(*(c / 255 for c in rgb))
