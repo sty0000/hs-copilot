@@ -6,6 +6,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from app.arena.vision import recognize_screenshot
+from app.vision import pipeline
 from app.vision.pipeline import PipelineRegistry, WindowCaptureAdapter
 
 
@@ -45,6 +46,78 @@ def test_pipeline_recursively_rejects_action_fields(tmp_path):
     (path / "unsafe.json").write_text(json.dumps({"id": "unsafe", "nodes": [{"id": "x", "type": "ROI", "config": {"nested": {"click": True}}}]}), encoding="utf-8")
     with pytest.raises(ValueError, match="forbidden"):
         PipelineRegistry(path)
+
+
+def test_template_match_uses_template_resource(tmp_path, monkeypatch):
+    template_dir = tmp_path / "templates"
+    template_dir.mkdir()
+    Image.new("RGB", (8, 8), "gold").save(template_dir / "anchor.png")
+    monkeypatch.setattr(pipeline, "get_template_resource_dir", lambda: template_dir)
+    registry = PipelineRegistry(tmp_path / "pipelines")
+    registry.pipelines = {"match": {"id": "match", "nodes": [
+        {"id": "template", "type": "TemplateMatch", "template": "anchor.png", "threshold": 1.0, "next": None},
+    ]}}
+
+    result = registry.run("match", Image.new("RGB", (8, 8), "gold"))
+
+    assert result["results"][0]["result"]["matched"] is True
+
+
+def test_template_match_rejects_path_outside_template_resource(tmp_path, monkeypatch):
+    template_dir = tmp_path / "templates"
+    template_dir.mkdir()
+    outside_template = tmp_path / "outside.png"
+    Image.new("RGB", (8, 8), "gold").save(outside_template)
+    monkeypatch.setattr(pipeline, "get_template_resource_dir", lambda: template_dir)
+    registry = PipelineRegistry(tmp_path / "pipelines")
+    registry.pipelines = {"match": {"id": "match", "nodes": [
+        {"id": "template", "type": "TemplateMatch", "template": "../outside.png", "next": None},
+    ]}}
+
+    result = registry.run("match", Image.new("RGB", (8, 8), "gold"))
+
+    assert "template path must remain" in result["results"][0]["error"]
+
+    registry.pipelines["match"]["nodes"][0]["template"] = str(outside_template)
+    result = registry.run("match", Image.new("RGB", (8, 8), "gold"))
+    assert "template path must remain" in result["results"][0]["error"]
+
+
+def test_template_match_rejects_external_symlink(tmp_path, monkeypatch):
+    template_dir = tmp_path / "templates"
+    template_dir.mkdir()
+    outside_template = tmp_path / "outside.png"
+    Image.new("RGB", (8, 8), "gold").save(outside_template)
+    linked_template = template_dir / "linked.png"
+    try:
+        linked_template.symlink_to(outside_template)
+    except OSError as exc:
+        pytest.skip(f"symlink unavailable: {exc}")
+    monkeypatch.setattr(pipeline, "get_template_resource_dir", lambda: template_dir)
+    registry = PipelineRegistry(tmp_path / "pipelines")
+    registry.pipelines = {"match": {"id": "match", "nodes": [
+        {"id": "template", "type": "TemplateMatch", "template": "linked.png", "next": None},
+    ]}}
+
+    result = registry.run("match", Image.new("RGB", (8, 8), "gold"))
+
+    assert "template path must remain" in result["results"][0]["error"]
+
+
+def test_template_match_rejects_zero_size_roi(tmp_path, monkeypatch):
+    template_dir = tmp_path / "templates"
+    template_dir.mkdir()
+    Image.new("RGB", (8, 8), "gold").save(template_dir / "anchor.png")
+    monkeypatch.setattr(pipeline, "get_template_resource_dir", lambda: template_dir)
+    registry = PipelineRegistry(tmp_path / "pipelines")
+    registry.pipelines = {"match": {"id": "match", "nodes": [
+        {"id": "template", "type": "TemplateMatch", "roi": [1, 1, 0, 0], "template": "anchor.png", "next": None},
+    ]}}
+
+    result = registry.run("match", Image.new("RGB", (8, 8), "gold"))
+
+    assert "positive dimensions" in result["results"][0]["error"]
+
 
 
 def test_pack_opening_has_five_color_slots():

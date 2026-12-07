@@ -42,6 +42,10 @@
     ],
     "extraResources": [
       {
+        "from": "build/icon.ico",
+        "to": "build/icon.ico"
+      },
+      {
         "from": "../backend",
         "to": "backend",
         "filter": [
@@ -71,6 +75,7 @@
       }
     ],
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         {
           "target": "portable",
@@ -83,5 +88,8 @@
     "portable": {
       "artifactName": "${productName}-${version}-portable.${ext}"
     }
+  },
+  "overrides": {
+    "tar": "^8.1.4"
   }
 }

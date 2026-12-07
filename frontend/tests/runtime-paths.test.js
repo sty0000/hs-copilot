@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import fs from 'node:fs'
 import path from 'node:path'
 import runtimePaths from '../electron/runtime-paths.cjs'
 
@@ -33,5 +34,28 @@ describe('Electron runtime directories', () => {
     })
     expect(directories.logs).toBe(path.join('C:/project', 'runtime', 'logs'))
     expect(directories.data).toBe(path.join('C:/project', 'backend', 'data'))
+  })
+
+  it('ships a valid multi-size ICO application icon', () => {
+    const iconPath = path.resolve(import.meta.dirname, '..', 'build', 'icon.ico')
+    const icon = fs.readFileSync(iconPath)
+    expect(fs.existsSync(iconPath)).toBe(true)
+    expect(icon.subarray(0, 4)).toEqual(Buffer.from([0x00, 0x00, 0x01, 0x00]))
+
+    const count = icon.readUInt16LE(4)
+    expect(count).toBe(6)
+    const sizes = new Set()
+    for (let index = 0; index < count; index += 1) {
+      const entry = 6 + index * 16
+      const width = icon[entry] || 256
+      const height = icon[entry + 1] || 256
+      const byteLength = icon.readUInt32LE(entry + 8)
+      const offset = icon.readUInt32LE(entry + 12)
+      expect(width).toBe(height)
+      expect(offset).toBeGreaterThanOrEqual(6 + count * 16)
+      expect(offset + byteLength).toBeLessThanOrEqual(icon.length)
+      sizes.add(width)
+    }
+    expect([...sizes].sort((left, right) => left - right)).toEqual([16, 32, 48, 64, 128, 256])
   })
 })
