@@ -127,11 +127,19 @@ function toggleOverlay() {
   else showOverlay()
 }
 
+function dashboardIconPath() {
+  const iconPath = app.isPackaged
+    ? path.join(resourceRoot(), 'build', 'icon.ico')
+    : path.join(__dirname, '..', 'build', 'icon.ico')
+  return fs.existsSync(iconPath) ? iconPath : undefined
+}
+
 function createWindows() {
   dashboard = new BrowserWindow({
     width: 1280,
     height: 820,
     show: true,
+    icon: dashboardIconPath(),
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true },
   })
   void dashboard.loadURL(appUrl('dashboard'))

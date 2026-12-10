@@ -183,10 +183,15 @@ def _run_node(node: dict[str, Any], image: Image.Image) -> dict[str, Any]:
                 hits += 1
         return {"matched": hits >= int(node.get("min_pixels", 1)), "pixels": hits}
     if kind in {"templatematch", "template_match"}:
+        if patch.width <= 0 or patch.height <= 0:
+            raise ValueError("template match ROI must have positive dimensions")
+        template_dir = get_template_resource_dir().resolve()
         template_path = Path(node["template"])
-        if not template_path.is_absolute():
-            template_path = get_template_resource_dir() / template_path
-        template = Image.open(template_path).convert("RGB").resize(patch.size)
+        resolved_template_path = (template_dir / template_path).resolve() if not template_path.is_absolute() else template_path.resolve()
+        if not resolved_template_path.is_relative_to(template_dir):
+            raise ValueError("template path must remain within the template resource directory")
+        with Image.open(resolved_template_path) as source_template:
+            template = source_template.convert("RGB").resize(patch.size)
         diff = ImageStat.Stat(ImageChops.difference(patch.convert("RGB"), template)).mean
         score = 1 - sum(diff) / (3 * 255)
         return {"matched": score >= float(node.get("threshold", 0.9)), "score": score}
