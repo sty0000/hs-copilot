@@ -110,6 +110,11 @@ class PuzzleSolution:
     all_solutions: list[list[Action]] = field(default_factory=list)
     min_mana: int = 0
     max_damage: int = 0
+    damage: int = 0
+    explored_nodes: int = 0
+    deduplicated_nodes: int = 0
+    upper_bound: int = 0
+    prepruned: bool = False
 
 
 @dataclass(slots=True)
@@ -769,8 +774,7 @@ def _lethal_first(
 def plan_routes(state: GameState, strategy: str = "节奏", beam_width: int = 8, depth: int = 3) -> list[Route]:
     start = time.perf_counter()
     deadline = start + 0.22
-    lethal = solve_lethal(state, strategy, max(0.0, deadline - time.perf_counter()))
-    lethal_damage, lethal_actions = lethal.damage, list(lethal.actions)
+    lethal_damage, lethal_actions = _lethal_first(state, strategy, deadline)
     candidates: list[tuple[GameState, list[Action]]] = [(state, [])]
     for _ in range(depth):
         expanded: list[tuple[GameState, list[Action]]] = []
