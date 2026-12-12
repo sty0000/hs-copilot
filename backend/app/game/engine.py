@@ -590,39 +590,143 @@ def apply_action(state: GameState, action: Action) -> GameState:
     return next_state
 
 
-def solve_lethal(state: GameState, max_solutions: int = 20, max_nodes: int = 4000) -> PuzzleSolution:
+def _state_signature(state: GameState) -> tuple[Any, ...]:
+    def cards(items: list[Card]) -> tuple[tuple[Any, ...], ...]:
+        return tuple(sorted(
+            (
+                card.card_id,
+                card.cost,
+                card.attack,
+                card.health,
+                tuple(sorted(card.tags)),
+                tuple(sorted(card.effects)),
+                card.card_class,
+                card.damage,
+                card.spell_damage,
+                card.can_attack,
+                card.attacks_remaining,
+                card.card_type,
+                card.buff_attack,
+                card.buff_health,
+                card.is_spell,
+                card.can_attack_face,
+            )
+            for card in items
+        ))
+
+    return (
+        state.turn,
+        state.mana,
+        state.hero_health,
+        state.opponent_health,
+        cards(state.hand),
+        cards(state.board),
+        cards(state.opponent_board),
+        tuple(cards([card])[0] for card in state.deck),
+        state.deck_size,
+        state.fatigue,
+        state.my_hero_attack,
+        state.hero_power_cost,
+        state.hero_power_damage,
+        state.hero_power_available,
+    )
+
+
+def state_signature(state: GameState) -> tuple[Any, ...]:
+    """公开的、置换无关的残局搜索状态签名。"""
+    return _state_signature(state)
+
+
+def _damage_upper_bound(state: GameState) -> int:
+    """Return a deliberately optimistic one-turn face-damage bound for safe pruning."""
+    spell_damage = _spell_damage_bonus(state)
+    spell_damage += sum(
+        max(0, card.spell_damage)
+        for card in state.hand
+        if card.cost <= state.mana
+    )
+    total = max(0, state.my_hero_attack)
+    total += sum(
+        max(0, card.attack) * max(0, card.attacks_remaining)
+        for card in state.board
+        if card.can_attack and card.can_attack_face
+    )
+    for card in state.hand:
+        if card.cost > state.mana:
+            continue
+        if "direct_damage" in card.effects or "aoe_enemies" in card.effects:
+            total += max(card.damage, card.attack, 1) + spell_damage
+        if "Charge" in card.tags and "Rush" not in card.tags:
+            total += max(0, card.attack) * (2 if "Windfury" in card.tags else 1)
+        if "buff" in card.effects:
+            total += max(card.buff_attack, card.attack, 0)
+    if state.hero_power_available and state.mana >= state.hero_power_cost:
+        total += max(0, state.hero_power_damage)
+    return total
+
+
+def solve_lethal(
+    state: GameState,
+    max_solutions: int = 20,
+    max_nodes: int = 4000,
+) -> PuzzleSolution:
     if max_solutions < 1 or max_nodes < 1:
         raise ValueError("max_solutions and max_nodes must be at least 1")
-    start_health = state.opponent_health
     initial_mana = state.mana
+    initial_health = state.opponent_health
+    upper_bound = _damage_upper_bound(state)
+    if not any("draw" in card.effects for card in state.hand) and upper_bound < initial_health:
+        return PuzzleSolution(False, upper_bound=upper_bound, prepruned=True)
+
     solutions: list[tuple[list[Action], int]] = []
     max_damage = 0
     nodes = 0
+    deduplicated = 0
+    visited: set[tuple[Any, ...]] = set()
 
     def visit(current: GameState, actions: list[Action]) -> None:
-        nonlocal nodes, max_damage
+        nonlocal nodes, deduplicated, max_damage
         if nodes >= max_nodes or len(solutions) >= max_solutions:
             return
-        nodes += 1
-        max_damage = max(max_damage, start_health - current.opponent_health)
+        max_damage = max(max_damage, initial_health - current.opponent_health)
         if current.opponent_health <= 0:
             solutions.append((actions, initial_mana - current.mana))
             return
-        for option in legal_actions(current):
-            if option.kind == "pass":
+        signature = _state_signature(current)
+        if signature in visited:
+            deduplicated += 1
+            return
+        visited.add(signature)
+        nodes += 1
+        for action in legal_actions(current):
+            if action.kind == "pass":
                 continue
-            updated = apply_action(current, option)
-            if updated == current:
-                continue
-            visit(updated, [*actions, option])
+            updated = apply_action(current, action)
+            if _state_signature(updated) != signature:
+                visit(updated, [*actions, action])
 
     visit(state, [])
-    ordered = sorted(solutions, key=lambda item: (item[1], len(item[0])))
-    return PuzzleSolution(bool(ordered), ordered[0][0] if ordered else [], [actions for actions, _ in ordered],
-                          ordered[0][1] if ordered else 0, max_damage)
+    solutions.sort(key=lambda item: (item[1], len(item[0])))
+    return PuzzleSolution(
+        bool(solutions),
+        solutions[0][0] if solutions else [],
+        [actions for actions, _ in solutions],
+        solutions[0][1] if solutions else 0,
+        max_damage,
+        initial_health if solutions else max_damage,
+        nodes,
+        deduplicated,
+        upper_bound,
+        False,
+    )
 
 
-def _lethal_first(state: GameState, strategy: str, deadline: float, max_nodes: int = 4000) -> tuple[float, list[Action]]:
+def _lethal_first(
+    state: GameState,
+    strategy: str,
+    deadline: float,
+    max_nodes: int = 4000,
+) -> tuple[float, list[Action]]:
     best_damage = 0
     best_actions: list[Action] = []
     visited: set[tuple[int, tuple[str, ...], tuple[str, ...]]] = set()
@@ -662,11 +766,11 @@ def _lethal_first(state: GameState, strategy: str, deadline: float, max_nodes: i
     visit(state, [])
     return best_damage, best_actions
 
-
 def plan_routes(state: GameState, strategy: str = "节奏", beam_width: int = 8, depth: int = 3) -> list[Route]:
     start = time.perf_counter()
     deadline = start + 0.22
-    lethal_damage, lethal_actions = _lethal_first(state, strategy, deadline)
+    lethal = solve_lethal(state, strategy, max(0.0, deadline - time.perf_counter()))
+    lethal_damage, lethal_actions = lethal.damage, list(lethal.actions)
     candidates: list[tuple[GameState, list[Action]]] = [(state, [])]
     for _ in range(depth):
         expanded: list[tuple[GameState, list[Action]]] = []
