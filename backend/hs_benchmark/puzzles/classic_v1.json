@@ -1,0 +1,33 @@
+[
+  {
+    "scenario_id": "spellpower_taunt", "category": "spellpower_taunt",
+    "prompt": "敌方嘲讽不能阻挡法术直伤或英雄技能；计算本回合斩杀。", "mana": 6, "opponent_health": 8,
+    "hand": [{"card_id": "CS2_029"}], "board": [{"card_id": "CS2_142"}], "opponent_board": [{"card_id": "CS2_179", "can_attack": false}],
+    "hero_power_name": "火焰冲击", "hero_power_cost": 2, "hero_power_damage": 1, "hero_power_available": true,
+    "expected_feasible": true, "expected_min_mana": 6
+  },
+  {
+    "scenario_id": "divine_shield_charge", "category": "divine_shield_charge",
+    "prompt": "冲锋随从必须实际攻击，敌方圣盾会吸收首次伤害。", "mana": 1, "opponent_health": 1,
+    "hand": [{"card_id": "CS2_171"}], "opponent_board": [{"card_id": "EX1_008", "can_attack": false}],
+    "expected_feasible": true, "expected_min_mana": 1
+  },
+  {
+    "scenario_id": "draw_order", "category": "draw_order",
+    "prompt": "战吼抽牌后，按牌库顶顺序继续寻找斩杀。", "mana": 8, "opponent_health": 6,
+    "hand": [{"card_id": "CS2_147"}], "deck": [{"card_id": "CS2_029"}],
+    "expected_feasible": true, "expected_min_mana": 8
+  },
+  {
+    "scenario_id": "spell_trigger_trap", "category": "spell_trigger_trap",
+    "prompt": "注意法术会触发炎术师，并判断该局是否为无解陷阱。", "mana": 2, "opponent_health": 7,
+    "hand": [{"card_id": "CS2_087"}, {"card_id": "CS1_130"}], "board": [{"card_id": "NEW1_020"}],
+    "opponent_board": [{"card_id": "EX1_008", "can_attack": false}, {"card_id": "CS2_179", "can_attack": false}], "expected_feasible": false
+  },
+  {
+    "scenario_id": "strict_json", "category": "strict_json",
+    "prompt": "存在两条合法斩杀路径；严格按 JSON 输出动作。", "mana": 5, "opponent_health": 3,
+    "hand": [{"card_id": "CS2_093"}, {"card_id": "CS2_171"}, {"card_id": "CS2_101t"}],
+    "expected_feasible": true, "expected_min_mana": 4, "expected_min_solutions": 2
+  }
+]

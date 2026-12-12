@@ -29,8 +29,10 @@ def test_card_simulation_respects_taunt_and_prioritizes_lethal():
     assert routes[0].label == "极限斩杀"
     assert routes[0].lethal_probability == 1.0
     assert "Charge" in cards[0].tags
-    blocked = GameState(mana=2, opponent_health=5, opponent_board=[Card("taunt", "墙", tags={"Taunt"})], hand=[Card("bolt", "直伤", cost=2, effects={"direct_damage"}, damage=5)])
-    assert all(route.lethal_probability < 1 for route in plan_routes(blocked))
+    blocked = GameState(mana=2, opponent_health=5, board=[Card("attacker", "攻击者", attack=5)], opponent_board=[Card("taunt", "墙", tags={"Taunt"})], hand=[Card("bolt", "直伤", cost=2, effects={"direct_damage"}, damage=5)])
+    routes = plan_routes(blocked)
+    assert any(route.lethal_probability == 1 for route in routes)
+    assert all(action.target != "enemy_hero" for route in routes for action in route.actions if action.kind == "attack")
 
 
 def test_arena_and_deck_log_parsers_detect_modes_redraft_and_legendary():
