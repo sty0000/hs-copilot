@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from app.deck import DeckCodec, build_deck, decode_deckstring
 from app.arena import tiered_arena_picks
 from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_json, monte_carlo_outs, plan_routes
+from app.game.scenario_eval import evaluate_routes_with_cvar
 from app.knowledge import KnowledgeStore
 from app.llm import ContextAssembler, LLMEndpoint, LLMRouter, SolverAnchor, analyze_with_dag, gate_and_rerank, review_game_over
 from app.logs import LogModeAdapter
@@ -222,6 +223,8 @@ def add_phase3a_routes(
             bindings = get_store().llm_bindings()
             endpoint = str(request.get("endpoint") or bindings.get("local_endpoint") or "llama-local")
             routes = plan_routes(state, str(request.get("strategy", "节奏")), max_routes=top_k)
+            if risk_by_line is None:
+                risk_by_line = evaluate_routes_with_cvar(state, routes)
             result = await gate_and_rerank(
                 state,
                 routes,
@@ -239,8 +242,19 @@ def add_phase3a_routes(
 
         selected = result["chosen_line_id"]
         chosen_actions = [action.description for action in routes[selected].actions] if 0 <= selected < len(routes) else []
+        anchors_summary = {
+            line_id: {
+                "j_risk": anchor.j_risk,
+                "cvar": anchor.cvar,
+                "mean_value": anchor.mean_value,
+                "has_uncompiled_tier3_cards": anchor.has_uncompiled_tier3_cards,
+                "risk_anchor_source": "injected" if raw_risk_by_line is not None else "cvar",
+            }
+            for line_id, anchor in (risk_by_line or {}).items()
+        }
         return {
             **result,
+            "risk_anchor_source": "injected" if raw_risk_by_line is not None else "cvar",
             "chosen_actions": chosen_actions,
             "lethal_actions": result.get("lethal_actions", []),
             "routes": [
@@ -250,6 +264,7 @@ def add_phase3a_routes(
                     "score": route.score,
                     "lethal_probability": route.lethal_probability,
                     "die_next_turn_probability": route.die_next_turn_probability,
+                    "risk": anchors_summary.get(index),
                     "actions": [action.description for action in route.actions],
                 }
                 for index, route in enumerate(routes)

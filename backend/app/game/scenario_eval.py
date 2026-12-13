@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+from typing import Iterable, Sequence
+
+from app.llm.ranking import RiskAnchors, anchors_from_risk_evaluation
+
+from .belief import DeckPrototype, HierarchicalBelief, hypergeometric_draw_probability
+from .engine import Action, Card, GameState, Route, apply_action
+from .risk_eval import LinearValue, PHI_DIMENSION, evaluate_risk
+
+
+_DEFAULT_PROTOTYPES = (
+    DeckPrototype("pressure", {"FACE_DAMAGE": 4, "CLEAR": 1, "DEVELOP": 3, "OTHER": 22}, 0.5),
+    DeckPrototype("control", {"FACE_DAMAGE": 1, "CLEAR": 4, "DEVELOP": 2, "OTHER": 23}, 0.5),
+)
+
+
+def _default_belief(state: GameState) -> HierarchicalBelief:
+    return HierarchicalBelief(
+        _DEFAULT_PROTOTYPES,
+        epsilon=0.02,
+        deck_size=float(state.opponent_deck_size),
+    )
+
+
+def _belief_for_state(belief: HierarchicalBelief, state: GameState) -> HierarchicalBelief:
+    """Synchronize deck size without treating ambiguous played cards as opponent evidence."""
+    return HierarchicalBelief(
+        prototypes=belief.prototypes,
+        epsilon=belief.epsilon,
+        outlier_background=belief.outlier_background,
+        observed=list(belief.observed),
+        created_observed=list(belief.created_observed),
+        deck_size=float(state.opponent_deck_size),
+    )
+
+
+def _apply_route(state: GameState, route: Route) -> GameState:
+    result = state
+    for action in route.actions:
+        result = apply_action(result, action)
+    return result
+
+
+def _remaining_category_counts(
+    prototype: DeckPrototype,
+    observed: Sequence[str],
+    deck_size: int,
+) -> dict[str, float]:
+    """Estimate remaining category counts after explicit deck observations.
+
+    Unobserved cards removed since the prototype was defined are treated as a
+    random sample from that prototype; recognized category observations are
+    subtracted before scaling the remaining pool to the current deck size.
+    """
+    counts = {key: max(0.0, float(value)) for key, value in prototype.cards.items()}
+    initial_total = sum(counts.values())
+    if initial_total <= 0:
+        return {key: 0.0 for key in counts}
+
+    observed_counts = {key: 0 for key in counts}
+    for card_id in observed:
+        if card_id in observed_counts:
+            observed_counts[card_id] += 1
+    for key, count in observed_counts.items():
+        counts[key] = max(0.0, counts[key] - count)
+
+    # Unrecognized observations are treated as random removals from the unobserved pool.
+    # Their impact is captured by scaling to the current deck size below.
+    known_total = sum(observed_counts.values())
+    unobserved_pool = max(0.0, initial_total - known_total)
+    if unobserved_pool <= 0:
+        return {key: 0.0 for key in counts}
+    remaining_fraction = min(1.0, max(0.0, deck_size / unobserved_pool))
+    return {key: count * remaining_fraction for key, count in counts.items()}
+
+
+def _event_successor(state: GameState, event: str) -> GameState:
+    """Apply one deterministic opponent-response event to an after-route state."""
+    result = state.copy()
+    if event == "clear":
+        result.board = []
+    elif event == "face":
+        result.hero_health = max(0, result.hero_health - 5)
+    elif event == "develop":
+        result.opponent_board.append(
+            Card("scenario-threat", "威胁", attack=4, health=4, can_attack=False)
+        )
+    return result
+
+
+def _normalise(items: Iterable[tuple[GameState, float]]) -> list[tuple[GameState, float]]:
+    positive = [(state, float(weight)) for state, weight in items if weight > 0]
+    if not positive:
+        raise ValueError("scenario construction produced no positive probability")
+    total = sum(weight for _, weight in positive)
+    return [(state, weight / total) for state, weight in positive]
+
+
+def _merge_equivalent_states(
+    items: Iterable[tuple[GameState, float]],
+) -> list[tuple[GameState, float]]:
+    """Combine archetype/event paths that lead to the same full game state."""
+    merged: list[tuple[GameState, float]] = []
+    for state, weight in items:
+        for index, (existing, existing_weight) in enumerate(merged):
+            if existing == state:
+                merged[index] = (existing, existing_weight + weight)
+                break
+        else:
+            merged.append((state, weight))
+    return merged
+
+
+def _severity(state: GameState, value_model: LinearValue | None = None) -> float | tuple[int, int, int]:
+    """Order scenarios from worst to safest; lower means a worse outcome."""
+    if value_model is not None:
+        return float(value_model(state))
+    return (
+        state.hero_health,
+        len(state.board),
+        -sum(card.attack for card in state.opponent_board),
+    )
+
+
+def build_weighted_successors(
+    state: GameState,
+    route: Route,
+    belief: HierarchicalBelief | None,
+    *,
+    value_model: LinearValue | None = None,
+    top_n_archetypes: int = 3,
+    max_scenarios: int = 12,
+) -> list[tuple[GameState, float]]:
+    """Build finite, mutually exclusive opponent-response scenarios from deck belief.
+
+    If pruning is necessary, retain the most likely trunk and the worst scenario under
+    the selected value model (or the explicit deterministic safety ordering).
+    """
+    if top_n_archetypes < 1 or max_scenarios < 1:
+        raise ValueError("top_n_archetypes and max_scenarios must be positive")
+    after_route = _apply_route(state, route)
+    if after_route.opponent_health <= 0:
+        return [(after_route, 1.0)]
+
+    active_belief = _belief_for_state(belief or _default_belief(state), state)
+    posterior = sorted(
+        active_belief.posterior().items(),
+        key=lambda item: (-item[1], item[0]),
+    )[:top_n_archetypes]
+    posterior_total = sum(weight for _, weight in posterior)
+    if posterior_total <= 0:
+        return [(after_route, 1.0)]
+
+    prototypes = {prototype.name: prototype for prototype in active_belief.prototypes}
+    scenarios: list[tuple[GameState, float]] = []
+    deck_size = int(round(active_belief.deck_size))
+    if deck_size <= 0:
+        return [(after_route, 1.0)]
+    for name, archetype_weight in posterior:
+        prototype = prototypes[name]
+        category_counts = _remaining_category_counts(prototype, active_belief.observed, deck_size)
+        event_weights = {
+            "clear": hypergeometric_draw_probability(category_counts.get("CLEAR", 0), deck_size),
+            "face": hypergeometric_draw_probability(category_counts.get("FACE_DAMAGE", 0), deck_size),
+            "develop": hypergeometric_draw_probability(category_counts.get("DEVELOP", 0), deck_size),
+        }
+        event_total = sum(event_weights.values())
+        event_weights["none"] = max(0.0, 1.0 - event_total)
+        archetype_weight /= posterior_total
+        scenarios.extend(
+            (
+                _event_successor(after_route, event),
+                archetype_weight * weight,
+            )
+            for event, weight in event_weights.items()
+        )
+
+    scenarios = _merge_equivalent_states(scenarios)
+    scenarios = _normalise(scenarios)
+    if len(scenarios) > max_scenarios:
+        likely_indices = sorted(
+            range(len(scenarios)), key=lambda index: scenarios[index][1], reverse=True
+        )
+        worst_index = min(
+            range(len(scenarios)),
+            key=lambda index: _severity(scenarios[index][0], value_model),
+        )
+        kept_indices = likely_indices[:max_scenarios]
+        if worst_index not in kept_indices:
+            kept_indices[-1] = worst_index
+        dropped_mass = sum(
+            weight for index, (_, weight) in enumerate(scenarios)
+            if index not in kept_indices
+        )
+        kept = [scenarios[index] for index in kept_indices]
+        kept = [
+            (scenario, weight + dropped_mass if index == worst_index else weight)
+            for index, (scenario, weight) in zip(kept_indices, kept, strict=True)
+        ]
+        scenarios = kept
+    return scenarios
+
+
+def _default_value_model() -> LinearValue:
+    theta = [0.0] * PHI_DIMENSION
+    theta[3] = 2.5
+    theta[4] = -2.5
+    theta[13] = 1.2
+    theta[6] = 0.2
+    return LinearValue(tuple(theta))
+
+
+def evaluate_routes_with_cvar(
+    state: GameState,
+    routes: Sequence[Route],
+    belief: HierarchicalBelief | None = None,
+    *,
+    value_model: LinearValue | None = None,
+    beta_max: float = 0.5,
+    kappa: float = 1.0,
+    tau_lead: float = 0.0,
+    alpha: float = 0.2,
+    top_n_archetypes: int = 3,
+    max_scenarios: int = 12,
+) -> dict[int, RiskAnchors]:
+    if not routes:
+        return {}
+    model = value_model or _default_value_model()
+    anchors: dict[int, RiskAnchors] = {}
+    for index, route in enumerate(routes):
+        successors = build_weighted_successors(
+            state,
+            route,
+            belief,
+            value_model=model,
+            top_n_archetypes=top_n_archetypes,
+            max_scenarios=max_scenarios,
+        )
+        evaluation = evaluate_risk(state, successors, model, beta_max, kappa, tau_lead, alpha)
+        anchors[index] = anchors_from_risk_evaluation(route, evaluation)
+    return anchors

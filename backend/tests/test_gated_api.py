@@ -65,14 +65,14 @@ def test_gated_api_gate1_returns_lethal_actions_without_llm(client, monkeypatch)
     test_client, router = client
     completion = FakeCompletion()
     monkeypatch.setattr(router, "complete", completion)
-
     response = test_client.post("/api/llm/analysis/gated", json={"state": lethal_payload(), "endpoint": "fake"})
-
-    assert response.status_code == 200
     body = response.json()
+    assert response.status_code == 200
     assert body["gate"] == "gate1"
     assert body["llm_used"] is False
     assert body["lethal_actions"]
+    assert body["chosen_actions"]
+    assert body["chosen_actions"] == body["routes"][body["chosen_line_id"]]["actions"]
     assert completion.requests == []
 
 
@@ -80,10 +80,12 @@ def test_gated_api_gate2_single_candidate_and_invalid_parameters(client, monkeyp
     test_client, router = client
     completion = FakeCompletion()
     monkeypatch.setattr(router, "complete", completion)
-
     response = test_client.post("/api/llm/analysis/gated", json={"state": {"mana": 0, "opponent_health": 30}, "endpoint": "fake"})
+    body = response.json()
     assert response.status_code == 200
-    assert response.json()["gate_reason"] == "single_candidate"
+    assert body["gate_reason"] == "single_candidate"
+    assert len(body["routes"]) == 1
+    assert body["chosen_actions"] == body["routes"][body["chosen_line_id"]]["actions"]
     assert completion.requests == []
     assert test_client.post("/api/llm/analysis/gated", json={"state": {}, "top_k": 2}).status_code == 422
     assert test_client.post("/api/llm/analysis/gated", json={"state": {}, "timeout": 0}).status_code == 422
@@ -105,24 +107,43 @@ def test_gated_api_gate2_decisive_risk_gap_short_circuits(client, monkeypatch):
             },
         },
     )
+    body = response.json()
     assert response.status_code == 200
-    assert response.json()["gate_reason"] == "decisive_risk_gap"
-    assert response.json()["chosen_line_id"] == 1
+    assert body["gate_reason"] == "decisive_risk_gap"
+    assert body["chosen_line_id"] == 1
+    assert len(body["routes"]) == 3
+    assert body["chosen_actions"] == body["routes"][1]["actions"]
     assert completion.requests == []
 
 
-def test_gated_api_gate3_prompt_and_tier3_force_rerank(client, monkeypatch):
+def test_gated_api_gate3_defaults_to_real_cvar_and_renders_anchors(client, monkeypatch):
     test_client, router = client
     completion = FakeCompletion('{"chosen_line_id":0,"reason":"fake"}')
     monkeypatch.setattr(router, "complete", completion)
+    response = test_client.post("/api/llm/analysis/gated", json={"state": contested_payload(), "endpoint": "fake"})
+    body = response.json()
+    assert response.status_code == 200
+    assert body["gate"] == "gate3"
+    assert body["risk_anchor_source"] == "cvar"
+    prompt = completion.requests[0][0].prompt
+    assert '"line_id"' in prompt
+    assert '"cvar"' in prompt and '"j_risk"' in prompt
+    assert "api_key" not in prompt.lower()
+    assert len(body["routes"]) == 3
+    assert body["routes"][0]["risk"]["risk_anchor_source"] == "cvar"
+    assert body["routes"][0]["risk"]["cvar"] != body["routes"][0]["score"]
+    assert body["chosen_actions"] == body["routes"][body["chosen_line_id"]]["actions"]
 
+
+def test_gated_api_uncompiled_tier3_forces_gate3_with_injected_anchors(client, monkeypatch):
+    test_client, router = client
+    completion = FakeCompletion('{"chosen_line_id":0,"reason":"fake"}')
+    monkeypatch.setattr(router, "complete", completion)
     response = test_client.post(
         "/api/llm/analysis/gated",
         json={
             "state": contested_payload(tier3=True),
             "endpoint": "fake",
-            "delta_close": 0.25,
-            "tier3_card_ids": ["tier3"],
             "risk_by_line": {
                 "0": {"j_risk": 1.0, "cvar": 0.0, "mean_value": 1.0, "die_next_turn_probability": 0.1, "lethal_probability": 0.0, "has_uncompiled_tier3_cards": False},
                 "1": {"j_risk": 1.0, "cvar": 0.0, "mean_value": 1.0, "die_next_turn_probability": 0.1, "lethal_probability": 0.0, "has_uncompiled_tier3_cards": False},
@@ -130,12 +151,16 @@ def test_gated_api_gate3_prompt_and_tier3_force_rerank(client, monkeypatch):
             },
         },
     )
-
+    body = response.json()
     assert response.status_code == 200
-    assert response.json()["gate"] == "gate3"
-    prompt = completion.requests[0][0].prompt
-    assert '"line_id"' in prompt
-    assert "api_key" not in prompt.lower()
+    assert body["gate"] == "gate3"
+    assert body["risk_anchor_source"] == "injected"
+    assert len(body["routes"]) == 3
+    assert body["routes"][0]["risk"]["has_uncompiled_tier3_cards"] is False
+    assert body["routes"][2]["risk"]["has_uncompiled_tier3_cards"] is True
+    assert body["routes"][0]["risk"]["risk_anchor_source"] == "injected"
+    assert body["routes"][2]["risk"]["risk_anchor_source"] == "injected"
+    assert body["chosen_actions"] == body["routes"][0]["actions"]
 
 
 @pytest.mark.parametrize(
@@ -151,16 +176,21 @@ def test_gated_api_gate3_fallback_boundaries(client, monkeypatch, completion, ex
     monkeypatch.setattr(router, "complete", completion)
     monkeypatch.setattr("app.llm.gating.solve_lethal", lambda state: type("Lethal", (), {"feasible": False, "actions": []})())
     monkeypatch.setattr(
-        "app.llm.gating.plan_routes",
+        "app.routes_phase3a.plan_routes",
         lambda state, strategy, max_routes: [
             Route("A", [], 1.0, 0.0, 0.1),
             Route("B", [], 1.0, 0.0, 0.1),
         ],
     )
+    monkeypatch.setattr(
+        "app.routes_phase3a.evaluate_routes_with_cvar",
+        lambda state, routes: {
+            index: type("Anchor", (), {"j_risk": 1.0, "cvar": 1.0, "mean_value": 1.0, "die_next_turn_probability": 0.1, "lethal_probability": 0.0, "has_uncompiled_tier3_cards": False})()
+            for index, _ in enumerate(routes)
+        },
+    )
     timeout = 0.001 if expected_reason == "timeout" else 5.5
-
     response = test_client.post("/api/llm/analysis/gated", json={"state": contested_payload(), "endpoint": "fake", "timeout": timeout})
-
     assert response.status_code == 200
     assert response.json()["gate"] == "fallback"
     assert response.json()["fallback_reason"] == expected_reason
