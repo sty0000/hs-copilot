@@ -10,7 +10,7 @@ from app.deck import DeckCodec, build_deck, decode_deckstring
 from app.arena import tiered_arena_picks
 from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_json, monte_carlo_outs, plan_routes
 from app.knowledge import KnowledgeStore
-from app.llm import ContextAssembler, LLMEndpoint, LLMRouter, analyze_with_dag, review_game_over
+from app.llm import ContextAssembler, LLMEndpoint, LLMRouter, SolverAnchor, analyze_with_dag, gate_and_rerank, review_game_over
 from app.logs import LogModeAdapter
 
 
@@ -181,6 +181,82 @@ def add_phase3a_routes(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.post("/api/llm/analysis/gated")
+    async def gated_analysis_route(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            top_k = int(request.get("top_k", 3))
+            timeout = float(request.get("timeout", 5.5))
+            delta_close = float(request.get("delta_close", 0.25))
+            if not 3 <= top_k <= 5:
+                raise ValueError("top_k must be in [3, 5]")
+            if timeout <= 0:
+                raise ValueError("timeout must be positive")
+            if delta_close < 0:
+                raise ValueError("delta_close must be non-negative")
+            tier3_card_ids = frozenset(str(item) for item in request.get("tier3_card_ids", []))
+            compiled_card_ids = frozenset(str(item) for item in request.get("compiled_card_ids", []))
+            raw_risk_by_line = request.get("risk_by_line")
+            risk_by_line = None
+            if raw_risk_by_line is not None:
+                if not isinstance(raw_risk_by_line, dict):
+                    raise ValueError("risk_by_line must be an object")
+                required_risk_fields = {
+                    "j_risk", "cvar", "mean_value", "die_next_turn_probability",
+                    "lethal_probability", "has_uncompiled_tier3_cards",
+                }
+                risk_by_line = {}
+                for raw_line_id, raw_anchor in raw_risk_by_line.items():
+                    if not isinstance(raw_anchor, dict) or set(raw_anchor) != required_risk_fields:
+                        raise ValueError("each risk_by_line anchor must have the required fields")
+                    risk_by_line[int(raw_line_id)] = SolverAnchor(
+                        j_risk=float(raw_anchor["j_risk"]),
+                        cvar=float(raw_anchor["cvar"]),
+                        mean_value=float(raw_anchor["mean_value"]),
+                        die_next_turn_probability=float(raw_anchor["die_next_turn_probability"]),
+                        lethal_probability=float(raw_anchor["lethal_probability"]),
+                        has_uncompiled_tier3_cards=bool(raw_anchor["has_uncompiled_tier3_cards"]),
+                    )
+            state = state_from_payload(request.get("state", {}))
+            state.game_mode = mode_adapter.state.mode
+            state.ranked_deck_id = mode_adapter.state.decks.ranked_deck_id
+            bindings = get_store().llm_bindings()
+            endpoint = str(request.get("endpoint") or bindings.get("local_endpoint") or "llama-local")
+            routes = plan_routes(state, str(request.get("strategy", "节奏")), max_routes=top_k)
+            result = await gate_and_rerank(
+                state,
+                routes,
+                router,
+                endpoint,
+                risk_by_line=risk_by_line,
+                tier3_card_ids=tier3_card_ids,
+                compiled_card_ids=compiled_card_ids,
+                delta_close=delta_close,
+                top_k=top_k,
+                timeout=timeout,
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        selected = result["chosen_line_id"]
+        chosen_actions = [action.description for action in routes[selected].actions] if 0 <= selected < len(routes) else []
+        return {
+            **result,
+            "chosen_actions": chosen_actions,
+            "lethal_actions": result.get("lethal_actions", []),
+            "routes": [
+                {
+                    "line_id": index,
+                    "label": route.label,
+                    "score": route.score,
+                    "lethal_probability": route.lethal_probability,
+                    "die_next_turn_probability": route.die_next_turn_probability,
+                    "actions": [action.description for action in route.actions],
+                }
+                for index, route in enumerate(routes)
+            ],
+        }
+
+
     @app.post("/api/matches/{match_id}/review")
     async def game_over_review(match_id: str, request: dict[str, Any] = Body(...)) -> dict[str, Any]:
         state = state_from_payload(request.get("state", {}))
@@ -330,11 +406,44 @@ def add_phase3a_routes(
 
 def state_from_payload(payload: dict[str, Any]) -> GameState:
     def cards(items: list[dict[str, Any]]) -> list[Card]:
-        return [Card(card_id=str(item.get("card_id", item.get("id", "unknown"))), name=str(item.get("name", "未知牌")), cost=int(item.get("cost", 0)), attack=int(item.get("attack", 0)), health=int(item.get("health", 0)), tags=set(item.get("tags", [])), effects=set(item.get("effects", [])), damage=int(item.get("damage", 0))) for item in items]
+        result: list[Card] = []
+        for item in items:
+            tags = set(item.get("tags", []))
+            if item.get("taunt"):
+                tags.add("Taunt")
+            result.append(Card(
+                card_id=str(item.get("card_id", item.get("id", "unknown"))),
+                name=str(item.get("name", "未知牌")),
+                cost=int(item.get("cost", 0)),
+                attack=int(item.get("attack", 0)),
+                health=int(item.get("health", 0)),
+                tags=tags,
+                effects=set(item.get("effects", [])),
+                damage=int(item.get("damage", 0)),
+                spell_damage=int(item.get("spell_damage", 0)),
+                can_attack=bool(item.get("can_attack", True)),
+                attacks_remaining=int(item.get("attacks_remaining", 1)),
+                card_type=str(item.get("card_type", item.get("type", ""))).upper(),
+                buff_attack=int(item.get("buff_attack", 0)),
+                buff_health=int(item.get("buff_health", 0)),
+                is_spell=bool(item.get("is_spell", False)),
+                can_attack_face=bool(item.get("can_attack_face", True)),
+            ))
+        return result
+
     return GameState(
-        turn=int(payload.get("turn", 1)), mana=int(payload.get("mana", 1)),
-        hero_health=int(payload.get("hero_health", 30)), opponent_health=int(payload.get("opponent_health", 30)),
-        hand=cards(payload.get("hand", [])), board=cards(payload.get("board", [])),
-        opponent_board=cards(payload.get("opponent_board", [])), deck_size=int(payload.get("deck_size", 30)),
+        turn=int(payload.get("turn", 1)),
+        mana=int(payload.get("mana", 1)),
+        hero_health=int(payload.get("hero_health", 30)),
+        opponent_health=int(payload.get("opponent_health", 30)),
+        hand=cards(payload.get("hand", [])),
+        board=cards(payload.get("board", [])),
+        opponent_board=cards(payload.get("opponent_board", [])),
+        deck=cards(payload.get("deck", [])),
+        deck_size=int(payload.get("deck_size", 30)),
         opponent_deck_size=int(payload.get("opponent_deck_size", 30)),
+        hero_power_available=bool(payload.get("hero_power_available", False)),
+        hero_power_cost=int(payload.get("hero_power_cost", 2)),
+        hero_power_damage=int(payload.get("hero_power_damage", 0)),
+        my_hero_attack=int(payload.get("my_hero_attack", 0)),
     )
