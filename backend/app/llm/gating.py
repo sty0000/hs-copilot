@@ -1,0 +1,249 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+from app.game import GameState, Route, plan_routes, solve_lethal
+from .ranking import RiskAnchors, default_risk_evaluator
+from .router import LLMRequest
+
+
+@dataclass(frozen=True, slots=True)
+class SolverAnchor:
+    j_risk: float
+    cvar: float
+    mean_value: float
+    die_next_turn_probability: float
+    lethal_probability: float
+    has_uncompiled_tier3_cards: bool
+
+
+def _fallback(
+    line_id: int,
+    route: Route,
+    *,
+    anchor_source: str,
+    reason: str,
+) -> dict[str, Any]:
+    return {
+        "chosen_line_id": line_id,
+        "reason": "Gate3 fallback: engine Top-1 retained",
+        "gate": "fallback",
+        "gate_reason": "gate3_failed",
+        "fallback_reason": reason,
+        "llm_used": False,
+        "risk_anchor_source": anchor_source,
+        "token_usage": None,
+    }
+
+
+async def gate_and_rerank(
+    state: GameState,
+    routes: list[Route],
+    router: Any,
+    endpoint: str,
+    *,
+    risk_by_line: Mapping[int, SolverAnchor | RiskAnchors] | None = None,
+    compiled_card_ids: frozenset[str] = frozenset(),
+    tier3_card_ids: frozenset[str] = frozenset(),
+    delta_close: float = 0.25,
+    top_k: int = 3,
+    timeout: float = 5.5,
+) -> dict[str, Any]:
+    """Apply the solver-anchored three-gate contract to verified engine routes."""
+    if not routes:
+        raise ValueError("routes must contain at least one engine route")
+    if not math.isfinite(delta_close) or delta_close < 0:
+        raise ValueError("delta_close must be a finite non-negative value")
+    if not 3 <= top_k <= 5 or timeout <= 0:
+        raise ValueError("top_k must be in [3, 5] and timeout must be positive")
+
+    def uncompiled(route: Route) -> bool:
+        return any(
+            action.card_id in tier3_card_ids
+            and action.card_id not in compiled_card_ids
+            for action in route.actions
+        )
+
+    def anchor(index: int, route: Route) -> tuple[RiskAnchors | SolverAnchor, str]:
+        if risk_by_line is not None and index in risk_by_line:
+            return risk_by_line[index], "solver"
+        return (
+            default_risk_evaluator(
+                route,
+                has_uncompiled_tier3_cards=uncompiled(route),
+            ),
+            "route_score_fallback",
+        )
+
+    engine_top_index = 0
+    engine_top = routes[engine_top_index]
+    lethal = solve_lethal(state)
+    if lethal.feasible:
+        chosen = next(
+            (
+                index
+                for index, route in enumerate(routes)
+                if route.lethal_probability >= 1.0 or route.label == "极限斩杀"
+            ),
+            engine_top_index,
+        )
+        return {
+            "chosen_line_id": chosen,
+            "reason": "Gate1: solver found feasible lethal",
+            "lethal_actions": [action.description for action in lethal.actions],
+            "gate": "gate1",
+            "gate_reason": "verified_lethal",
+            "fallback_reason": None,
+            "llm_used": False,
+            "risk_anchor_source": anchor(chosen, routes[chosen])[1],
+            "token_usage": None,
+        }
+
+    anchored = [
+        (index, route, *anchor(index, route))
+        for index, route in enumerate(routes[:top_k])
+    ]
+    if any(not math.isfinite(float(risk.j_risk)) for _, _, risk, _ in anchored):
+        raise ValueError("all solver anchors must have finite j_risk")
+    by_risk = sorted(anchored, key=lambda item: (-float(item[2].j_risk), item[0]))
+    best_index, best_route, _, best_source = by_risk[0]
+
+    if len(by_risk) == 1:
+        return {
+            "chosen_line_id": best_index,
+            "reason": "Gate2: single engine candidate",
+            "gate": "gate2",
+            "gate_reason": "single_candidate",
+            "fallback_reason": None,
+            "llm_used": False,
+            "risk_anchor_source": best_source,
+            "token_usage": None,
+        }
+
+    no_uncompiled = not any(
+        risk.has_uncompiled_tier3_cards for _, _, risk, _ in anchored
+    )
+    if (
+        no_uncompiled
+        and float(by_risk[0][2].j_risk) - float(by_risk[1][2].j_risk)
+        >= delta_close
+    ):
+        return {
+            "chosen_line_id": best_index,
+            "reason": "Gate2: risk gap is decisive",
+            "gate": "gate2",
+            "gate_reason": "decisive_risk_gap",
+            "fallback_reason": None,
+            "llm_used": False,
+            "risk_anchor_source": best_source,
+            "token_usage": None,
+        }
+
+    candidates = [
+        {
+            "line_id": line_id,
+            "label": route.label,
+            "actions": [action.description for action in route.actions],
+            "solver_anchors": {
+                "j_risk": risk.j_risk,
+                "cvar": risk.cvar,
+                "mean_value": risk.mean_value,
+                "die_next_turn_probability": risk.die_next_turn_probability,
+                "lethal_probability": risk.lethal_probability,
+                "has_uncompiled_tier3_cards": risk.has_uncompiled_tier3_cards,
+                "risk_anchor_source": source,
+            },
+        }
+        for line_id, route, risk, source in anchored
+    ]
+    prompt = (
+        "在给定候选中选择最佳路线。仅输出JSON对象，且恰含 chosen_line_id（整数）与 reason（字符串）。"
+        "不得添加字段、动作或候选外ID。候选及求解器锚点："
+        + json.dumps(candidates, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    )
+    try:
+        response = await asyncio.wait_for(
+            router.complete(
+                LLMRequest(
+                    prompt,
+                    enable_thinking=False,
+                    max_tokens=160,
+                    timeout=timeout,
+                ),
+                endpoint,
+            ),
+            timeout=timeout,
+        )
+    except asyncio.TimeoutError:
+        return _fallback(best_index, best_route, anchor_source=best_source, reason="timeout")
+    except Exception:
+        return _fallback(best_index, best_route, anchor_source=best_source, reason="router_error")
+
+    if not isinstance(response, dict) or not 200 <= response.get("status_code", 200) < 300:
+        return _fallback(best_index, best_route, anchor_source=best_source, reason="router_error")
+    if response.get("finish_reason") == "length":
+        return _fallback(best_index, best_route, anchor_source=best_source, reason="truncated")
+    text = response.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return _fallback(best_index, best_route, anchor_source=best_source, reason="invalid_schema")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return _fallback(best_index, best_route, anchor_source=best_source, reason="invalid_schema")
+    if not isinstance(parsed, dict) or set(parsed) != {"chosen_line_id", "reason"}:
+        return _fallback(best_index, best_route, anchor_source=best_source, reason="invalid_schema")
+    chosen = parsed["chosen_line_id"]
+    candidate_ids = {line_id for line_id, _, _, _ in anchored}
+    if (
+        isinstance(chosen, bool)
+        or not isinstance(chosen, int)
+        or chosen not in candidate_ids
+        or not isinstance(parsed["reason"], str)
+    ):
+        return _fallback(best_index, best_route, anchor_source=best_source, reason="invalid_schema")
+    return {
+        "chosen_line_id": chosen,
+        "reason": parsed["reason"],
+        "gate": "gate3",
+        "gate_reason": "close_risk_or_uncompiled_tier3",
+        "fallback_reason": None,
+        "llm_used": True,
+        "risk_anchor_source": next(
+            source for line_id, _, _, source in anchored if line_id == chosen
+        ),
+        "token_usage": response.get("usage"),
+    }
+
+
+async def gated_analysis(
+    state: GameState,
+    router: Any,
+    endpoint: str,
+    *,
+    strategy: str = "节奏",
+    risk_by_line: Mapping[int, SolverAnchor | RiskAnchors] | None = None,
+    compiled_card_ids: frozenset[str] = frozenset(),
+    tier3_card_ids: frozenset[str] = frozenset(),
+    delta_close: float = 0.25,
+    top_k: int = 3,
+    timeout: float = 5.5,
+) -> dict[str, Any]:
+    """Generate up to Top-K engine routes, then apply the gate contract."""
+    if not 3 <= top_k <= 5:
+        raise ValueError("top_k must be in [3, 5]")
+    return await gate_and_rerank(
+        state,
+        plan_routes(state, strategy, max_routes=top_k),
+        router,
+        endpoint,
+        risk_by_line=risk_by_line,
+        compiled_card_ids=compiled_card_ids,
+        tier3_card_ids=tier3_card_ids,
+        delta_close=delta_close,
+        top_k=top_k,
+        timeout=timeout,
+    )

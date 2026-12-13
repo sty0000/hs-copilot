@@ -771,7 +771,15 @@ def _lethal_first(
     visit(state, [])
     return best_damage, best_actions
 
-def plan_routes(state: GameState, strategy: str = "节奏", beam_width: int = 8, depth: int = 3) -> list[Route]:
+def plan_routes(
+    state: GameState,
+    strategy: str = "节奏",
+    beam_width: int = 8,
+    depth: int = 3,
+    max_routes: int = 3,
+) -> list[Route]:
+    if max_routes < 1:
+        raise ValueError("max_routes must be positive")
     start = time.perf_counter()
     deadline = start + 0.22
     lethal_damage, lethal_actions = _lethal_first(state, strategy, deadline)
@@ -807,7 +815,7 @@ def plan_routes(state: GameState, strategy: str = "节奏", beam_width: int = 8,
         label = "极限斩杀" if final.opponent_health <= 0 else ("稳健防斩杀" if die_next > 0.65 else "节奏施压")
         routes.append(Route(label, actions, evaluate_state(final, strategy), lethal, die_next,
                             [f"评估分 {evaluate_state(final, strategy):.2f}"], ["effect_simulator", "lethal_dfs", "beam_search"]))
-    return sorted(routes, key=lambda route: (route.label == "极限斩杀", route.score), reverse=True)[:3]
+    return sorted(routes, key=lambda route: (route.label == "极限斩杀", route.score), reverse=True)[:max_routes]
 
 
 def read_archetype(cards_played: Iterable[str], archetypes: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:

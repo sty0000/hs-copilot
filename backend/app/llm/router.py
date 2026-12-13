@@ -88,6 +88,8 @@ class LLMRouter:
             payload["max_tokens"] = request.max_tokens
         if selected.supports_thinking:
             payload["chat_template_kwargs"] = {"enable_thinking": request.enable_thinking}
+            if not request.enable_thinking and "deepseek" in selected.model.lower():
+                payload["thinking"] = {"type": "disabled"}
             if request.enable_thinking and _is_loopback_url(selected.base_url):
                 raise RuntimeError(f"short thinking is unavailable for local llama-server: {selected.name}")
             if request.enable_thinking:
@@ -128,7 +130,13 @@ class LLMRouter:
         cleaned = strip_think(text)
         if not cleaned:
             raise RuntimeError(f"LLM endpoint returned only hidden reasoning: {selected.name}")
-        return {"text": cleaned, "raw": data, "model": selected.model}
+        return {
+            "text": cleaned,
+            "raw": data,
+            "model": selected.model,
+            "finish_reason": choice.get("finish_reason"),
+            "usage": data.get("usage"),
+        }
 
 
 def _chat_completions_url(base_url: str) -> str:
