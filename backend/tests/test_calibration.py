@@ -145,7 +145,7 @@ def test_weight_protocol_rejects_invalid_values_and_existing_output(tmp_path):
 
 
 
-def test_default_value_model_loads_eligible_persisted_weights():
-    assert _default_value_model() != _builtin_value_model()
+def test_default_value_model_keeps_calibration_opt_in():
+    assert _default_value_model() == _builtin_value_model()
     with pytest.raises(ValueError):
         search_ntbea(value_model=LinearValue(tuple([0.0] * PHI_DIMENSION)), match_seeds=(), seed=1)

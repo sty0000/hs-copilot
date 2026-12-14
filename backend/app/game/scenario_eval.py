@@ -205,8 +205,6 @@ def build_weighted_successors(
     return scenarios
 
 
-_DEFAULT_CALIBRATED_WEIGHTS = Path(__file__).with_name("calibrated_weights.json")
-
 
 def _builtin_value_model() -> LinearValue:
     theta = [0.0] * PHI_DIMENSION
@@ -218,8 +216,8 @@ def _builtin_value_model() -> LinearValue:
 
 
 def _default_value_model() -> LinearValue:
-    """Resolve persisted calibrated coefficients, with a stable built-in fallback."""
-    return load_calibrated_weights(_DEFAULT_CALIBRATED_WEIGHTS)
+    """Return the stable built-in model; calibration is opt-in via its loader."""
+    return _builtin_value_model()
 
 
 def load_calibrated_weights(path: str | Path) -> LinearValue:
