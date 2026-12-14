@@ -15,6 +15,7 @@ class SandboxMatch:
     winner: str
     turns: int
     trajectory: list[dict[str, Any]]
+    termination: str = "draw"
 
 
 @dataclass(slots=True)
@@ -71,11 +72,18 @@ def _flip_perspective(state: GameState, next_turn: int | None = None) -> GameSta
         deck_size=state.opponent_deck_size,
         opponent_deck_size=state.deck_size,
         fatigue=state.fatigue,
+        secrets=[],
+        my_hero_attack=state.opponent_hero_attack,
+        opponent_hero_attack=state.my_hero_attack,
         current_player="me",
         match_id=state.match_id,
         game_over=state.game_over,
         game_mode=state.game_mode,
         ranked_deck_id=None,
+        played_cards=[],
+        hero_power_cost=state.hero_power_cost,
+        hero_power_damage=state.hero_power_damage,
+        hero_power_available=state.hero_power_available,
     )
 
 
@@ -88,12 +96,161 @@ def _select_index(policy: ActionPolicy | Callable[[GameState, list[Action]], int
     return index
 
 
+def _run_mini_hs_match(
+    left: GameState,
+    right: GameState | None,
+    max_turns: int,
+    policies: tuple[ActionPolicy | Callable[[GameState, list[Action]], int], ...],
+) -> SandboxMatch:
+    """Run deterministic per-player turns with draw, fatigue, refresh, and hero power."""
+    initial_a = left.copy()
+    initial_b = (right or GameState()).copy()
+    start_turn = max(1, initial_a.turn)
+    health = [initial_a.hero_health, initial_b.hero_health]
+    hands = [initial_a.hand, initial_b.hand]
+    boards = [initial_a.board, initial_b.board]
+    decks = [initial_a.deck.copy(), initial_b.deck.copy()]
+    deck_sizes = [
+        len(decks[0]) if decks[0] else max(0, initial_a.deck_size),
+        len(decks[1]) if decks[1] else max(0, initial_b.deck_size),
+    ]
+    fatigue = [initial_a.fatigue, initial_b.fatigue]
+    mana = [
+        min(10, initial_a.mana if initial_a.mana > 0 else start_turn),
+        min(10, initial_b.mana if initial_b.mana > 0 else start_turn),
+    ]
+    hero_attack = [initial_a.my_hero_attack, initial_b.my_hero_attack]
+    secrets = [list(initial_a.secrets), list(initial_b.secrets)]
+    played_cards: list[list[str]] = [[], []]
+    hero_power = [
+        (initial_a.hero_power_cost, initial_a.hero_power_damage, initial_a.hero_power_available),
+        (initial_b.hero_power_cost, initial_b.hero_power_damage, initial_b.hero_power_available),
+    ]
+    trajectory: list[dict[str, Any]] = []
+
+    def make_view(player: int, turn: int) -> GameState:
+        opponent = 1 - player
+        return GameState(
+            turn=turn,
+            mana=mana[player],
+            hero_health=health[player],
+            opponent_health=health[opponent],
+            hand=hands[player],
+            board=boards[player],
+            opponent_board=boards[opponent],
+            deck=decks[player],
+            deck_size=deck_sizes[player],
+            opponent_deck_size=deck_sizes[opponent],
+            fatigue=fatigue[player],
+            secrets=secrets[player],
+            my_hero_attack=hero_attack[player],
+            opponent_hero_attack=hero_attack[opponent],
+            current_player="me",
+            match_id=initial_a.match_id,
+            game_over=health[player] <= 0 or health[opponent] <= 0,
+            game_mode=initial_a.game_mode,
+            ranked_deck_id=initial_a.ranked_deck_id if player == 0 else initial_b.ranked_deck_id,
+            played_cards=played_cards[player],
+            hero_power_cost=hero_power[player][0],
+            hero_power_damage=hero_power[player][1],
+            hero_power_available=hero_power[player][2],
+        )
+
+    def begin_turn(player: int, turn: int) -> str | None:
+        actor = make_view(player, turn)
+        if len(hands[player]) < 10:
+            if decks[player]:
+                hands[player].append(decks[player].pop(0))
+                deck_sizes[player] = len(decks[player])
+            elif deck_sizes[player] > 0:
+                # A count without card identities denotes an unknown non-fatigue draw.
+                deck_sizes[player] -= 1
+            else:
+                fatigue[player] += 1
+                health[player] -= fatigue[player]
+                if health[player] <= 0:
+                    return "fatigue"
+        for minion in actor.board:
+            minion.attacks_remaining = 2 if "Windfury" in minion.tags else 1
+            minion.can_attack = True
+            minion.can_attack_face = "Rush" not in minion.tags
+        hero_power[player] = (hero_power[player][0], hero_power[player][1], True)
+        mana[player] = min(10, mana[player])
+        return None
+
+    for round_index in range(max_turns):
+        turn = start_turn + round_index
+        order = (0, 1) if round_index % 2 == 0 else (1, 0)
+        for player in order:
+            if health[0] <= 0 or health[1] <= 0:
+                winner = "A" if health[0] > 0 else "B"
+                return SandboxMatch(winner, turn - 1, trajectory, "lethal")
+            if round_index:
+                mana[player] = min(10, mana[player] + 1)
+
+            termination = begin_turn(player, turn)
+            if termination:
+                winner = "B" if player == 0 else "A"
+                return SandboxMatch(winner, turn - 1, trajectory, termination)
+
+            actor_state = make_view(player, turn)
+            options = legal_actions(actor_state)
+            from app.game.risk_eval import phi
+            phi_before = list(phi(actor_state))
+            index = _select_index(policies[player], actor_state, options)
+            action = options[index]
+            changed = apply_action(actor_state, action)
+            opponent = 1 - player
+            health[player] = changed.hero_health
+            health[opponent] = changed.opponent_health
+            hands[player] = changed.hand
+            boards[player] = changed.board
+            boards[opponent] = changed.opponent_board
+            decks[player] = changed.deck
+            deck_sizes[player] = len(changed.deck) if changed.deck else changed.deck_size
+            fatigue[player] = changed.fatigue
+            mana[player] = changed.mana
+            hero_attack[player] = changed.my_hero_attack
+            hero_attack[opponent] = changed.opponent_hero_attack
+            secrets[player] = changed.secrets
+            played_cards[player] = changed.played_cards
+            hero_power[player] = (
+                changed.hero_power_cost,
+                changed.hero_power_damage,
+                changed.hero_power_available,
+            )
+            trajectory.append({
+                "turn": turn,
+                "player": "A" if player == 0 else "B",
+                "legal_action_index": index,
+                "legal_action_count": len(options),
+                "action": asdict(action),
+                "phi_30d": phi_before,
+                "hero_health": health[player],
+                "opponent_health": health[opponent],
+                "fatigue": fatigue[player],
+            })
+            if health[0] <= 0 or health[1] <= 0:
+                winner = "A" if health[0] > 0 else "B"
+                return SandboxMatch(winner, turn, trajectory, "lethal")
+
+    return SandboxMatch(
+        "draw",
+        start_turn + max_turns - 1,
+        trajectory,
+        "truncated_draw",
+    )
+
+
+
 def run_match(
     left: GameState,
     right: GameState | None = None,
     max_turns: int = 10,
     policy_a: ActionPolicy | Callable[[GameState, list[Action]], int] | None = None,
     policy_b: ActionPolicy | Callable[[GameState, list[Action]], int] | None = None,
+    *,
+    mini_hs: bool = False,
 ) -> SandboxMatch:
     """Run an alternating, headless match; a policy can only return a legal index.
 
@@ -104,9 +261,12 @@ def run_match(
     if max_turns < 1:
         raise ValueError("max_turns must be at least 1")
     policies = (policy_a or StrategyPolicy("快攻"), policy_b or StrategyPolicy("控场"))
+    if mini_hs:
+        return _run_mini_hs_match(left, right, max_turns, policies)
     state_a = left.copy()
-    state_a.turn = max(1, state_a.turn)
-    state_a.mana = min(state_a.turn, 10)
+    start_turn = max(1, state_a.turn)
+    state_a.turn = start_turn
+    state_a.mana = min(state_a.mana if state_a.mana > 0 else start_turn, 10)
     state_b_private = (right or GameState()).copy()
     state_a.opponent_health = state_b_private.hero_health
     state_a.opponent_board = state_b_private.board

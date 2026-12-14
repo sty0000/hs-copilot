@@ -7,3 +7,4 @@ hearthstone>=9,<10
 mss>=9,<11
 Pillow>=10,<13
 ImageHash>=4.3,<5
+numpy>=1.26,<3

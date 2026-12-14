@@ -180,6 +180,9 @@ async def gate_and_rerank(
         )
     except asyncio.TimeoutError:
         return _fallback(best_index, best_route, anchor_source=best_source, reason="timeout")
+    except RuntimeError as exc:
+        reason = "budget_exceeded" if str(exc) == "budget_exceeded" else "router_error"
+        return _fallback(best_index, best_route, anchor_source=best_source, reason=reason)
     except Exception:
         return _fallback(best_index, best_route, anchor_source=best_source, reason="router_error")
 

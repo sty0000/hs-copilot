@@ -1,0 +1,112 @@
+{
+  "run_dir": "C:\\Users\\sunny\\Desktop\\WorkSpace\\hs-copilot\\experiments\\v2\\b2-calibration-2000\\trial_1214_0001",
+  "elapsed_seconds": 4.180937099998118,
+  "eligible_for_persistence": true,
+  "selected_l2": 0.0001,
+  "val": {
+    "log_loss": 0.6377096646837593,
+    "brier": 0.22348938206971508
+  },
+  "val_zero_baseline": {
+    "log_loss": 0.6931471805599189,
+    "brier": 0.25
+  },
+  "val_default_baseline": {
+    "log_loss": 0.671783236839953,
+    "brier": 0.239432021144209
+  },
+  "termination_counts": {
+    "lethal": 2000,
+    "fatigue": 0,
+    "truncated_draw": 0,
+    "draw": 0
+  },
+  "ntbea_best": {
+    "beta_max": 0.25,
+    "kappa": 0.5,
+    "tau_lead": -0.1,
+    "match_win_rate": 0.625,
+    "decisive_rate": 1.0,
+    "draw_rate": 0.0,
+    "matches": 40
+  },
+  "ntbea_top5": [
+    {
+      "beta_max": 0.25,
+      "kappa": 0.5,
+      "tau_lead": -0.1,
+      "match_win_rate": 0.625,
+      "decisive_rate": 1.0,
+      "draw_rate": 0.0,
+      "matches": 40
+    },
+    {
+      "beta_max": 0.25,
+      "kappa": 0.5,
+      "tau_lead": 0.0,
+      "match_win_rate": 0.625,
+      "decisive_rate": 1.0,
+      "draw_rate": 0.0,
+      "matches": 40
+    },
+    {
+      "beta_max": 0.25,
+      "kappa": 0.5,
+      "tau_lead": 0.1,
+      "match_win_rate": 0.625,
+      "decisive_rate": 1.0,
+      "draw_rate": 0.0,
+      "matches": 40
+    },
+    {
+      "beta_max": 0.25,
+      "kappa": 1.0,
+      "tau_lead": -0.1,
+      "match_win_rate": 0.625,
+      "decisive_rate": 1.0,
+      "draw_rate": 0.0,
+      "matches": 40
+    },
+    {
+      "beta_max": 0.25,
+      "kappa": 1.0,
+      "tau_lead": 0.0,
+      "match_win_rate": 0.625,
+      "decisive_rate": 1.0,
+      "draw_rate": 0.0,
+      "matches": 40
+    }
+  ],
+  "theta": [
+    -0.028813947345510352,
+    0.6771541445972062,
+    1.1380248741064865,
+    -0.03463661075805751,
+    -1.300724052857094,
+    1.2660874420990373,
+    0.863359390355998,
+    0.7178861138248125,
+    -0.411567656379627,
+    -0.25645292536761377,
+    -0.38852934473952877,
+    0.7415213021900336,
+    -0.4986211882371827,
+    1.240142490427217,
+    0.37790140321042137,
+    -0.2857216862015661,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    1.143170219643778,
+    0.0,
+    0.0,
+    0.0,
+    -0.028813947345510352,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ]
+}

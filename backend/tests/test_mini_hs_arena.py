@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from app.game import Card, GameState, legal_actions
+from app.game.risk_eval import phi
+from app.sandbox.arena import (
+    CVaRAgent,
+    GatedLLMAgent,
+    StrategyAgent,
+    run_mirrored_tournament,
+)
+from app.sandbox.match import run_match
+
+
+def test_mini_hs_refreshes_old_minion_but_preserves_summoning_sickness():
+    class Record:
+        def __init__(self):
+            self.states = []
+
+        def choose_action(self, state, legal):
+            self.states.append(state.copy())
+            return next((i for i, action in enumerate(legal) if action.kind == "pass"), 0)
+
+    recorder = Record()
+    old = Card("old", "old", attack=1, health=2, can_attack=False, attacks_remaining=0)
+    state = GameState(turn=3, mana=2, board=[old])
+    result = run_match(state, GameState(), max_turns=2, policy_a=recorder, mini_hs=True)
+    assert result.termination == "truncated_draw"
+    assert recorder.states[0].board[0].can_attack is True
+
+
+def test_mini_hs_draws_top_card_and_tracks_independent_fatigue():
+    class Pass:
+        def choose_action(self, state, legal):
+            return next((i for i, action in enumerate(legal) if action.kind == "pass"), 0)
+
+    deck_card = Card("top", "top")
+    left = GameState(turn=1, mana=1, hand=[], deck=[deck_card], deck_size=1)
+    right = GameState(turn=1, mana=1, hero_health=30, hand=[], deck=[], deck_size=0)
+    outcome = run_match(left, right, max_turns=4, policy_a=Pass(), policy_b=Pass(), mini_hs=True)
+    assert outcome.termination in {"fatigue", "truncated_draw", "lethal"}
+    assert all("fatigue" in step for step in outcome.trajectory)
+
+
+def test_mini_hs_fatigue_is_incremental_and_terminal():
+    class Pass:
+        def choose_action(self, state, legal):
+            return 0
+
+    left = GameState(turn=1, mana=1, hero_health=3, deck_size=0)
+    right = GameState(turn=1, mana=1, hero_health=30, deck_size=0)
+    result = run_match(left, right, max_turns=5, policy_a=Pass(), policy_b=Pass(), mini_hs=True)
+    assert result.termination == "fatigue"
+    assert result.winner in {"A", "B"}
+
+
+def test_strategy_mirrored_tournament_is_reproducible_and_exports_jsonl(tmp_path):
+    agents = {"fast": StrategyAgent("快攻"), "tempo": StrategyAgent("节奏")}
+    matches_path = tmp_path / "matches.jsonl"
+    trajectory_path = tmp_path / "trajectories.jsonl"
+    report = run_mirrored_tournament(
+        agents,
+        num_pairs=2,
+        seed=14,
+        max_turns=6,
+        mini_hs=True,
+        matches_path=matches_path,
+        trajectories_path=trajectory_path,
+    )
+    again = run_mirrored_tournament(agents, num_pairs=2, seed=14, max_turns=6, mini_hs=True)
+    assert report["matches"] == again["matches"]
+    first, second = report["matches"][:2]
+    assert first["seed"] == second["seed"]
+    assert first["agent_a"] == second["agent_b"]
+    assert first["agent_b"] == second["agent_a"]
+    assert first["deck_a"] == second["deck_b"]
+    assert first["deck_b"] == second["deck_a"]
+    assert report["leaderboard"]
+    rows = [json.loads(line) for line in trajectory_path.read_text(encoding="utf-8").splitlines()]
+    assert rows and {"match_id", "turn", "player", "agent", "phi_30d", "outcome_z", "termination", "chosen_action"} <= rows[0].keys()
+    with pytest.raises(FileExistsError):
+        run_mirrored_tournament(
+            agents,
+            num_pairs=1,
+            seed=1,
+            matches_path=matches_path,
+        )
+
+
+def test_gated_agent_budget_circuit_breaker_uses_cvar_without_router_call():
+    class ForbiddenRouter:
+        def __init__(self):
+            self.calls = 0
+
+        async def complete(self, request, endpoint):
+            self.calls += 1
+            raise AssertionError("budget must prevent the router call")
+
+    state = GameState(
+        mana=2,
+        opponent_health=8,
+        hand=[Card("bolt", "直伤", cost=2, damage=3, effects={"direct_damage"}, card_type="SPELL")],
+    )
+    legal = legal_actions(state)
+    router = ForbiddenRouter()
+    agent = GatedLLMAgent(router, "offline", strategy="节奏", max_api_calls=0)
+
+    decision = agent.select_action(state, legal)
+    expected = CVaRAgent(strategy="节奏").select_action(state, legal)
+
+    assert decision.fallback_reason == "budget_exceeded"
+    assert decision.action_index == expected.action_index
+    assert router.calls == 0
+
+
+
+def test_gated_agent_router_budget_exhaustion_uses_cvar_fallback():
+    class CountingRouter:
+        def __init__(self):
+            self.calls = 0
+
+        async def complete(self, request, endpoint):
+            self.calls += 1
+            return {"status_code": 200, "text": '{"chosen_line_id": 0, "reason": "ok"}'}
+
+    state = GameState(
+        mana=2,
+        opponent_health=8,
+        hand=[Card("bolt", "直伤", cost=2, damage=3, effects={"direct_damage"}, card_type="SPELL")],
+    )
+    legal = legal_actions(state)
+    router = CountingRouter()
+    agent = GatedLLMAgent(router, "offline", strategy="节奏", max_api_calls=1)
+    agent.api_calls = 1
+
+    decision = agent.select_action(state, legal)
+    expected = CVaRAgent(strategy="节奏").select_action(state, legal)
+
+    assert decision.fallback_reason == "budget_exceeded"
+    assert decision.action_index == expected.action_index
+    assert router.calls == 0
+    class ForbiddenRouter:
+        async def complete(self, request, endpoint):
+            raise AssertionError("budget must prevent the router call")
+
+    agent = GatedLLMAgent(ForbiddenRouter(), "offline", max_api_calls=0)
+    decision = agent.select_action(GameState(), [])
+    assert decision.action_index == 0
+    assert decision.fallback_reason == "budget_exceeded"
+
+
+def test_cvara_adapter_selects_a_legal_action():
+    agent = CVaRAgent()
+    state = GameState(mana=0)
+    legal = []
+    decision = agent.select_action(state, legal)
+    assert decision.action_index == 0

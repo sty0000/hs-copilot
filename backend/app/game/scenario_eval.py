@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import math
+from pathlib import Path
 from typing import Iterable, Sequence
 
 from app.llm.ranking import RiskAnchors, anchors_from_risk_evaluation
@@ -202,13 +205,68 @@ def build_weighted_successors(
     return scenarios
 
 
-def _default_value_model() -> LinearValue:
+_DEFAULT_CALIBRATED_WEIGHTS = Path(__file__).with_name("calibrated_weights.json")
+
+
+def _builtin_value_model() -> LinearValue:
     theta = [0.0] * PHI_DIMENSION
     theta[3] = 2.5
     theta[4] = -2.5
     theta[13] = 1.2
     theta[6] = 0.2
     return LinearValue(tuple(theta))
+
+
+def _default_value_model() -> LinearValue:
+    """Resolve persisted calibrated coefficients, with a stable built-in fallback."""
+    return load_calibrated_weights(_DEFAULT_CALIBRATED_WEIGHTS)
+
+
+def load_calibrated_weights(path: str | Path) -> LinearValue:
+    """Load finite calibrated coefficients only when validation eligibility is recorded."""
+    source = Path(path)
+    if not source.is_file():
+        return _builtin_value_model()
+    with source.open("r", encoding="utf-8") as handle:
+        payload = json.load(
+            handle,
+            parse_constant=lambda value: (_ for _ in ()).throw(
+                ValueError(f"invalid JSON number {value}")
+            ),
+        )
+    if not isinstance(payload, dict):
+        raise ValueError("calibrated weights must be a JSON object")
+    metrics = payload.get("metrics")
+    if not isinstance(metrics, dict):
+        raise ValueError("calibrated weights must include validation metrics")
+    try:
+        fitted = metrics["val"]
+        zero = metrics["val_zero_baseline"]
+        default = metrics["val_default_baseline"]
+        for values in (fitted, zero, default):
+            if not isinstance(values, dict):
+                raise ValueError
+            for name in ("log_loss", "brier"):
+                value = values[name]
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                    raise ValueError
+        eligible = all(
+            fitted[name] < zero[name] and fitted[name] < default[name]
+            for name in ("log_loss", "brier")
+        )
+    except (KeyError, TypeError, ValueError):
+        eligible = False
+    if not eligible:
+        raise ValueError("calibrated weights do not satisfy validation eligibility")
+    theta = payload.get("theta")
+    if not isinstance(theta, list) or len(theta) != PHI_DIMENSION:
+        raise ValueError(f"calibrated theta must contain {PHI_DIMENSION} coefficients")
+    values: list[float] = []
+    for value in theta:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError("calibrated theta coefficients must be finite numbers")
+        values.append(float(value))
+    return LinearValue(tuple(values))
 
 
 def evaluate_routes_with_cvar(
