@@ -326,6 +326,7 @@ def _opening_state(deck_name: str, match_seed: int, *, second_player: bool) -> G
         hand=[_copy_card(card, f"{deck_name}-{match_seed}-{side}-hand-{i}-{card.card_id}") for i, card in enumerate(opening)],
         deck=remaining,
         deck_size=len(remaining),
+        hero_power_damage=1,
         hero_power_available=True,
     )
 
@@ -348,8 +349,8 @@ def _agent_match(
     left_label: str | None = None,
     right_label: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    left = _opening_state(left_deck, match_seed * 2, second_player=False)
-    right = _opening_state(right_deck, match_seed * 2 + 1, second_player=True)
+    left = _opening_state(left_deck, match_seed, second_player=False)
+    right = _opening_state(right_deck, match_seed, second_player=True)
     decisions: list[dict[str, Any]] = []
 
     class RecordingAgent:
@@ -387,6 +388,9 @@ def _agent_match(
         "winner": match.winner,
         "turns": match.turns,
         "termination": match.termination,
+        "total_actions": match.total_actions,
+        "action_turns": match.action_turns,
+        "pass_actions": match.pass_actions,
         "score_a": _result_score(match.winner, left_player),
         "decisions": decisions,
     }
@@ -398,6 +402,7 @@ def _agent_match(
             "match_id": match_record["match_id"],
             "turn": step["turn"],
             "player": player,
+            "action_number": step.get("action_number", 1),
             "agent": left_label if is_left else right_label,
             "phi_30d": step.get("phi_30d"),
             "outcome_z": _result_score(match.winner, player),
@@ -414,6 +419,7 @@ def run_mirrored_tournament(
     seed: int,
     max_turns: int = 30,
     mini_hs: bool = True,
+    same_deck: bool = True,
     deck_by_agent: Mapping[str, str] | None = None,
     matches_path: str | Path | None = None,
     trajectories_path: str | Path | None = None,
@@ -424,6 +430,8 @@ def run_mirrored_tournament(
         raise ValueError("num_pairs must be a positive integer")
     if max_turns < 1:
         raise ValueError("max_turns must be positive")
+    if not same_deck and deck_by_agent is None:
+        raise ValueError("deck_by_agent is required when same_deck is false")
     deck_names = tuple(_DECK_TEMPLATES)
     names = tuple(agents)
     assignments = {
@@ -454,56 +462,79 @@ def run_mirrored_tournament(
             "tokens": 0,
             "fallbacks": 0,
             "decisions": 0,
+            "actions": 0,
+            "action_turns": 0,
+            "first_actions": 0,
+            "first_passes": 0,
         }
         for name in names
+    }
+    deck_stats = {
+        deck: {
+            name: {"wins": 0.0, "losses": 0.0, "draws": 0, "score": 0.0, "games": 0}
+            for name in names
+        }
+        for deck in deck_names
     }
     pairs = [(names[i], names[j]) for i in range(len(names)) for j in range(i + 1, len(names))]
     for matchup_index, (agent_a_name, agent_b_name) in enumerate(pairs):
         agent_a, agent_b = agents[agent_a_name], agents[agent_b_name]
-        for pair_index in range(num_pairs):
-            base_seed = seed * 1_000_003 + matchup_index * num_pairs + pair_index
-            for swap in (False, True):
-                if swap:
-                    left_agent, right_agent = agent_b, agent_a
-                    left_deck, right_deck = assignments[agent_b_name], assignments[agent_a_name]
-                else:
-                    left_agent, right_agent = agent_a, agent_b
-                    left_deck, right_deck = assignments[agent_a_name], assignments[agent_b_name]
-                match_seed = base_seed
-                record, trajectories = _agent_match(
-                    left_agent,
-                    right_agent,
-                    left_deck,
-                    right_deck,
-                    match_seed=match_seed,
-                    max_turns=max_turns,
-                    mini_hs=mini_hs,
-                    left_label=agent_a_name if not swap else agent_b_name,
-                    right_label=agent_b_name if not swap else agent_a_name,
-                )
-                match_records.append(record)
-                trajectory_records.extend(trajectories)
-                left_name, right_name = agent_a_name, agent_b_name
-                score_left = _result_score(record["winner"], "A")
-                score_right = 1.0 - score_left
-                score_a, score_b = (score_left, score_right) if not swap else (score_right, score_left)
-                expected_left = 1.0 / (1.0 + 10.0 ** ((ratings[right_name] - ratings[left_name]) / 400.0))
-                delta = 32.0 * (score_a - expected_left)
-                ratings[left_name] += delta
-                ratings[right_name] -= delta
-                for name, score in ((left_name, score_a), (right_name, score_b)):
-                    totals[name]["score"] += score
-                    totals[name]["wins"] += float(score == 1.0)
-                    totals[name]["losses"] += float(score == 0.0)
-                    totals[name]["draws"] += int(score == 0.5)
-                    totals[name]["decisive"] += int(score != 0.5)
-                for item in record["decisions"]:
-                    name = item["agent"]
-                    decision = item["decision"]
-                    totals[name]["decisions"] += 1
-                    totals[name]["latencies"].append(float(decision["latency_ms"]))
-                    totals[name]["tokens"] += int(decision["prompt_tokens"]) + int(decision["completion_tokens"])
-                    totals[name]["fallbacks"] += int(decision["fallback_reason"] is not None)
+        matchup_decks = deck_names if same_deck else (assignments[agent_a_name],)
+        for deck_index, deck_name in enumerate(matchup_decks):
+            for pair_index in range(num_pairs):
+                base_seed = seed * 1_000_003 + (matchup_index * len(matchup_decks) + deck_index) * num_pairs + pair_index
+                for swap in (False, True):
+                    if swap:
+                        left_agent, right_agent = agent_b, agent_a
+                        left_deck = right_deck = deck_name if same_deck else assignments[agent_b_name]
+                    else:
+                        left_agent, right_agent = agent_a, agent_b
+                        left_deck = right_deck = deck_name if same_deck else assignments[agent_a_name]
+                    record, trajectories = _agent_match(
+                        left_agent,
+                        right_agent,
+                        left_deck,
+                        right_deck,
+                        match_seed=base_seed,
+                        max_turns=max_turns,
+                        mini_hs=mini_hs,
+                        left_label=agent_a_name if not swap else agent_b_name,
+                        right_label=agent_b_name if not swap else agent_a_name,
+                    )
+                    match_records.append(record)
+                    trajectory_records.extend(trajectories)
+                    score_left = _result_score(record["winner"], "A")
+                    score_right = 1.0 - score_left
+                    score_a, score_b = (score_left, score_right) if not swap else (score_right, score_left)
+                    expected_a = 1.0 / (1.0 + 10.0 ** ((ratings[agent_b_name] - ratings[agent_a_name]) / 400.0))
+                    delta = 32.0 * (score_a - expected_a)
+                    ratings[agent_a_name] += delta
+                    ratings[agent_b_name] -= delta
+                    for name, score in ((agent_a_name, score_a), (agent_b_name, score_b)):
+                        totals[name]["score"] += score
+                        totals[name]["wins"] += float(score == 1.0)
+                        totals[name]["losses"] += float(score == 0.0)
+                        totals[name]["draws"] += int(score == 0.5)
+                        totals[name]["decisive"] += int(score != 0.5)
+                        deck_stats[deck_name][name]["score"] += score
+                        deck_stats[deck_name][name]["wins"] += float(score == 1.0)
+                        deck_stats[deck_name][name]["losses"] += float(score == 0.0)
+                        deck_stats[deck_name][name]["draws"] += int(score == 0.5)
+                        deck_stats[deck_name][name]["games"] += 1
+                    for item in record["decisions"]:
+                        name = item["agent"]
+                        decision = item["decision"]
+                        totals[name]["decisions"] += 1
+                        totals[name]["latencies"].append(float(decision["latency_ms"]))
+                        totals[name]["tokens"] += int(decision["prompt_tokens"]) + int(decision["completion_tokens"])
+                        totals[name]["fallbacks"] += int(decision["fallback_reason"] is not None)
+                    for step in trajectories:
+                        name = step["agent"]
+                        totals[name]["actions"] += 1
+                        if step.get("action_number") == 1:
+                            totals[name]["action_turns"] += 1
+                            totals[name]["first_actions"] += 1
+                            totals[name]["first_passes"] += int(step["chosen_action"]["kind"] == "pass")
 
     leaderboard = []
     for name, stats in totals.items():
@@ -520,8 +551,27 @@ def run_mirrored_tournament(
             "mean_latency_ms": sum(stats["latencies"]) / len(stats["latencies"]) if stats["latencies"] else 0.0,
             "tokens": int(stats["tokens"]),
             "fallback_rate": stats["fallbacks"] / decisions,
+            "mean_actions_per_turn": stats["actions"] / stats["action_turns"] if stats["action_turns"] else 0.0,
+            "first_action_pass_rate": stats["first_passes"] / stats["first_actions"] if stats["first_actions"] else 0.0,
         })
     leaderboard.sort(key=lambda row: (-row["elo"], row["agent"]))
+
+    deck_leaderboard = {
+        deck: [
+            {
+                "agent": name,
+                "wins": int(stats["wins"]),
+                "losses": int(stats["losses"]),
+                "draws": int(stats["draws"]),
+                "win_rate": stats["score"] / stats["games"] if stats["games"] else 0.0,
+                "games": stats["games"],
+            }
+            for name, stats in by_agent.items()
+        ]
+        for deck, by_agent in deck_stats.items()
+    }
+    for rows in deck_leaderboard.values():
+        rows.sort(key=lambda row: (-row["win_rate"], row["agent"]))
 
     if matches_path is not None:
         Path(matches_path).write_text(
@@ -538,6 +588,8 @@ def run_mirrored_tournament(
         "leaderboard": leaderboard,
         "num_matches": len(match_records),
         "num_pairs": num_pairs,
+        "same_deck": same_deck,
+        "deck_leaderboard": deck_leaderboard,
     }
 
 

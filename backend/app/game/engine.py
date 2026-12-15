@@ -486,7 +486,11 @@ def legal_actions(state: GameState) -> list[Action]:
                 actions.append(Action("play", card.card_id, target.card_id, description=f"使用 {card.name}"))
         else:
             actions.append(Action("play", card.card_id, description=f"使用 {card.name}"))
-    if state.hero_power_available and state.mana >= state.hero_power_cost:
+    if (
+        state.hero_power_available
+        and state.hero_power_damage > 0
+        and state.mana >= state.hero_power_cost
+    ):
         actions.append(Action("hero_power", target="enemy_hero", attack=state.hero_power_damage, description="使用英雄技能"))
         actions.extend(
             Action("hero_power", target=target.card_id, attack=state.hero_power_damage, description="使用英雄技能")

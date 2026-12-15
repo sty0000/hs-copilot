@@ -16,6 +16,9 @@ class SandboxMatch:
     turns: int
     trajectory: list[dict[str, Any]]
     termination: str = "draw"
+    total_actions: int = 0
+    action_turns: int = 0
+    pass_actions: int = 0
 
 
 @dataclass(slots=True)
@@ -101,6 +104,7 @@ def _run_mini_hs_match(
     right: GameState | None,
     max_turns: int,
     policies: tuple[ActionPolicy | Callable[[GameState, list[Action]], int], ...],
+    max_actions_per_turn: int,
 ) -> SandboxMatch:
     """Run deterministic per-player turns with draw, fatigue, refresh, and hero power."""
     initial_a = left.copy()
@@ -123,10 +127,11 @@ def _run_mini_hs_match(
     secrets = [list(initial_a.secrets), list(initial_b.secrets)]
     played_cards: list[list[str]] = [[], []]
     hero_power = [
-        (initial_a.hero_power_cost, initial_a.hero_power_damage, initial_a.hero_power_available),
-        (initial_b.hero_power_cost, initial_b.hero_power_damage, initial_b.hero_power_available),
+        (initial_a.hero_power_cost, initial_a.hero_power_damage or 1, initial_a.hero_power_available),
+        (initial_b.hero_power_cost, initial_b.hero_power_damage or 1, initial_b.hero_power_available),
     ]
     trajectory: list[dict[str, Any]] = []
+    total_actions = action_turns = pass_actions = 0
 
     def make_view(player: int, turn: int) -> GameState:
         opponent = 1 - player
@@ -156,6 +161,17 @@ def _run_mini_hs_match(
             hero_power_available=hero_power[player][2],
         )
 
+    def finish(winner: str, turn: int, termination: str) -> SandboxMatch:
+        return SandboxMatch(
+            winner,
+            turn,
+            trajectory,
+            termination,
+            total_actions=total_actions,
+            action_turns=action_turns,
+            pass_actions=pass_actions,
+        )
+
     def begin_turn(player: int, turn: int) -> str | None:
         actor = make_view(player, turn)
         if len(hands[player]) < 10:
@@ -183,63 +199,81 @@ def _run_mini_hs_match(
         order = (0, 1) if round_index % 2 == 0 else (1, 0)
         for player in order:
             if health[0] <= 0 or health[1] <= 0:
-                winner = "A" if health[0] > 0 else "B"
-                return SandboxMatch(winner, turn - 1, trajectory, "lethal")
+                return finish("A" if health[0] > 0 else "B", turn - 1, "lethal")
             if round_index:
                 mana[player] = min(10, mana[player] + 1)
 
             termination = begin_turn(player, turn)
             if termination:
-                winner = "B" if player == 0 else "A"
-                return SandboxMatch(winner, turn - 1, trajectory, termination)
+                return finish("B" if player == 0 else "A", turn - 1, termination)
 
-            actor_state = make_view(player, turn)
-            options = legal_actions(actor_state)
-            from app.game.risk_eval import phi
-            phi_before = list(phi(actor_state))
-            index = _select_index(policies[player], actor_state, options)
-            action = options[index]
-            changed = apply_action(actor_state, action)
+            action_turns += 1
             opponent = 1 - player
-            health[player] = changed.hero_health
-            health[opponent] = changed.opponent_health
-            hands[player] = changed.hand
-            boards[player] = changed.board
-            boards[opponent] = changed.opponent_board
-            decks[player] = changed.deck
-            deck_sizes[player] = len(changed.deck) if changed.deck else changed.deck_size
-            fatigue[player] = changed.fatigue
-            mana[player] = changed.mana
-            hero_attack[player] = changed.my_hero_attack
-            hero_attack[opponent] = changed.opponent_hero_attack
-            secrets[player] = changed.secrets
-            played_cards[player] = changed.played_cards
-            hero_power[player] = (
-                changed.hero_power_cost,
-                changed.hero_power_damage,
-                changed.hero_power_available,
-            )
-            trajectory.append({
-                "turn": turn,
-                "player": "A" if player == 0 else "B",
-                "legal_action_index": index,
-                "legal_action_count": len(options),
-                "action": asdict(action),
-                "phi_30d": phi_before,
-                "hero_health": health[player],
-                "opponent_health": health[opponent],
-                "fatigue": fatigue[player],
-            })
-            if health[0] <= 0 or health[1] <= 0:
-                winner = "A" if health[0] > 0 else "B"
-                return SandboxMatch(winner, turn, trajectory, "lethal")
+            for action_number in range(max_actions_per_turn):
+                actor_state = make_view(player, turn)
+                options = legal_actions(actor_state)
+                from app.game.risk_eval import phi
+                if not options or all(action.kind == "pass" for action in options):
+                    if options:
+                        action = options[0]
+                        total_actions += 1
+                        pass_actions += 1
+                        trajectory.append({
+                            "turn": turn,
+                            "player": "A" if player == 0 else "B",
+                            "action_number": action_number + 1,
+                            "legal_action_index": 0,
+                            "legal_action_count": len(options),
+                            "action": asdict(action),
+                            "phi_30d": list(phi(actor_state)),
+                            "hero_health": health[player],
+                            "opponent_health": health[opponent],
+                            "fatigue": fatigue[player],
+                        })
+                    break
+                phi_before = list(phi(actor_state))
+                index = _select_index(policies[player], actor_state, options)
+                action = options[index]
+                changed = apply_action(actor_state, action)
+                opponent = 1 - player
+                health[player] = changed.hero_health
+                health[opponent] = changed.opponent_health
+                hands[player] = changed.hand
+                boards[player] = changed.board
+                boards[opponent] = changed.opponent_board
+                decks[player] = changed.deck
+                deck_sizes[player] = len(changed.deck) if changed.deck else changed.deck_size
+                fatigue[player] = changed.fatigue
+                mana[player] = changed.mana
+                hero_attack[player] = changed.my_hero_attack
+                hero_attack[opponent] = changed.opponent_hero_attack
+                secrets[player] = changed.secrets
+                played_cards[player] = changed.played_cards
+                hero_power[player] = (
+                    changed.hero_power_cost,
+                    changed.hero_power_damage,
+                    changed.hero_power_available,
+                )
+                total_actions += 1
+                pass_actions += int(action.kind == "pass")
+                trajectory.append({
+                    "turn": turn,
+                    "player": "A" if player == 0 else "B",
+                    "action_number": action_number + 1,
+                    "legal_action_index": index,
+                    "legal_action_count": len(options),
+                    "action": asdict(action),
+                    "phi_30d": phi_before,
+                    "hero_health": health[player],
+                    "opponent_health": health[opponent],
+                    "fatigue": fatigue[player],
+                })
+                if health[0] <= 0 or health[1] <= 0:
+                    return finish("A" if health[0] > 0 else "B", turn, "lethal")
+                if action.kind == "pass":
+                    break
 
-    return SandboxMatch(
-        "draw",
-        start_turn + max_turns - 1,
-        trajectory,
-        "truncated_draw",
-    )
+    return finish("draw", start_turn + max_turns - 1, "truncated_draw")
 
 
 
@@ -251,6 +285,7 @@ def run_match(
     policy_b: ActionPolicy | Callable[[GameState, list[Action]], int] | None = None,
     *,
     mini_hs: bool = False,
+    max_actions_per_turn: int = 12,
 ) -> SandboxMatch:
     """Run an alternating, headless match; a policy can only return a legal index.
 
@@ -260,9 +295,11 @@ def run_match(
     """
     if max_turns < 1:
         raise ValueError("max_turns must be at least 1")
+    if isinstance(max_actions_per_turn, bool) or not isinstance(max_actions_per_turn, int) or max_actions_per_turn < 1:
+        raise ValueError("max_actions_per_turn must be a positive integer")
     policies = (policy_a or StrategyPolicy("快攻"), policy_b or StrategyPolicy("控场"))
     if mini_hs:
-        return _run_mini_hs_match(left, right, max_turns, policies)
+        return _run_mini_hs_match(left, right, max_turns, policies, max_actions_per_turn)
     state_a = left.copy()
     start_turn = max(1, state_a.turn)
     state_a.turn = start_turn

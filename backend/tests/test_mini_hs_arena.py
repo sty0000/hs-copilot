@@ -152,6 +152,92 @@ def test_gated_agent_router_budget_exhaustion_uses_cvar_fallback():
     assert decision.fallback_reason == "budget_exceeded"
 
 
+
+def test_mini_hs_runs_multiple_actions_in_one_turn():
+    class SequencePolicy:
+        def choose_action(self, state, legal):
+            return next(
+                (
+                    index
+                    for index, action in enumerate(legal)
+                    if action.kind in {"play", "hero_power"}
+                ),
+                0,
+            )
+
+    left = GameState(
+        mana=3,
+        opponent_health=10,
+        hand=[Card("bolt", "直伤", cost=1, damage=2, effects={"direct_damage"}, card_type="SPELL")],
+        hero_power_damage=1,
+        hero_power_available=True,
+    )
+    result = run_match(left, GameState(), max_turns=1, policy_a=SequencePolicy(), mini_hs=True)
+    left_turn = [step for step in result.trajectory if step["player"] == "A"]
+    assert [step["action"]["kind"] for step in left_turn] == ["play", "hero_power", "pass"]
+    assert [step["action_number"] for step in left_turn] == [1, 2, 3]
+    assert result.total_actions >= 3
+    assert result.action_turns == 2
+
+
+def test_mini_hs_action_cap_ends_non_passing_turn():
+    class NeverPass:
+        def choose_action(self, state, legal):
+            return next((index for index, action in enumerate(legal) if action.kind != "pass"), 0)
+
+    left = GameState(
+        mana=3,
+        hand=[Card(f"m{index}", f"随从{index}", cost=1, attack=1, health=1) for index in range(3)],
+    )
+    result = run_match(
+        left,
+        GameState(),
+        max_turns=1,
+        policy_a=NeverPass(),
+        mini_hs=True,
+        max_actions_per_turn=2,
+    )
+    left_turn = [step for step in result.trajectory if step["player"] == "A"]
+    assert len(left_turn) == 2
+    assert [step["action_number"] for step in left_turn] == [1, 2]
+
+
+def test_zero_damage_hero_power_is_not_legal_but_one_damage_works():
+    zero = GameState(mana=2, hero_power_damage=0, hero_power_available=True)
+    assert not any(action.kind == "hero_power" for action in legal_actions(zero))
+
+    one = GameState(mana=2, opponent_health=5, hero_power_damage=1, hero_power_available=True)
+    action = next(action for action in legal_actions(one) if action.kind == "hero_power")
+    from app.game import apply_action
+
+    changed = apply_action(one, action)
+    assert (changed.mana, changed.opponent_health, changed.hero_power_available) == (0, 4, False)
+
+
+def test_fair_mirror_balances_decks_and_seats():
+    agents = {
+        "fast": StrategyAgent("快攻"),
+        "tempo": StrategyAgent("节奏"),
+        "control": StrategyAgent("控场"),
+    }
+    report = run_mirrored_tournament(agents, num_pairs=1, seed=31, max_turns=4, mini_hs=True)
+    assert report["same_deck"] is True
+    assert report["num_matches"] == 24
+    records = report["matches"]
+    for record in records:
+        assert record["deck_a"] == record["deck_b"]
+        assert any(
+            other["seed"] == record["seed"]
+            and other["deck_a"] == record["deck_a"]
+            and other["agent_a"] == record["agent_b"]
+            and other["agent_b"] == record["agent_a"]
+            for other in records
+        )
+    for deck, rows in report["deck_leaderboard"].items():
+        assert deck in {"快攻", "中速节奏", "控场清场", "法伤直伤"}
+        assert {row["games"] for row in rows} == {4}
+
+
 def test_cvara_adapter_selects_a_legal_action():
     agent = CVaRAgent()
     state = GameState(mana=0)
