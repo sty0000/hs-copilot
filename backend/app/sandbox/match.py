@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Callable, Protocol
 
-from app.game.engine import Action, GameState, apply_action, legal_actions
+from app.game.engine import Action, Card, GameState, apply_action, legal_actions
 from app.game.risk_eval import phi
 
 
@@ -94,10 +94,20 @@ def _flip_perspective(state: GameState, next_turn: int | None = None) -> GameSta
 def _select_index(policy: ActionPolicy | Callable[[GameState, list[Action]], int],
                   state: GameState, options: list[Action]) -> int:
     choose = getattr(policy, "choose_action", policy)
-    index = choose(state, options)
+    # Never lend policies an engine-owned object, even during a callback. A
+    # retained observation must stay redacted after the engine draws a card.
+    actor_state = replace(state, deck=[]).copy()
+    index = choose(actor_state, [replace(action) for action in options])
     if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(options):
         raise ValueError(f"Policy returned illegal action index {index!r}")
     return index
+
+
+def _resolve_action(state: GameState, action: Action, decks: list[list[Card]], player: int) -> GameState:
+    """Only the authoritative transition can draw an identified card."""
+    changed = apply_action(replace(state, deck=decks[player]), action)
+    decks[player], changed.deck = changed.deck, []
+    return changed
 
 
 def _run_mini_hs_match(
@@ -145,7 +155,7 @@ def _run_mini_hs_match(
             hand=hands[player],
             board=boards[player],
             opponent_board=boards[opponent],
-            deck=decks[player],
+            deck=[],
             deck_size=deck_sizes[player],
             opponent_deck_size=deck_sizes[opponent],
             fatigue=fatigue[player],
@@ -222,14 +232,13 @@ def _run_mini_hs_match(
                 forced_pass = all(action.kind == "pass" for action in options)
                 index = 0 if forced_pass else _select_index(policies[player], actor_state, options)
                 action = options[index]
-                changed = apply_action(actor_state, action)
+                changed = _resolve_action(actor_state, action, decks, player)
                 health[player] = changed.hero_health
                 health[opponent] = changed.opponent_health
                 hands[player] = changed.hand
                 boards[player] = changed.board
                 boards[opponent] = changed.opponent_board
-                decks[player] = changed.deck
-                deck_sizes[player] = len(changed.deck) if changed.deck else changed.deck_size
+                deck_sizes[player] = changed.deck_size
                 fatigue[player] = changed.fatigue
                 mana[player] = changed.mana
                 hero_attack[player] = changed.my_hero_attack
@@ -298,9 +307,12 @@ def run_match(
     state_b_private = (right or GameState()).copy()
     state_a.opponent_health = state_b_private.hero_health
     state_a.opponent_board = state_b_private.board
-    state_a.opponent_deck_size = state_b_private.deck_size
+    decks = [state_a.deck, state_b_private.deck]
+    state_a.deck = []
+    state_a.deck_size = len(decks[0]) or state_a.deck_size
+    state_a.opponent_deck_size = len(decks[1]) or state_b_private.deck_size
     state_b_hand = state_b_private.hand
-    state_b_deck = state_b_private.deck_size
+    state_b_deck = state_a.opponent_deck_size
     trajectory: list[dict[str, Any]] = []
 
     for turn in range(1, max_turns + 1):
@@ -322,7 +334,7 @@ def run_match(
             options = legal_actions(actor_state)
             index = _select_index(policy, actor_state, options)
             action = options[index]
-            changed = apply_action(actor_state, action)
+            changed = _resolve_action(actor_state, action, decks, player)
             if player == 0:
                 state_a = changed
             else:

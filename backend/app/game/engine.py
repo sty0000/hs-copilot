@@ -437,6 +437,8 @@ def _spell_damage_bonus(state: GameState) -> int:
 
 def _deal_minion_damage(target: Card, amount: int, poisonous: bool = False) -> None:
     # Leave casualties in place until both sides of combat (or the whole AoE) resolve.
+    if amount <= 0:
+        return
     if "Divine Shield" in target.tags:
         target.tags.remove("Divine Shield")
     else:
@@ -466,7 +468,8 @@ def _trigger_wild_pyromancer(state: GameState) -> None:
 def _draw_card(state: GameState) -> None:
     if state.deck:
         drawn = state.deck.pop(0)
-        state.hand.append(drawn)
+        if len(state.hand) < 10:
+            state.hand.append(drawn)
         state.deck_size = len(state.deck)
         return
     if state.deck_size > 0:
@@ -484,11 +487,16 @@ def _damage_targets(state: GameState, *, minion_only: bool = False) -> Iterable[
             yield card
 
 
+def _board_full_for(state: GameState, card: Card) -> bool:
+    implicit_minion = not card.card_type and not card.is_spell and card.effects.isdisjoint(EFFECTS)
+    return len(state.board) >= 7 and (card.card_type == "MINION" or implicit_minion)
+
+
 def legal_actions(state: GameState) -> list[Action]:
     actions = [Action("pass", description="结束回合")]
     taunts = [card for card in state.opponent_board if card.taunt]
     for card in state.hand:
-        if card.cost > state.mana:
+        if card.cost > state.mana or _board_full_for(state, card):
             continue
         if "direct_damage" in card.effects:
             minion_only = "minion_only" in card.effects
@@ -529,7 +537,7 @@ def apply_action(state: GameState, action: Action) -> GameState:
     next_state = state.copy()
     if action.kind == "play" and action.card_id:
         card = next((candidate for candidate in next_state.hand if candidate.card_id == action.card_id), None)
-        if card is None or card.cost > next_state.mana:
+        if card is None or card.cost > next_state.mana or _board_full_for(next_state, card):
             return next_state
         # Replay can receive arbitrary actions, including ones absent from legal_actions().
         damage_target = None
@@ -604,10 +612,10 @@ def apply_action(state: GameState, action: Action) -> GameState:
     elif action.kind == "attack":
         attacker = next((card for card in next_state.board if card.card_id == action.card_id), None)
         taunts = [card for card in next_state.opponent_board if card.taunt]
-        if not attacker or not attacker.can_attack or attacker.attacks_remaining <= 0:
+        if not attacker or attacker.attack <= 0 or not attacker.can_attack or attacker.attacks_remaining <= 0:
             return next_state
         if action.target == "enemy_hero":
-            if taunts:
+            if taunts or not attacker.can_attack_face:
                 return next_state
             attacker.attacks_remaining -= 1
             attacker.can_attack = attacker.attacks_remaining > 0
@@ -619,7 +627,7 @@ def apply_action(state: GameState, action: Action) -> GameState:
                 return next_state
             attacker.attacks_remaining -= 1
             attacker.can_attack = attacker.attacks_remaining > 0
-            attacker.can_attack_face = attacker.attacks_remaining > 0
+            attacker.can_attack_face = attacker.can_attack_face and attacker.can_attack
             _deal_minion_damage(defender, attacker.attack, "Poisonous" in attacker.tags)
             _deal_minion_damage(attacker, defender.attack, "Poisonous" in defender.tags)
             if "Lifesteal" in attacker.tags:
