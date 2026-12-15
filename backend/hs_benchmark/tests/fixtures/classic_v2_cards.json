@@ -1,0 +1,78 @@
+[
+  {
+    "id": "CS2_171", "name": "石牙野猪", "type": "MINION", "cost": 1, "attack": 1, "health": 1,
+    "text": "<b>冲锋</b>", "mechanics": ["CHARGE"]
+  },
+  {
+    "id": "EX1_029", "name": "麻风侏儒", "type": "MINION", "cost": 1, "attack": 2, "health": 1,
+    "text": "<b>亡语：</b>对敌方英雄造成2点伤害。", "mechanics": ["DEATHRATTLE"]
+  },
+  {
+    "id": "EX1_012", "name": "血法师萨尔诺斯", "type": "MINION", "cost": 2, "attack": 1, "health": 1,
+    "text": "<b>法术伤害+1</b>\n<b>亡语：</b>抽一张牌。", "mechanics": ["SPELLPOWER", "DEATHRATTLE"]
+  },
+  {
+    "id": "EX1_096", "name": "战利品贮藏者", "type": "MINION", "cost": 2, "attack": 2, "health": 1,
+    "text": "<b>亡语：</b>抽一张牌。", "mechanics": ["DEATHRATTLE"]
+  },
+  {
+    "id": "CS2_142", "name": "狗头人地卜师", "type": "MINION", "cost": 2, "attack": 2, "health": 2,
+    "text": "<b>法术伤害+1</b>", "mechanics": ["SPELLPOWER"]
+  },
+  {
+    "id": "EX1_021", "name": "萨尔玛先知", "type": "MINION", "cost": 3, "attack": 2, "health": 3,
+    "text": "<b>风怒</b>", "mechanics": ["WINDFURY"]
+  },
+  {
+    "id": "CS2_118", "name": "岩浆暴怒者", "type": "MINION", "cost": 3, "attack": 5, "health": 1,
+    "text": ""
+  },
+  {
+    "id": "CS2_125", "name": "铁鬃灰熊", "type": "MINION", "cost": 3, "attack": 3, "health": 3,
+    "text": "<b>嘲讽</b>", "mechanics": ["TAUNT"]
+  },
+  {
+    "id": "CS2_179", "name": "森金持盾卫士", "type": "MINION", "cost": 4, "attack": 3, "health": 5,
+    "text": "<b>嘲讽</b>", "mechanics": ["TAUNT"]
+  },
+  {
+    "id": "CS2_182", "name": "冰风雪人", "type": "MINION", "cost": 4, "attack": 4, "health": 5,
+    "text": ""
+  },
+  {
+    "id": "CS2_200", "name": "石拳食人魔", "type": "MINION", "cost": 6, "attack": 6, "health": 7,
+    "text": ""
+  },
+  {
+    "id": "EX1_032", "name": "烈日行者", "type": "MINION", "cost": 6, "attack": 4, "health": 5,
+    "text": "<b>嘲讽</b>，<b>圣盾</b>", "mechanics": ["TAUNT", "DIVINE_SHIELD"]
+  },
+  {
+    "id": "NEW1_010", "name": "风领主奥拉基尔", "type": "MINION", "cost": 8, "attack": 3, "health": 6,
+    "text": "<b>冲锋</b>，<b>圣盾</b>，<b>嘲讽</b>，<b>风怒</b>", "mechanics": ["CHARGE", "DIVINE_SHIELD", "TAUNT", "WINDFURY"]
+  },
+  {
+    "id": "CS1_130", "name": "神圣惩击", "type": "SPELL", "cost": 1,
+    "text": "对一个随从造成$3点伤害。"
+  },
+  {
+    "id": "CS2_057", "name": "暗影箭", "type": "SPELL", "cost": 3,
+    "text": "对一个随从造成$4点伤害。"
+  },
+  {
+    "id": "CS2_087", "name": "力量祝福", "type": "SPELL", "cost": 1,
+    "text": "使一个随从获得+3攻击力。"
+  },
+  {
+    "id": "EX1_400", "name": "旋风斩", "type": "SPELL", "cost": 1,
+    "text": "对所有随从造成$1点伤害。"
+  },
+  {
+    "id": "CS2_024", "name": "寒冰箭", "type": "SPELL", "cost": 2,
+    "text": "对一个角色造成$3点伤害，并使其冻结。"
+  },
+  {
+    "id": "CS2_029", "name": "火球术", "type": "SPELL", "cost": 4,
+    "text": "造成$6点伤害。"
+  }
+]

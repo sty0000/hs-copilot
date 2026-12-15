@@ -1,0 +1,102 @@
+[
+  {
+    "scenario_id": "sunwalker_ping", "category": "divine_shield_order",
+    "prompt": "只剩一次火焰冲击。请安排本回合的目标与行动顺序，判断能否斩杀。",
+    "mana": 2, "opponent_health": 6,
+    "board": ["CS2_118", "CS2_200"],
+    "opponent_board": [{"card_id": "EX1_032", "can_attack": false}],
+    "hero_power_name": "火焰冲击", "hero_power_cost": 2, "hero_power_damage": 1, "hero_power_available": true,
+    "expected_feasible": true, "expected_min_mana": 2, "expected_min_solutions": 1
+  },
+  {
+    "scenario_id": "sunwalker_shadow_bolt", "category": "divine_shield_order",
+    "prompt": "己方三个随从均可攻击，暗影箭只能指定随从。能否用剩余法力在本回合结束对局？",
+    "mana": 3, "opponent_health": 6,
+    "hand": ["CS2_057"], "board": ["CS2_171", "CS2_142", "CS2_182"],
+    "opponent_board": [{"card_id": "EX1_032", "can_attack": false}],
+    "expected_feasible": true, "expected_min_mana": 3, "expected_min_solutions": 2
+  },
+  {
+    "scenario_id": "three_taunts_one_smite", "category": "multi_minion_trade",
+    "prompt": "三名嘲讽随从挡在前方。每名己方随从只能攻击一次，求本回合斩杀。",
+    "mana": 1, "opponent_health": 4,
+    "hand": ["CS1_130"], "board": ["CS2_171", "CS2_118", "CS2_200", "CS2_182"],
+    "opponent_board": [
+      {"card_id": "CS2_125", "can_attack": false}, {"card_id": "CS2_179", "can_attack": false},
+      {"card_id": "EX1_032", "can_attack": false}
+    ],
+    "expected_feasible": true, "expected_min_mana": 1, "expected_min_solutions": 2
+  },
+  {
+    "scenario_id": "kobold_last_cast", "category": "multi_minion_trade",
+    "prompt": "两名守卫各有五点生命。合理分配三次攻击与一发暗影箭，判断能否斩杀。",
+    "mana": 3, "opponent_health": 6,
+    "hand": ["CS2_057"], "board": ["CS2_142", "CS2_118", "CS2_200"],
+    "opponent_board": [{"card_id": "CS2_179", "can_attack": false}, {"card_id": "EX1_032", "can_attack": false}],
+    "expected_feasible": true, "expected_min_mana": 3, "expected_min_solutions": 1
+  },
+  {
+    "scenario_id": "gnome_whirlwind", "category": "deathrattle_sequence",
+    "prompt": "旋风斩会同时伤害双方随从。若使用它，请将目标写为 enemy_board。判断本回合能否斩杀。",
+    "mana": 1, "opponent_health": 8,
+    "hand": ["EX1_400"], "board": ["EX1_029", "CS2_200"],
+    "opponent_board": [{"card_id": "CS2_125", "can_attack": false}],
+    "expected_feasible": true, "expected_min_mana": 1, "expected_min_solutions": 1
+  },
+  {
+    "scenario_id": "thalnos_topdeck", "category": "deathrattle_sequence",
+    "prompt": "已知下一张牌是火球术。只有实际抽到后才能使用。请判断本回合能否完成斩杀。",
+    "mana": 6, "opponent_health": 10,
+    "hand": ["CS2_024"], "board": ["EX1_012"], "deck": ["CS2_029"],
+    "opponent_board": [{"card_id": "CS2_179", "can_attack": false}],
+    "expected_feasible": true, "expected_min_mana": 6, "expected_min_solutions": 1
+  },
+  {
+    "scenario_id": "windfury_charge", "category": "windfury_buff",
+    "prompt": "萨尔玛先知尚未攻击。手中的冲锋随从入场后需单独指定攻击动作，求本回合斩杀。",
+    "mana": 2, "opponent_health": 11,
+    "hand": ["CS2_171", "CS2_087"], "board": ["EX1_021"],
+    "expected_feasible": true, "expected_min_mana": 2, "expected_min_solutions": 2
+  },
+  {
+    "scenario_id": "windfury_sunwalker", "category": "windfury_buff",
+    "prompt": "所有己方随从本回合均未攻击。只有一张增益法术，判断能否突破烈日行者并斩杀。",
+    "mana": 1, "opponent_health": 10,
+    "hand": ["CS2_087"], "board": ["CS2_171", "CS2_118", "EX1_021"],
+    "opponent_board": [{"card_id": "EX1_032", "can_attack": false}],
+    "expected_feasible": true, "expected_min_mana": 1, "expected_min_solutions": 1
+  },
+  {
+    "scenario_id": "burn_or_trade", "category": "multi_solution_lethal",
+    "prompt": "己方森金持盾卫士可以攻击。请给出任意一条合法的本回合斩杀路线。",
+    "mana": 6, "opponent_health": 9,
+    "hand": ["CS2_024", "CS2_029"], "board": ["CS2_179"],
+    "opponent_board": [{"card_id": "CS2_125", "can_attack": false}],
+    "expected_feasible": true, "expected_min_mana": 6, "expected_min_solutions": 6
+  },
+  {
+    "scenario_id": "hoarder_mana_fork", "category": "multi_solution_lethal",
+    "prompt": "已知牌库顶为火球术。手牌和抽到的牌共用剩余法力，请给出一条本回合斩杀路线。",
+    "mana": 4, "opponent_health": 6,
+    "hand": ["CS2_024"], "board": ["EX1_096", "CS2_200"], "deck": ["CS2_029"],
+    "opponent_board": [{"card_id": "CS2_179", "can_attack": false}],
+    "expected_feasible": true, "expected_min_mana": 2, "expected_min_solutions": 4
+  },
+  {
+    "scenario_id": "double_shield_trap", "category": "lethal_trap",
+    "prompt": "两名敌方随从都带圣盾和嘲讽。请核算每一次交换，判断本回合能否斩杀。",
+    "mana": 1, "opponent_health": 5,
+    "hand": ["CS1_130"], "board": ["CS2_171", "CS2_118", "CS2_200", "EX1_021"],
+    "opponent_board": [{"card_id": "EX1_032", "can_attack": false}, {"card_id": "NEW1_010", "can_attack": false}],
+    "expected_feasible": false, "expected_min_mana": 0, "expected_min_solutions": 0
+  },
+  {
+    "scenario_id": "lost_spellpower_trap", "category": "lethal_trap",
+    "prompt": "已知牌库顶是火球术。火焰冲击本回合尚未使用，判断能否斩杀。",
+    "mana": 6, "opponent_health": 8,
+    "board": ["EX1_012"], "deck": ["CS2_029"],
+    "opponent_board": [{"card_id": "EX1_032", "can_attack": false}],
+    "hero_power_name": "火焰冲击", "hero_power_cost": 2, "hero_power_damage": 1, "hero_power_available": true,
+    "expected_feasible": false, "expected_min_mana": 0, "expected_min_solutions": 0
+  }
+]
