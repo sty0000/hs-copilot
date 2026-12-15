@@ -225,7 +225,9 @@ def test_passive_equipment_vs_active_equipment_and_armor():
     active.insert(-1, change(8, "DURABILITY", 1))
     assert result(active)["skipped_out_of_scope"] == {"weapon": 1}
     armored = opening() + [change(5, "ARMOR", 3)] + strike()
-    assert result(armored)["skipped_out_of_scope"] == {"armor": 1}
+    assert set(result(armored)["divergences"][0]["fields"]) == {"opponent.hp", "opponent.armor"}
+    armored[-2] = change(5, "ARMOR", 0)
+    assert result(armored)["matched"] == 1
 
 
 def test_send_option_determines_placement_independently_of_post_state():
@@ -268,3 +270,48 @@ def test_cli_no_scope_fails_closed_and_never_counts_animation(tmp_path, capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["errors"] == [{"stage": "parse", "error": "no_create_game"}]
     assert report["coverage_rate"] is None and report["consistency_rate"] is None
+
+
+def test_hero_weapon_swing_into_taunt_and_last_charge():
+    lines = opening() + entity(6, "BLADE", kind="WEAPON", HEALTH=2, DAMAGE=1, ATK=3)
+    lines += entity(7, "WALL", 2, HEALTH=3, ATK=4, TAUNT=1) + [change(4, "ARMOR", 3)]
+    lines += block("ATTACK", 4, 7, change(4, "ARMOR", 0), change(4, "DAMAGE", 3),
+                   change(7, "ZONE", "GRAVEYARD"), change(6, "ZONE", "GRAVEYARD"))
+    assert result(lines)["matched"] == 1
+    lines.remove(change(6, "ZONE", "GRAVEYARD"))
+    delta = result(lines)["divergences"][0]["fields"]
+    assert delta["actor.weapon_durability"] == {"predicted": 0, "actual": 1}
+
+
+def test_weapon_into_armor_no_retaliation_and_generated_effects_do_not_inflate_scope():
+    lines = opening() + entity(6, "BLADE", kind="WEAPON", DURABILITY=2, ATK=3)
+    lines += entity(7, "OTHER", 2, "WEAPON", DURABILITY=3, ATK=9) + [change(5, "ARMOR", 1)]
+    lines += block("ATTACK", 4, 5, change(5, "ARMOR", 0), change(5, "DAMAGE", 3),
+                   *block("TRIGGER", 2, 0, change(6, "DAMAGE", 1)))
+    assert result(lines)["matched"] == 1
+    lines += block("TRIGGER", 6, 0, *entity(8, "TOKEN", ATK=1, HEALTH=1))
+    report = result(lines)
+    assert report["in_scope"] == 0 and report["partial_weapon_checks"][0]["matched"]
+    lines.remove(change(6, "DAMAGE", 1))
+    assert result(lines)["partial_weapon_failures"] == 1
+
+
+def test_turn_with_hidden_draw_and_ready_resets_closes_at_main_action():
+    lines = opening() + entity(6, "", 2, zone="DECK")
+    lines += entity(7, "A", 2, HEALTH=4, ATK=2, EXHAUSTED=1)
+    lines += [change(2, "CURRENT_PLAYER", 0), change(3, "CURRENT_PLAYER", 1), change(1, "TURN", 4),
+              change(3, "RESOURCES", 5), change(7, "EXHAUSTED", 0), change(6, "ZONE", "HAND"),
+              change(1, "STEP", "MAIN_ACTION"), change(3, "RESOURCES_USED", 1)]
+    assert result(lines)["matched"] == 1
+    lines.remove(change(7, "EXHAUSTED", 0))
+    assert set(result(lines)["divergences"][0]["fields"]) == {"actor.minions_ready"}
+
+
+def test_turn_fatigue_damage_hits_armor_before_health():
+    lines = opening() + [change(3, "FATIGUE", 1), change(5, "ARMOR", 1),
+                         change(2, "CURRENT_PLAYER", 0), change(3, "CURRENT_PLAYER", 1),
+                         change(1, "TURN", 4), change(3, "RESOURCES", 5),
+                         change(3, "FATIGUE", 2), change(5, "ARMOR", 0), change(5, "DAMAGE", 2)]
+    assert result(lines)["matched"] == 1
+    lines.pop()
+    assert result(lines)["divergences"][0]["fields"] == {"actor.hp": {"predicted": 28, "actual": 29}}

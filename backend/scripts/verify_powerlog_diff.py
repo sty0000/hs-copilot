@@ -34,7 +34,7 @@ def main(argv=None):
         print(json.dumps(row, ensure_ascii=False, sort_keys=True))
     if report["errors"] or not report["in_scope"]:
         return 2
-    return int(bool(report["divergences"]))
+    return int(bool(report["divergences"] or report["partial_weapon_failures"]))
 
 
 if __name__ == "__main__":

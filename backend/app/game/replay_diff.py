@@ -10,14 +10,14 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Iterable, Mapping
 
-from hearthstone.enums import BlockType, CardType, GameTag as T, Zone
+from hearthstone.enums import BlockType, CardType, GameTag as T, Step, Zone
 from hslog import packets
 from hslog.exceptions import ExporterError, MissingPlayerData, ParsingError
 from hslog.export import EntityTreeExporter
 from hslog.parser import LogParser
 from hslog.player import PlayerReference, coerce_to_entity_id
 
-from .engine import Action, Card, GameState, apply_action, legal_actions
+from .engine import Action, Card, GameState, advance_turn, apply_action, legal_actions
 
 
 class OutOfScopeReason(str, Enum):
@@ -35,7 +35,8 @@ class OutOfScopeReason(str, Enum):
     GENERATED = "generated_or_transformed"
     TRIGGER = "unsupported_trigger"
     POSITION = "unknown_placement"
-    ARMOR = "armor"
+    CAP = "nonstandard_mana_cap"
+    OVERLOAD = "overload"
     KEYWORD = "unsupported_keyword"
     DEATHRATTLE = "unsupported_deathrattle"
     CARD = "unsupported_card"
@@ -134,6 +135,13 @@ class Snapshot:
     def graveyard(self) -> set[int]:
         return {e.eid for e in self.entities.values() if e.kind == CardType.MINION and e.zone == Zone.GRAVEYARD}
 
+    def weapon(self, owner: int) -> tuple[int, int]:
+        for e in self.zone(owner, Zone.PLAY):
+            if e.kind == CardType.WEAPON:
+                durability = e.tags.get(T.DURABILITY, e.tag(T.HEALTH)) - e.tag(T.DAMAGE)
+                return e.tag(T.ATK), durability
+        return 0, 0
+
 
 @dataclass(frozen=True)
 class OutcomeTape:
@@ -231,8 +239,15 @@ class ShadowExporter(EntityTreeExporter):
     def _finish_turn(self):
         if self.pending_turn:
             packet_id, pre = self.pending_turn
-            self.checkpoints.append(Checkpoint(self.game_number, packet_id, "TURN", 0, 0,
-                                               pre, self.snapshot(), reason=Reason.TURN))
+            post = self.snapshot()
+            incoming = self.incoming
+            reason = self.turn_reason
+            if not pre.turn or not incoming:
+                reason = Reason.TURN  # Mulligan or absent player transition.
+            draws = tuple((eid, cid) for eid, cid in self.reveals if eid in pre.entities
+                          and pre.entities[eid].zone == Zone.DECK and post.entities[eid].zone == Zone.HAND)
+            self.checkpoints.append(Checkpoint(self.game_number, packet_id, "TURN", incoming, 0,
+                                               pre, post, OutcomeTape(draws), reason))
             self.pending_turn = None
 
     def flush(self):
@@ -255,7 +270,7 @@ class ShadowExporter(EntityTreeExporter):
             return
         if not self.action_open and (
             (packet.tag == T.TURN and _id(packet.entity) == self.game.id)
-            or (packet.tag == T.CURRENT_PLAYER and packet.value)
+            or packet.tag == T.CURRENT_PLAYER
         ):
             entity = self.game.find_entity_by_id(_id(packet.entity))
             if entity and entity.tags.get(packet.tag, 0) != packet.value:
@@ -263,12 +278,31 @@ class ShadowExporter(EntityTreeExporter):
                     self._finish_turn()
                 if not self.pending_turn:
                     self.pending_turn = (packet.packet_id, self.snapshot())
+                    self.incoming = 0
+                    self.turn_reason = None
+                    self.reveals = []
                     self.position = None
-        return super().handle_tag_change(packet)
+                if packet.tag == T.CURRENT_PLAYER and packet.value:
+                    self.incoming = entity.id
+        entity = super().handle_tag_change(packet)
+        # An auto-passed turn can have no Options or PLAY packets at all.
+        if packet.tag == T.STEP and packet.value == Step.MAIN_ACTION and not self.depth:
+            self._finish_turn()
+        return entity
+
+    def handle_full_entity(self, packet):
+        if self.pending_turn:
+            self.turn_reason = Reason.GENERATED
+        return super().handle_full_entity(packet)
+
+    def handle_sub_spell(self, packet):
+        if self.pending_turn:
+            self.turn_reason = Reason.TRIGGER
+        super().handle_sub_spell(packet)
 
     def handle_show_entity(self, packet):
         entity = super().handle_show_entity(packet)
-        if self.action_open:
+        if self.action_open or self.pending_turn:
             self.reveals.append((entity.id, packet.card_id))
         return entity
 
@@ -338,6 +372,8 @@ def _block_reason(block, pre, post):
     if not block.ended or getattr(block, "implicit_end", False):
         return Reason.INCOMPLETE
     trigger = False
+    actor = pre.entities.get(_id(block.entity))
+    swing = block.type == BlockType.ATTACK and actor and actor.kind == CardType.HERO
     for item in _nested(block):
         if isinstance(item, packets.Block):
             if not item.ended or getattr(item, "implicit_end", False):
@@ -346,6 +382,8 @@ def _block_reason(block, pre, post):
                 return Reason.TRIGGER
             if item.type == BlockType.TRIGGER:
                 source = pre.entities.get(_id(item.entity))
+                if swing and source and (source.eid in pre.players or source.kind == CardType.WEAPON):
+                    continue  # Still inspect every child for generated cards and effects.
                 if not source or source.card_id not in DEATHRATTLES | {"NEW1_020", DRAW_MINION}:
                     trigger = True
         if isinstance(item, (packets.ChangeEntity, packets.ShuffleDeck)):
@@ -353,11 +391,13 @@ def _block_reason(block, pre, post):
         if isinstance(item, (packets.FullEntity, packets.ShowEntity, packets.TagChange)):
             eid = _id(item.entity)
             e = post.entities.get(eid)
-            if e and e.zone in (Zone.PLAY, Zone.SECRET, Zone.GRAVEYARD):
-                if reason := _mechanic(e):
-                    return reason
             if isinstance(item, packets.FullEntity) and eid not in pre.entities:
                 return Reason.GENERATED
+            if e and e.zone in (Zone.PLAY, Zone.SECRET, Zone.GRAVEYARD):
+                if swing and e.kind == CardType.WEAPON and e.owner == actor.owner:
+                    continue
+                if reason := _mechanic(e):
+                    return reason
             if isinstance(item, packets.TagChange) and item.tag == T.ZONE and item.value == Zone.SECRET:
                 return Reason.SECRET
     return Reason.TRIGGER if trigger else None
@@ -383,34 +423,49 @@ def _scope(cp, me, other):
     if not me or not other:
         return Reason.MISSING
     actor = cp.pre.entities.get(cp.source)
-    combat = cp.kind == "ATTACK" and actor and actor.kind == CardType.MINION
+    combat = cp.kind == "ATTACK"
     for owner in (me, other):
         for snap in (cp.pre, cp.post):
             hero = snap.hero(owner)
             if not hero or not hero.tag(T.HEALTH) or not snap.player(owner):
                 return Reason.MISSING
-        hero = cp.pre.hero(owner)
-        armor = hero.tag(T.ARMOR)
-        if armor != cp.post.hero(owner).tag(T.ARMOR) or (armor and (not combat or cp.target == hero.eid)):
-            return Reason.ARMOR
         for entity in cp.pre.zone(owner, Zone.PLAY) + cp.pre.zone(owner, Zone.SECRET):
-            # Passive equipment and attachments outside minion combat do not
-            # participate. Any activation/change is gated by _block_reason.
-            if combat and entity.zone == Zone.PLAY and not entity.tag(T.AURA):
-                if entity.kind == CardType.WEAPON:
-                    continue
-                if entity.kind == CardType.ENCHANTMENT and entity.tag(T.ATTACHED) not in (
-                    0, cp.source, cp.target
+            if entity.kind == CardType.WEAPON and not entity.tag(T.AURA):
+                if combat and owner == me and actor.kind == CardType.HERO and any(
+                    entity.tag(t) for t in (T.LIFESTEAL, T.WINDFURY, T.DEATHRATTLE, T.POISONOUS)
                 ):
+                    return Reason.WEAPON
+                continue
+            if (combat or cp.kind == "TURN") and entity.zone == Zone.PLAY and not entity.tag(T.AURA):
+                # Static attachments away from combat do not fire. New effects
+                # during resolution are gated separately by the exporter.
+                participants = (0,) if cp.kind == "TURN" else (0, cp.source, cp.target)
+                if entity.kind == CardType.ENCHANTMENT and entity.tag(T.ATTACHED) not in participants:
                     continue
             if reason := _mechanic(entity):
                 return reason
         for unit in cp.pre.board(owner):
             if not unit.card_id or unit.hp <= 0:
                 return Reason.MISSING
+            if cp.kind == "TURN":
+                if unit.tag(T.FROZEN):
+                    return Reason.KEYWORD
+                continue
             if (unit.tag(T.DEATHRATTLE) and (unit.card_id not in DEATHRATTLES or owner == other)
                     and (not combat or unit.eid in cp.post.graveyard())):
                 return Reason.DEATHRATTLE
+    if cp.kind == "TURN":
+        player = cp.pre.player(me)
+        if player.tag(T.RESOURCES) >= 10 and player.tag(T.MAXRESOURCES) > 10:
+            return Reason.CAP
+        if player.tag(T.OVERLOAD_OWED) or player.tag(T.OVERLOAD_LOCKED):
+            return Reason.OVERLOAD
+        if not cp.pre.zone(me, Zone.DECK) and not cp.pre.player(me).tag(T.FATIGUE):
+            # No visible deck may mean an incomplete log. A separate top-level
+            # FATIGUE packet is verified on its own, never charged twice.
+            if not cp.post.player(me).tag(T.FATIGUE) and not cp.post.hero(me).tag(T.FATIGUE):
+                return Reason.TURN
+        return None
     if cp.kind == "FATIGUE":
         if cp.pre.zone(me, Zone.DECK):
             return Reason.MISSING
@@ -420,7 +475,12 @@ def _scope(cp, me, other):
     if reason := _mechanic(actor):
         return reason
     if cp.kind == "ATTACK":
-        if actor.kind != CardType.MINION or actor.zone != Zone.PLAY:
+        if actor.kind == CardType.HERO:
+            if actor.eid != cp.pre.hero(me).eid or cp.pre.weapon(me)[1] <= 0:
+                return Reason.WEAPON
+            if actor.tag(T.ATK) not in (0, cp.pre.weapon(me)[0]):
+                return Reason.ENCHANTMENT
+        elif actor.kind != CardType.MINION or actor.zone != Zone.PLAY:
             return Reason.CARD
         if cp.target not in {cp.pre.hero(other).eid, *(e.eid for e in cp.pre.board(other))}:
             return Reason.TARGET
@@ -478,15 +538,27 @@ def _simulate(cp, me, other):
     deck = [Card(cid, f"draw:{eid}") for eid, cid in cp.tape.draws]
     # Preserve deck length without letting identities of future draws leak.
     deck.extend(Card("?", "unknown") for _ in range(deck_size - len(deck)))
+    attack, durability = pre.weapon(me)
+    their_attack, their_durability = pre.weapon(other)
     state = GameState(
         turn=pre.turn, mana=player.mana, hero_health=hero.hp, opponent_health=enemy.hp,
+        max_mana=player.tag(T.RESOURCES), hero_armor=hero.tag(T.ARMOR), opponent_armor=enemy.tag(T.ARMOR),
+        hero_weapon_attack=attack, hero_weapon_durability=durability,
+        opponent_weapon_attack=their_attack, opponent_weapon_durability=their_durability,
+        hero_can_attack=not hero.tag(T.EXHAUSTED) and not hero.tag(T.FROZEN),
+        hero_attacks_remaining=max(0, 1 - hero.tag(T.NUM_ATTACKS_THIS_TURN)),
+        current_player="opponent" if cp.kind == "TURN" else "me",
         board=[_card(e) for e in pre.board(me)], opponent_board=[_card(e) for e in pre.board(other)],
         hand=[_card(e) for e in pre.zone(me, Zone.HAND)],
         deck_size=deck_size, opponent_deck_size=len(pre.zone(other, Zone.DECK)), deck=deck,
         fatigue=player.tag(T.FATIGUE) or hero.tag(T.FATIGUE),
     )
     target = "enemy_hero" if cp.target == enemy.eid else str(cp.target) if cp.target else None
-    if cp.kind == "FATIGUE":
+    if cp.kind == "TURN":
+        return advance_turn(state), True
+    if cp.kind == "ATTACK" and cp.source == hero.eid:
+        action = Action("hero_attack", target=target)
+    elif cp.kind == "FATIGUE":
         # A draw with no card left uses the engine's fatigue path. This is a
         # game event, not a spell, and must not fire after-cast triggers.
         state.hand.append(Card("fatigue", "fatigue", effects={"draw"}, card_type="GAME"))
@@ -519,6 +591,18 @@ def _differences(cp, me, other):
             diffs[key] = {"predicted": predicted, "actual": actual}
 
     check("legal_action", legal, True)
+    if cp.kind == "TURN":
+        check("turn", after.turn, cp.post.turn)
+        check("current_player", after.current_player == "me", bool(cp.post.player(me).tag(T.CURRENT_PLAYER)))
+        check("actor.max_mana", after.max_mana, cp.post.player(me).tag(T.RESOURCES))
+        check("actor.hand_size", len(after.hand), len(cp.post.zone(me, Zone.HAND)))
+        check("actor.fatigue", after.fatigue, cp.post.player(me).tag(T.FATIGUE) or cp.post.hero(me).tag(T.FATIGUE))
+        check("actor.hero_ready", after.hero_can_attack, not cp.post.hero(me).tag(T.EXHAUSTED))
+        for entity in cp.post.zone(me, Zone.PLAY):
+            if entity.kind == CardType.HERO_POWER:
+                check("actor.power_ready", after.hero_power_available, not entity.tag(T.EXHAUSTED))
+        check("actor.minions_ready", [c.can_attack for c in after.board],
+              [not e.tag(T.EXHAUSTED) for e in cp.post.board(me)])
     alive = set()
     initial = set()
     for side, owner, hp, board, mana in (
@@ -527,6 +611,11 @@ def _differences(cp, me, other):
     ):
         check(f"{side}.hp", hp, cp.post.hero(owner).hp)
         check(f"{side}.mana", mana, cp.post.player(owner).mana)
+        prefix = "hero" if owner == me else "opponent"
+        check(f"{side}.armor", getattr(after, prefix + "_armor"), cp.post.hero(owner).tag(T.ARMOR))
+        atk, durability = cp.post.weapon(owner)
+        check(f"{side}.weapon_attack", getattr(after, prefix + "_weapon_attack"), atk)
+        check(f"{side}.weapon_durability", getattr(after, prefix + "_weapon_durability"), durability)
         predicted = [_board_row(cp.pre.entities[int(c.card_id)], c.attack, c.health, c.tags) for c in board]
         actual = [_board_row(e, e.tag(T.ATK), e.hp, e.keywords) for e in cp.post.board(owner)]
         check(f"{side}.board", predicted, actual)
@@ -612,6 +701,7 @@ def verify_replay(replay: Replay) -> dict:
     rows = []
     skips = Counter()
     divergences = []
+    weapon_checks = []
     for index, cp in enumerate(replay.checkpoints, 1):
         me, other = _participants(cp)
         actor = cp.pre.entities.get(cp.source)
@@ -622,6 +712,15 @@ def verify_replay(replay: Replay) -> dict:
         if reason:
             skips[reason.value] += 1
             row.update(status="SKIPPED_OUT_OF_SCOPE", reason=reason.value)
+            # A generated follow-up invalidates the full step. Report the
+            # narrower swing counter separately, without granting coverage.
+            if (reason == Reason.GENERATED and cp.kind == "ATTACK" and me and other
+                    and actor == cp.pre.hero(me) and cp.pre.hero(other) and cp.pre.weapon(me)[1] > 0):
+                after, legal = _simulate(cp, me, other)
+                predicted = [after.hero_weapon_attack, after.hero_weapon_durability]
+                actual = list(cp.post.weapon(me))
+                weapon_checks.append({"checkpoint": index, "packet": cp.packet, "predicted": predicted,
+                                      "actual": actual, "matched": legal and predicted == actual})
         else:
             # Each trial starts from the authoritative snapshot, even after a mismatch.
             delta = _differences(cp, me, other)
@@ -643,6 +742,8 @@ def verify_replay(replay: Replay) -> dict:
         "in_scope": in_scope, "matched": matched,
         "consistency_rate": matched / in_scope if in_scope else None,
         "skipped_count": sum(skips.values()), "skipped_out_of_scope": dict(skips),
+        "partial_weapon_checks": weapon_checks,
+        "partial_weapon_failures": sum(not item["matched"] for item in weapon_checks),
         "divergence_count": len(divergences),
         "divergences": divergences, "checkpoints": rows,
     }
