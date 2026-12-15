@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import runpy
 from dataclasses import asdict
 from pathlib import Path
 
@@ -12,6 +13,72 @@ from app.llm.router import LLMRequest
 from app.sandbox.arena import CVaRAgent, GatedLLMAgent, StrategyAgent
 from app.sandbox.match import run_match
 from scripts import audit_client_compliance as audit
+
+
+@pytest.fixture
+def capture(tmp_path):
+    """Minimal raw Sysinternals exports plus the collector's normalized event channels."""
+    verifier = Path(__file__).resolve().parents[2] / "audit" / "verify_audit_outputs.py"
+    main = runpy.run_path(str(verifier))["main"]
+    write(tmp_path, "run.json", json.dumps({
+        "complete": True, "game_pid": 91, "app_pids": [42], "game_dir": r"D:\Hearthstone",
+        "blizzard_dir": r"C:\Local\Blizzard", "sysmon": True,
+    }))
+    for phase in ("start", "end"):
+        write(tmp_path, f"handles-{phase}-42.txt", "python.exe pid: 42\n   8C: File   D:\\Hearthstone\\Logs\\Power.log\n")
+        write(tmp_path, f"tcp-{phase}.csv", "TCP,python.exe,42,127.0.0.1:8010,127.0.0.1:60430,ESTABLISHED\n")
+    for phase in ("before", "after"):
+        write(tmp_path, f"dll-{phase}.txt", "Hearthstone.exe pid: 91\n0x1001 0x2400 C:\\Windows\\System32\\kernel32.dll\n")
+    for name in ("etw", "sysmon"):
+        write(tmp_path, name + ".csv", "SourcePID,TargetPID\n41,91\n42,123\n")
+    write(tmp_path, "wfp.csv", "ProcessID,DestAddress\n42,::1\n41,192.0.2.1\n")
+    write(tmp_path, "procmon.csv",
+          'PID,Operation,Path,Result,Detail\n'
+          '42,CreateFile,D:\\Hearthstone\\Logs\\Power.log,SUCCESS,'
+          '"Desired Access: Generic Read, Disposition: Open, ShareMode: Read, Write, Delete"\n'
+          '42,ReadFile,D:\\Hearthstone\\Logs\\Power.log,SUCCESS,offset 0\n'
+          '91,WriteFile,D:\\Hearthstone\\Logs\\Power.log,SUCCESS,offset 5\n')
+    return lambda: main([str(tmp_path)])
+
+
+def test_runtime_verifier_passes_scoped_read_only_capture(capture, capsys):
+    assert capture() == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "PASS" and set(result["checks"].values()) == {"PASS"}
+
+
+def test_runtime_verifier_detects_game_handle(capture, tmp_path, capsys):
+    write(tmp_path, "handles-end-42.txt", "python.exe pid: 42\n   A0: Process   Hearthstone.exe (91)\n")
+    assert capture() == 1
+    assert "Hearthstone.exe handle" in capsys.readouterr().out
+
+
+def test_runtime_verifier_rejects_attempted_write_and_write_access(capture, tmp_path, capsys):
+    path = tmp_path / "procmon.csv"
+    body = path.read_text(encoding="utf-8")
+    for text in (body + "42,WriteFile,D:\\Hearthstone\\Logs\\Power.log,ACCESS DENIED,offset 0\n",
+                 body + "42,SetRenameInformationFile,D:\\tmp.txt,SUCCESS,FileName: D:\\Hearthstone\\x.txt\n",
+                 body.replace("Generic Read", "Generic Write")):
+        path.write_text(text, encoding="utf-8")
+        assert capture() == 1
+        assert json.loads(capsys.readouterr().out)["checks"]["procmon"].startswith("FAIL")
+
+
+def test_runtime_verifier_fails_closed_for_access_module_network_and_lost_evidence(capture, tmp_path, capsys):
+    probes = [
+        ("etw.csv", "42,91\n", "etw"), ("sysmon.csv", "42,91\n", "sysmon"),
+        ("dll-after.txt", "0x2000 0x1000 C:\\Other\\extra.dll\n", "dll"),
+        ("wfp.csv", "42,192.0.2.8\n", "wfp"),
+        ("tcp-start.csv", "TCP,python.exe,42,127.0.0.1:8010,192.0.2.8:443,ESTABLISHED\n", "tcp-start"),
+        ("wfp.csv", "", "wfp"),
+    ]
+    for name, extra, key in probes:
+        path = tmp_path / name
+        original = path.read_text(encoding="utf-8")
+        path.write_text(original + extra if extra else "", encoding="utf-8")
+        assert capture() == 1
+        assert json.loads(capsys.readouterr().out)["checks"][key].startswith("FAIL")
+        path.write_text(original, encoding="utf-8")
 
 
 @pytest.fixture
