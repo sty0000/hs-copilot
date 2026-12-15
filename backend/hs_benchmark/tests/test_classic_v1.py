@@ -12,7 +12,10 @@ from hs_benchmark.validator import validate_scenario
 
 @pytest.fixture(scope="module")
 def cards() -> CardLibrary:
-    return CardLibrary(default_cards_path())
+    path = default_cards_path()
+    if not path.is_file():
+        path = Path(__file__).resolve().parent / "fixtures" / "classic_v1_cards.json"
+    return CardLibrary(path)
 
 
 @pytest.fixture(scope="module")
@@ -49,3 +52,12 @@ def test_completion_ledger_requires_integer_token_counts():
     assert entry.input_tokens == 10
     with pytest.raises(ValueError):
         CompletionLedger("strict_json", "ok", 1.0, 4, 2)
+
+
+def test_spell_damage_minion_is_not_tagged_direct_damage(cards):
+    from hs_benchmark.engine_adapter import _effects
+
+    kobold = cards.get("CS2_142")
+    assert "direct_damage" not in _effects(kobold)
+    fireball = cards.get("CS2_029")
+    assert "direct_damage" in _effects(fireball)

@@ -4,7 +4,11 @@ from hs_benchmark.schema import BenchmarkScenario, CardRef, CompletionLedger
 
 
 def test_evaluator_accepts_legal_alternative_solution_and_rejects_invalid_responses():
-    cards = CardLibrary(default_cards_path())
+    from pathlib import Path
+    path = default_cards_path()
+    if not path.is_file():
+        path = Path(__file__).resolve().parent / "fixtures" / "classic_v1_cards.json"
+    cards = CardLibrary(path)
     scenario = BenchmarkScenario(
         scenario_id="alternative", category="strict_json", prompt="json", mana=5, opponent_health=3,
         hand=(CardRef("CS2_093"), CardRef("CS2_171"), CardRef("CS2_101t")), expected_min_solutions=2,

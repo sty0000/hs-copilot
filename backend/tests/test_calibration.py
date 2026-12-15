@@ -149,3 +149,31 @@ def test_default_value_model_keeps_calibration_opt_in():
     assert _default_value_model() == _builtin_value_model()
     with pytest.raises(ValueError):
         search_ntbea(value_model=LinearValue(tuple([0.0] * PHI_DIMENSION)), match_seeds=(), seed=1)
+
+
+def test_save_weights_strips_bulky_lists(tmp_path):
+    target = tmp_path / "compact.json"
+    payload = {
+        "theta": [0.0] * PHI_DIMENSION,
+        "beta_max": 0.5,
+        "kappa": 1.0,
+        "tau_lead": 0.0,
+        "seed": 1,
+        "num_games": 2,
+        "metrics": {
+            "val": {"log_loss": 0.60, "brier": 0.20},
+            "val_zero_baseline": {"log_loss": 0.70, "brier": 0.25},
+            "val_default_baseline": {"log_loss": 0.65, "brier": 0.23},
+            "train_match_ids": ["m1", "m2"],
+            "val_match_ids": ["m3"],
+            "l2_sweep": [{"l2": 0.01}],
+        },
+    }
+    save_weights(payload, target)
+    saved = json.loads(target.read_text(encoding="utf-8"))
+    assert "train_match_ids" not in saved["metrics"]
+    assert "val_match_ids" not in saved["metrics"]
+    assert "l2_sweep" not in saved["metrics"]
+    assert saved["metrics"]["train_match_count"] == 2
+    assert saved["metrics"]["val_match_count"] == 1
+    assert load_calibrated_weights(target) == LinearValue(tuple([0.0] * PHI_DIMENSION))

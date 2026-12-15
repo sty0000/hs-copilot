@@ -244,3 +244,64 @@ def test_cvara_adapter_selects_a_legal_action():
     legal = []
     decision = agent.select_action(state, legal)
     assert decision.action_index == 0
+
+
+def test_mini_hs_refills_max_mana_and_alternates_turns():
+    def make_cheap_deck(prefix: str) -> list[Card]:
+        return [Card(f"{prefix}{i}", f"小怪{i}", cost=1, attack=1, health=1) for i in range(10)]
+
+    left = GameState(turn=1, mana=1, hero_health=30, opponent_health=30, hand=make_cheap_deck("ah")[:3], deck=make_cheap_deck("ad"))
+    right = GameState(turn=1, mana=1, hero_health=30, opponent_health=30, hand=make_cheap_deck("bh")[:3], deck=make_cheap_deck("bd"))
+
+    mana_at_turn_start: list[tuple[str, int, int]] = []
+
+    def make_policy(label: str):
+        seen_turns: set[int] = set()
+
+        def policy(state: GameState, options: list[Action]) -> int:
+            if state.turn not in seen_turns:
+                seen_turns.add(state.turn)
+                mana_at_turn_start.append((label, state.turn, state.mana))
+            for idx, action in enumerate(options):
+                if action.kind == "play":
+                    return idx
+            return next(idx for idx, action in enumerate(options) if action.kind == "pass")
+
+        return policy
+
+    run_match(left, right, max_turns=3, policy_a=make_policy("A"), policy_b=make_policy("B"), mini_hs=True)
+    assert mana_at_turn_start == [
+        ("A", 1, 1),
+        ("B", 1, 1),
+        ("A", 2, 2),
+        ("B", 2, 2),
+        ("A", 3, 3),
+        ("B", 3, 3),
+    ]
+
+
+def test_mini_hs_full_hand_burns_and_fatigues_and_rush_unlocks_face():
+    full_hand = [Card(f"h{i}", f"手牌{i}", cost=10, attack=1, health=1) for i in range(10)]
+    rush_minion = Card("r1", "突袭怪", cost=2, attack=2, health=2, tags={"Rush"}, can_attack=True, can_attack_face=False)
+    left = GameState(turn=1, mana=1, hero_health=2, opponent_health=20, hand=full_hand, board=[rush_minion], deck=[], deck_size=0)
+    right = GameState(turn=1, mana=1, hero_health=20, opponent_health=2, hand=[], deck=[Card("d1", "牌1", cost=10, attack=1, health=1)])
+
+    # Turn 1: A has 10 cards and empty deck -> takes 1 fatigue (HP 2 -> 1), rush minion can now attack enemy_hero!
+    saw_rush_face = False
+
+    def policy_a(state: GameState, options: list[Action]) -> int:
+        nonlocal saw_rush_face
+        for idx, action in enumerate(options):
+            if action.kind == "attack" and action.card_id == "r1" and action.target == "enemy_hero":
+                saw_rush_face = True
+                return idx
+        return next(idx for idx, action in enumerate(options) if action.kind == "pass")
+
+    def always_pass(state: GameState, options: list[Action]) -> int:
+        return next(idx for idx, action in enumerate(options) if action.kind == "pass")
+
+    match = run_match(left, right, max_turns=3, policy_a=policy_a, policy_b=always_pass, mini_hs=True)
+    assert saw_rush_face is True
+    # Turn 2: A has 10 cards and empty deck -> takes 2 fatigue (HP 1 -> -1) and loses by fatigue
+    assert match.termination == "fatigue"
+    assert match.winner == "B"

@@ -363,7 +363,18 @@ def save_weights(weights: dict[str, Any], path: str | Path) -> None:
     destination = Path(path)
     if destination.exists():
         raise FileExistsError(destination)
-    destination.write_text(json.dumps(weights, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+    raw_metrics = weights["metrics"]
+    compact_metrics = {
+        key: value
+        for key, value in raw_metrics.items()
+        if key not in {"train_match_ids", "val_match_ids", "l2_sweep", "ntbea_candidates"}
+    }
+    if "train_match_ids" in raw_metrics:
+        compact_metrics["train_match_count"] = len(raw_metrics["train_match_ids"])
+    if "val_match_ids" in raw_metrics:
+        compact_metrics["val_match_count"] = len(raw_metrics["val_match_ids"])
+    payload = {**weights, "metrics": compact_metrics}
+    destination.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
 
 
 def load_calibrated_weights(path: str | Path) -> LinearValue:

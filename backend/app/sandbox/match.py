@@ -119,10 +119,11 @@ def _run_mini_hs_match(
         len(decks[1]) if decks[1] else max(0, initial_b.deck_size),
     ]
     fatigue = [initial_a.fatigue, initial_b.fatigue]
-    mana = [
+    max_mana = [
         min(10, initial_a.mana if initial_a.mana > 0 else start_turn),
         min(10, initial_b.mana if initial_b.mana > 0 else start_turn),
     ]
+    mana = list(max_mana)
     hero_attack = [initial_a.my_hero_attack, initial_b.my_hero_attack]
     secrets = [list(initial_a.secrets), list(initial_b.secrets)]
     played_cards: list[list[str]] = [[], []]
@@ -174,34 +175,35 @@ def _run_mini_hs_match(
 
     def begin_turn(player: int, turn: int) -> str | None:
         actor = make_view(player, turn)
-        if len(hands[player]) < 10:
-            if decks[player]:
-                hands[player].append(decks[player].pop(0))
-                deck_sizes[player] = len(decks[player])
-            elif deck_sizes[player] > 0:
-                # A count without card identities denotes an unknown non-fatigue draw.
-                deck_sizes[player] -= 1
-            else:
-                fatigue[player] += 1
-                health[player] -= fatigue[player]
-                if health[player] <= 0:
-                    return "fatigue"
+        if decks[player]:
+            drawn = decks[player].pop(0)
+            deck_sizes[player] = len(decks[player])
+            if len(hands[player]) < 10:
+                hands[player].append(drawn)
+        elif deck_sizes[player] > 0:
+            # A count without card identities denotes an unknown non-fatigue draw.
+            deck_sizes[player] -= 1
+        else:
+            fatigue[player] += 1
+            health[player] -= fatigue[player]
+            if health[player] <= 0:
+                return "fatigue"
         for minion in actor.board:
             minion.attacks_remaining = 2 if "Windfury" in minion.tags else 1
             minion.can_attack = True
-            minion.can_attack_face = "Rush" not in minion.tags
+            minion.can_attack_face = True
         hero_power[player] = (hero_power[player][0], hero_power[player][1], True)
-        mana[player] = min(10, mana[player])
+        mana[player] = min(10, max_mana[player])
         return None
 
     for round_index in range(max_turns):
         turn = start_turn + round_index
-        order = (0, 1) if round_index % 2 == 0 else (1, 0)
-        for player in order:
+        for player in (0, 1):
             if health[0] <= 0 or health[1] <= 0:
                 return finish("A" if health[0] > 0 else "B", turn - 1, "lethal")
             if round_index:
-                mana[player] = min(10, mana[player] + 1)
+                max_mana[player] = min(10, max_mana[player] + 1)
+            mana[player] = max_mana[player]
 
             termination = begin_turn(player, turn)
             if termination:

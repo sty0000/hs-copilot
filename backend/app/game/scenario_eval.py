@@ -279,6 +279,8 @@ def evaluate_routes_with_cvar(
     alpha: float = 0.2,
     top_n_archetypes: int = 3,
     max_scenarios: int = 12,
+    tier3_card_ids: frozenset[str] = frozenset(),
+    compiled_card_ids: frozenset[str] = frozenset(),
 ) -> dict[int, RiskAnchors]:
     if not routes:
         return {}
@@ -294,5 +296,13 @@ def evaluate_routes_with_cvar(
             max_scenarios=max_scenarios,
         )
         evaluation = evaluate_risk(state, successors, model, beta_max, kappa, tau_lead, alpha)
-        anchors[index] = anchors_from_risk_evaluation(route, evaluation)
+        has_uncompiled = any(
+            action.card_id in tier3_card_ids and action.card_id not in compiled_card_ids
+            for action in route.actions
+        )
+        anchors[index] = anchors_from_risk_evaluation(
+            route,
+            evaluation,
+            has_uncompiled_tier3_cards=has_uncompiled,
+        )
     return anchors

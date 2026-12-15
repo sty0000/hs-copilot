@@ -1,0 +1,108 @@
+[
+  {
+    "id": "CS2_029",
+    "name": "火球术",
+    "type": "SPELL",
+    "cost": 4,
+    "text": "造成$6点伤害。"
+  },
+  {
+    "id": "CS2_142",
+    "name": "狗头人地卜师",
+    "type": "MINION",
+    "cost": 2,
+    "attack": 2,
+    "health": 2,
+    "text": "<b>法术伤害+1</b>",
+    "mechanics": [
+      "SPELLPOWER"
+    ]
+  },
+  {
+    "id": "CS2_179",
+    "name": "森金持盾卫士",
+    "type": "MINION",
+    "cost": 4,
+    "attack": 3,
+    "health": 5,
+    "text": "<b>嘲讽</b>",
+    "mechanics": [
+      "TAUNT"
+    ]
+  },
+  {
+    "id": "CS2_171",
+    "name": "石牙野猪",
+    "type": "MINION",
+    "cost": 1,
+    "attack": 1,
+    "health": 1,
+    "text": "<b>冲锋</b>",
+    "mechanics": [
+      "CHARGE"
+    ]
+  },
+  {
+    "id": "EX1_008",
+    "name": "银色侍从",
+    "type": "MINION",
+    "cost": 1,
+    "attack": 1,
+    "health": 1,
+    "text": "<b>圣盾</b>",
+    "mechanics": [
+      "DIVINE_SHIELD"
+    ]
+  },
+  {
+    "id": "CS2_147",
+    "name": "侏儒发明家",
+    "type": "MINION",
+    "cost": 4,
+    "attack": 2,
+    "health": 4,
+    "text": "<b>战吼：</b>抽一张牌。",
+    "mechanics": [
+      "BATTLECRY"
+    ]
+  },
+  {
+    "id": "CS2_087",
+    "name": "力量祝福",
+    "type": "SPELL",
+    "cost": 1,
+    "text": "使一个随从获得+3攻击力。"
+  },
+  {
+    "id": "CS1_130",
+    "name": "神圣惩击",
+    "type": "SPELL",
+    "cost": 1,
+    "text": "对一个随从造成$3点伤害。"
+  },
+  {
+    "id": "NEW1_020",
+    "name": "狂野炎术师",
+    "type": "MINION",
+    "cost": 2,
+    "attack": 3,
+    "health": 2,
+    "text": "在你施放一个法术后，对所有随从造成1点伤害。"
+  },
+  {
+    "id": "CS2_093",
+    "name": "奉献",
+    "type": "SPELL",
+    "cost": 3,
+    "text": "对所有敌人造成$2点伤害。"
+  },
+  {
+    "id": "CS2_101t",
+    "name": "白银之手新兵",
+    "type": "MINION",
+    "cost": 1,
+    "attack": 1,
+    "health": 1,
+    "text": ""
+  }
+]
