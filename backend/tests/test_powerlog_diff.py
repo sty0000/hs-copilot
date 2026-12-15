@@ -1,0 +1,270 @@
+"""Synthetic Power.log lines, the installed hslog parser and real engine transitions."""
+import json
+
+import pytest
+from hslog.export import EntityTreeExporter
+
+from app.game.replay_diff import ShadowExporter, parse_powerlog, verify_powerlog, verify_replay
+from scripts import verify_powerlog_diff as cli
+
+
+def record(body, method="DebugPrintPower", stream="GameState"):
+    return f"D 01:02:03.0000000 {stream}.{method}() - {body}\n"
+
+
+def tags(**values):
+    return [record(f"    tag={key} value={value}") for key, value in values.items()]
+
+
+def entity(eid, cid, owner=1, kind="MINION", zone="PLAY", **values):
+    return [record(f"FULL_ENTITY - Creating ID={eid} CardID={cid}"),
+            *tags(CONTROLLER=owner, CARDTYPE=kind, ZONE=zone, **values)]
+
+
+def change(eid, tag, value):
+    return record(f"TAG_CHANGE Entity={eid} tag={tag} value={value}")
+
+
+def block(kind, source, target, *children):
+    return [record(f"BLOCK_START BlockType={kind} Entity={source} EffectCardId= EffectIndex=-1 Target={target} SubOption=-1"),
+            *children, record("BLOCK_END")]
+
+
+def opening():
+    return [
+        record("CREATE_GAME"), record("GameEntity EntityID=1"), *tags(TURN=3),
+        record("Player EntityID=2 PlayerID=1 GameAccountId=[hi=11 lo=111]"),
+        *tags(HERO_ENTITY=4, RESOURCES=6, RESOURCES_USED=1, CURRENT_PLAYER=1),
+        record("Player EntityID=3 PlayerID=2 GameAccountId=[hi=22 lo=222]"),
+        *tags(HERO_ENTITY=5, RESOURCES=4),
+        *entity(4, "HERO_08", 1, "HERO", HEALTH=30, DAMAGE=2),
+        *entity(5, "HERO_01", 2, "HERO", HEALTH=30, DAMAGE=1),
+    ]
+
+
+def strike(damage=4):
+    return [*entity(6, "SOLDIER", ATK=3, HEALTH=5, DAMAGE=1, ZONE_POSITION=1),
+            *block("ATTACK", 6, 5, change(5, "DAMAGE", damage))]
+
+
+def result(lines):
+    report = verify_replay(parse_powerlog(lines))
+    assert report["errors"] == []
+    assert report["total_checkpoints"] == report["in_scope"] + sum(report["skipped_out_of_scope"].values())
+    assert report["in_scope"] == sum(report["in_scope_by_kind"].values())
+    assert report["total_checkpoints"] == report["skipped_count"] + report["in_scope"]
+    return report
+
+
+def test_strict_stream_filter_and_immutable_normalized_pre_state():
+    assert issubclass(ShadowExporter, EntityTreeExporter)
+    fake = [line.replace("GameState.", "PowerTaskList.") for line in strike(22)]
+    lines = opening() + fake + strike() + [change(5, "DAMAGE", 18), record("CREATE_GAME", stream="NotGameState")]
+    replay = parse_powerlog(lines)
+    assert replay.ignored_power_task_list == len(fake)
+    cp, = replay.checkpoints
+    assert cp.pre.hero(1).hp == 28 and cp.pre.hero(2).hp == 29 and cp.post.hero(2).hp == 26
+    assert cp.pre.player(1).mana == 5
+    soldier, = cp.pre.board(1)
+    assert soldier.position == 0 and soldier.hp == 4 and not soldier.keywords
+    with pytest.raises(TypeError):
+        soldier.tags[1] = 0
+    report = result(lines)
+    assert report["matched"] == report["consistency_rate"] == 1
+
+
+def test_one_hp_divergence_is_not_masked_or_carried_forward():
+    lines = opening() + strike(5) + entity(7, "OTHER", ATK=1, HEALTH=2, ZONE_POSITION=2)
+    lines += block("ATTACK", 7, 5, change(5, "DAMAGE", 6))
+    report = result(lines)
+    assert report["consistency_rate"] == 0.5 and report["divergence_count"] == 1
+    assert report["divergences"][0]["fields"] == {"opponent.hp": {"predicted": 26, "actual": 25}}
+    assert report["checkpoints"][1]["status"] == "MATCH"
+
+
+def test_deaths_and_chained_trigger_resolve_only_once_after_outer_end():
+    lines = opening() + entity(6, "EX1_029", ATK=2, HEALTH=1, DEATHRATTLE=1)
+    lines += entity(7, "WALL", 2, ATK=1, HEALTH=2, TAUNT=1)
+    lines += block("ATTACK", 6, 7, change(7, "DAMAGE", 2), change(6, "DAMAGE", 1),
+                   *block("DEATHS", 1, 0, change(6, "ZONE", "GRAVEYARD"), change(7, "ZONE", "GRAVEYARD"),
+                          *block("TRIGGER", 6, 5, change(5, "DAMAGE", 3))))
+    assert result(lines)["matched"] == 1
+    lines[lines.index(change(7, "ZONE", "GRAVEYARD"))] = change(7, "ZONE", "SETASIDE")
+    delta = result(lines)["divergences"][0]["fields"]
+    assert delta == {"deaths": {"predicted": [6, 7], "actual": [6]}}
+
+
+def test_opponent_play_lookahead_only_recovers_block_local_card():
+    lines = opening() + entity(8, "", 2, "SPELL", "HAND", COST=4)
+    lines += block("PLAY", 8, 4, record("SHOW_ENTITY - Updating Entity=8 CardID=CS2_029"),
+                   *tags(ZONE="PLAY", CARDTYPE="SPELL", CONTROLLER=2),
+                   change(3, "RESOURCES_USED", 4), change(4, "DAMAGE", 8), change(8, "ZONE", "GRAVEYARD"))
+    cp, = parse_powerlog(lines).checkpoints
+    assert cp.pre.entities[8].card_id == "CS2_029" and cp.pre.entities[8].zone.name == "HAND"
+    assert not cp.tape.draws and result(lines)["matched"] == 1
+    hidden = opening() + entity(8, "", 2, "SPELL", "HAND")
+    hidden += block("PLAY", 8, 4) + [record("SHOW_ENTITY - Updating Entity=8 CardID=CS2_029")]
+    assert result(hidden)["skipped_out_of_scope"] == {"unrevealed_card": 1}
+
+
+def test_outcome_tape_draw_from_nested_battlecry_and_missing_reveal():
+    lines = opening() + entity(8, "CS2_147", zone="HAND", ATK=2, HEALTH=4, COST=4, BATTLECRY=1)
+    lines += entity(9, "", zone="DECK") + entity(10, "", zone="DECK")
+    show = record("SHOW_ENTITY - Updating Entity=9 CardID=CS2_029")
+    lines += block("PLAY", 8, 0, change(2, "RESOURCES_USED", 5), change(8, "ZONE", "PLAY"),
+                   *block("POWER", 8, 0, show, change(9, "ZONE", "HAND")))
+    cp, = parse_powerlog(lines).checkpoints
+    assert cp.tape.draws == ((9, "CS2_029"),)
+    assert result(lines)["matched"] == 1
+    lines.remove(show)
+    assert result(lines)["skipped_out_of_scope"] == {"unobserved_draw": 1}
+
+
+def test_same_card_copies_have_distinct_targets_and_order():
+    lines = opening() + entity(6, "SAME", HEALTH=4, ATK=1, ZONE_POSITION=2)
+    lines += entity(7, "SAME", HEALTH=2, ATK=2, ZONE_POSITION=1)
+    lines += entity(8, "ENEMY", 2, ATK=1, HEALTH=3, DIVINE_SHIELD=1)
+    lines += block("ATTACK", 7, 8, change(8, "DIVINE_SHIELD", 0), change(7, "DAMAGE", 1))
+    cp, = parse_powerlog(lines).checkpoints
+    assert [e.eid for e in cp.pre.board(1)] == [7, 6]
+    assert result(lines)["matched"] == 1
+    lines[-1:-1] = [change(6, "ZONE_POSITION", 1), change(7, "ZONE_POSITION", 2), change(8, "TAUNT", 1),
+                    change(2, "RESOURCES_USED", 2)]
+    assert set(result(lines)["divergences"][0]["fields"]) == {"actor.board", "opponent.board", "actor.mana"}
+
+
+@pytest.mark.parametrize(("kind", "values", "reason"), [
+    ("SPELL", {"SECRET": 1}, "secret"), ("WEAPON", {}, "weapon"), ("LOCATION", {}, "location"),
+    ("MINION", {"TITAN": 1}, "titan"), ("MINION", {"STARSHIP": 1}, "starship"),
+    ("MINION", {"AURA": 1}, "aura_or_enchantment"), ("SPELL", {}, "unsupported_card"),
+])
+def test_scope_gate_resynchronizes_to_real_post_state(kind, values, reason):
+    lines = opening() + entity(8, "UNSUPPORTED", kind=kind, zone="HAND", **values)
+    lines += block("PLAY", 8, 0, change(5, "DAMAGE", 10), change(8, "ZONE", "GRAVEYARD"))
+    lines += strike(13)
+    report = result(lines)
+    assert report["skipped_out_of_scope"] == {reason: 1}
+    assert [r["status"] for r in report["checkpoints"]] == ["SKIPPED_OUT_OF_SCOPE", "MATCH"]
+    assert report["consistency_rate"] == 1 and report["in_scope"] == 1
+    assert report["coverage_rate"] == 0.5
+
+
+def test_generated_entity_skipped_and_zero_coverage_is_not_a_pass():
+    lines = opening() + entity(8, "RANDOM", kind="SPELL", zone="HAND")
+    lines += block("PLAY", 8, 0, *entity(9, "TOKEN", ATK=3, HEALTH=3))
+    report = result(lines)
+    assert report["skipped_out_of_scope"] == {"generated_or_transformed": 1}
+    assert report["consistency_rate"] is None and report["matched"] == 0
+
+
+def test_turn_tags_options_and_fatigue_have_separate_boundaries():
+    lines = opening() + [change(1, "TURN", 4), change(2, "CURRENT_PLAYER", 0),
+                         change(3, "CURRENT_PLAYER", 1), change(3, "TURN", 2), change(3, "RESOURCES", 5),
+                         record("id=1", "DebugPrintOptions")]
+    lines += block("FATIGUE", 3, 5, change(3, "FATIGUE", 1), change(5, "DAMAGE", 2))
+    lines += block("FATIGUE", 3, 5, change(3, "FATIGUE", 2), change(5, "DAMAGE", 4))
+    report = result(lines)
+    assert report["by_kind"] == {"TURN": 1, "FATIGUE": 2}
+    assert report["skipped_out_of_scope"] == {"turn_transition": 1} and report["matched"] == 2
+
+
+def test_truncated_block_does_not_count_and_next_game_is_independent():
+    report = result(opening() + strike()[:-1] + opening() + strike())
+    assert report["games"] == 2 and report["skipped_out_of_scope"] == {"incomplete_block": 1}
+    assert report["matched"] == 1
+
+
+def test_cli_report_is_private_and_exclusive(tmp_path, capsys):
+    source = tmp_path / "Power.log"
+    out = tmp_path / "nested" / "report.json"
+    source.write_text("".join(opening() + strike(5)), encoding="utf-8")
+    args = ["--input", str(source), "--output", str(out)]
+    assert cli.main(args) == 1
+    body = out.read_text(encoding="utf-8")
+    assert json.loads(body) == verify_powerlog(source)
+    stdout = capsys.readouterr().out
+    assert "DIVERGENCE" in stdout and "opponent.hp" in stdout
+    assert "GameAccountId" not in body + stdout
+    with pytest.raises(SystemExit):
+        cli.main(args)
+    assert out.read_text(encoding="utf-8") == body
+
+
+def test_parse_error_is_explicit_and_private():
+    report = verify_replay(parse_powerlog(opening() + [record("not-a-packet PRIVATE")] + opening() + strike()))
+    assert report["errors"][0]["stage"] == "parse" and "PRIVATE" not in json.dumps(report)
+    assert report["matched"] == 1 and report["games"] == 2
+
+
+def test_sibling_deaths_and_trigger_are_part_of_attack_until_next_options():
+    lines = opening() + entity(6, "EX1_029", ATK=2, HEALTH=1, DEATHRATTLE=1)
+    lines += entity(7, "WALL", 2, ATK=1, HEALTH=3)
+    lines += block("ATTACK", 6, 7, change(7, "DAMAGE", 2), change(6, "DAMAGE", 1))
+    lines += [change(1, 4984, 0)] + block("DEATHS", 1, 0, change(6, "ZONE", "GRAVEYARD"))
+    lines += block("TRIGGER", 6, 5, change(5, "DAMAGE", 3))
+    lines += [record("id=1", "DebugPrintOptions")] + block("TRIGGER", 7, 5, change(5, "DAMAGE", 9))
+    cp, = parse_powerlog(lines).checkpoints
+    assert cp.post.hero(2).hp == 27 and cp.post.graveyard() == {6}
+    assert result(lines)["matched"] == 1
+
+
+def test_unbound_statistics_are_counted_but_unbound_mana_aborts_game():
+    lines = opening() + [change("UNKNOWN HUMAN PLAYER", "CORPSES", 1)] + strike()
+    report = result(lines)
+    assert report["ignored_anonymous_tags"] == {"CORPSES": 1} and report["matched"] == 1
+    lines = opening() + [change("UNKNOWN HUMAN PLAYER", "RESOURCES", 3)] + strike()
+    report = verify_replay(parse_powerlog(lines + opening() + strike()))
+    assert report["errors"] == [{"game": 1, "stage": "export", "error": "MissingPlayerData"}]
+    assert report["matched"] == 1 and report["checkpoints"][0]["game"] == 2
+
+
+def test_passive_equipment_vs_active_equipment_and_armor():
+    lines = opening() + [change(4, "ARMOR", 3)] + entity(8, "BLADE", kind="WEAPON", ATK=2)
+    assert result(lines + strike())["matched"] == 1
+    active = lines + strike()
+    active.insert(-1, change(8, "DURABILITY", 1))
+    assert result(active)["skipped_out_of_scope"] == {"weapon": 1}
+    armored = opening() + [change(5, "ARMOR", 3)] + strike()
+    assert result(armored)["skipped_out_of_scope"] == {"armor": 1}
+
+
+def test_send_option_determines_placement_independently_of_post_state():
+    lines = opening() + entity(6, "A", ATK=2, HEALTH=2, ZONE_POSITION=1)
+    lines += entity(7, "B", zone="HAND", ATK=1, HEALTH=1, COST=1)
+    option = record("selectedOption=1 selectedSubOption=-1 selectedTarget=0 selectedPosition=1", "SendOption")
+    lines += [option] + block("PLAY", 7, 0, change(7, "ZONE", "PLAY"), change(7, "ZONE_POSITION", 1),
+                              change(6, "ZONE_POSITION", 2), change(2, "RESOURCES_USED", 2))
+    assert result(lines)["matched"] == 1
+    assert result([line for line in lines if line != option])["skipped_out_of_scope"] == {"unknown_placement": 1}
+    lines[lines.index(option)] = option.replace("selectedPosition=1", "selectedPosition=2")
+    assert set(result(lines)["divergences"][0]["fields"]) == {"actor.board"}
+
+
+def test_hidden_draw_or_missing_draw_is_not_silently_matched():
+    lines = opening() + entity(8, "CS2_147", zone="HAND", ATK=2, HEALTH=4, COST=4, BATTLECRY=1)
+    lines += entity(9, "", zone="DECK")
+    lines += block("PLAY", 8, 0, change(2, "RESOURCES_USED", 5), change(8, "ZONE", "PLAY"))
+    assert result(lines)["divergences"][0]["fields"] == {"actor.deck_size": {"predicted": 0, "actual": 1}}
+
+
+def test_implicit_closure_and_unknown_triggers_cannot_pass():
+    incomplete = opening() + strike()[:-1] + [record("id=1", "DebugPrintOptions")]
+    assert result(incomplete)["skipped_out_of_scope"] == {"incomplete_block": 1}
+    unknown = opening() + strike() + block("TRIGGER", 6, 5, change(5, "DAMAGE", 7))
+    assert result(unknown)["skipped_out_of_scope"] == {"unsupported_trigger": 1}
+
+
+def test_exhausted_attack_is_reported_even_when_damage_is_missing():
+    lines = opening() + entity(6, "TIRED", ATK=3, HEALTH=5, NUM_ATTACKS_THIS_TURN=1)
+    lines += block("ATTACK", 6, 5)
+    assert result(lines)["divergences"][0]["fields"] == {"legal_action": {"predicted": False, "actual": True}}
+
+
+def test_cli_no_scope_fails_closed_and_never_counts_animation(tmp_path, capsys):
+    source = tmp_path / "Power.log"
+    out = tmp_path / "summary.json"
+    source.write_text("".join(opening() + strike()).replace("GameState.", "PowerTaskList."), encoding="utf-8")
+    assert cli.main(["--input", str(source), "--output", str(out)]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["errors"] == [{"stage": "parse", "error": "no_create_game"}]
+    assert report["coverage_rate"] is None and report["consistency_rate"] is None
