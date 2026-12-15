@@ -26,6 +26,8 @@ jobs:
           cache-dependency-path: |
             backend/requirements.txt
             backend/requirements-dev.txt
+      - name: Audit client compliance
+        run: python backend/scripts/audit_client_compliance.py
       - name: Install dependencies
         run: python -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt
       - name: Compile backend
