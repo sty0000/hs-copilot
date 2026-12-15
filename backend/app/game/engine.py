@@ -36,6 +36,8 @@ class Card:
     buff_health: int = 0
     is_spell: bool = False
     can_attack_face: bool = True
+    deathrattle_enemy_hero_damage: int = 0
+    deathrattle_draw: int = 0
 
     @property
     def taunt(self) -> bool:
@@ -78,6 +80,8 @@ class GameState:
                 card_type=card.card_type, buff_attack=card.buff_attack, buff_health=card.buff_health,
                 is_spell=card.is_spell,
                 can_attack_face=card.can_attack_face,
+                deathrattle_enemy_hero_damage=card.deathrattle_enemy_hero_damage,
+                deathrattle_draw=card.deathrattle_draw,
             ) for card in cards]
 
         return GameState(
@@ -431,28 +435,31 @@ def _spell_damage_bonus(state: GameState) -> int:
     return sum(card.spell_damage for card in state.board)
 
 
-def _deal_minion_damage(board: list[Card], target: Card, amount: int, poisonous: bool = False) -> None:
-    if target not in board:
-        return
+def _deal_minion_damage(target: Card, amount: int, poisonous: bool = False) -> None:
+    # Leave casualties in place until both sides of combat (or the whole AoE) resolve.
     if "Divine Shield" in target.tags:
         target.tags.remove("Divine Shield")
     else:
-        target.health -= amount
-        if poisonous or target.health <= 0:
-            board.remove(target)
+        target.health = 0 if poisonous else target.health - amount
 
 
 def _remove_dead_minions(state: GameState) -> None:
+    dead = [card for card in state.board if card.health <= 0]
     state.board = [card for card in state.board if card.health > 0]
     state.opponent_board = [card for card in state.opponent_board if card.health > 0]
+    for card in dead:
+        if card.deathrattle_enemy_hero_damage > 0:
+            state.opponent_health = max(0, state.opponent_health - card.deathrattle_enemy_hero_damage)
+        for _ in range(card.deathrattle_draw):
+            _draw_card(state)
 
 
 def _trigger_wild_pyromancer(state: GameState) -> None:
     if not any(card.name in {"狂野炎术师", "Wild Pyromancer"} for card in state.board):
         return
     for board in (state.board, state.opponent_board):
-        for card in list(board):
-            _deal_minion_damage(board, card, 1)
+        for card in board:
+            _deal_minion_damage(card, 1)
     _remove_dead_minions(state)
 
 
@@ -469,6 +476,14 @@ def _draw_card(state: GameState) -> None:
     state.hero_health = max(0, state.hero_health - state.fatigue)
 
 
+def _damage_targets(state: GameState, *, minion_only: bool = False) -> Iterable[Card]:
+    yield from state.opponent_board
+    # Preserve the existing face-spell/power action space except for friendly deathrattles.
+    for card in state.board:
+        if minion_only or card.deathrattle_enemy_hero_damage or card.deathrattle_draw:
+            yield card
+
+
 def legal_actions(state: GameState) -> list[Action]:
     actions = [Action("pass", description="结束回合")]
     taunts = [card for card in state.opponent_board if card.taunt]
@@ -476,9 +491,11 @@ def legal_actions(state: GameState) -> list[Action]:
         if card.cost > state.mana:
             continue
         if "direct_damage" in card.effects:
-            actions.append(Action("play", card.card_id, "enemy_hero", description=f"使用 {card.name}"))
+            minion_only = "minion_only" in card.effects
+            if not minion_only:
+                actions.append(Action("play", card.card_id, "enemy_hero", description=f"使用 {card.name}"))
             actions.extend(Action("play", card.card_id, target.card_id, description=f"使用 {card.name}")
-                           for target in state.opponent_board)
+                           for target in _damage_targets(state, minion_only=minion_only))
         elif "single_removal" in card.effects or "aoe" in card.effects:
             actions.append(Action("play", card.card_id, "enemy_board", description=f"使用 {card.name}"))
         elif "buff" in card.effects:
@@ -494,7 +511,7 @@ def legal_actions(state: GameState) -> list[Action]:
         actions.append(Action("hero_power", target="enemy_hero", attack=state.hero_power_damage, description="使用英雄技能"))
         actions.extend(
             Action("hero_power", target=target.card_id, attack=state.hero_power_damage, description="使用英雄技能")
-            for target in state.opponent_board
+            for target in _damage_targets(state)
         )
     for card in state.board:
         if card.attack > 0 and card.can_attack and card.attacks_remaining > 0:
@@ -514,6 +531,15 @@ def apply_action(state: GameState, action: Action) -> GameState:
         card = next((candidate for candidate in next_state.hand if candidate.card_id == action.card_id), None)
         if card is None or card.cost > next_state.mana:
             return next_state
+        # Replay can receive arbitrary actions, including ones absent from legal_actions().
+        damage_target = None
+        if "direct_damage" in card.effects and "aoe" not in card.effects:
+            minion_only = "minion_only" in card.effects
+            if action.target != "enemy_hero":
+                targets = _damage_targets(next_state, minion_only=minion_only)
+                damage_target = next((t for t in targets if t.card_id == action.target), None)
+            if minion_only and damage_target is None:
+                return next_state
         next_state.hand.remove(card)
         next_state.mana -= card.cost
         is_spell = card.is_spell or card.card_type == "SPELL" or (
@@ -521,8 +547,11 @@ def apply_action(state: GameState, action: Action) -> GameState:
         )
         if "aoe" in card.effects:
             damage = max(card.damage, 1) + _spell_damage_bonus(next_state)
-            for enemy in list(next_state.opponent_board):
-                _deal_minion_damage(next_state.opponent_board, enemy, damage, "Poisonous" in card.tags)
+            for enemy in next_state.opponent_board:
+                _deal_minion_damage(enemy, damage, "Poisonous" in card.tags)
+            if "aoe_all_minions" in card.effects:
+                for ally in next_state.board:
+                    _deal_minion_damage(ally, damage, "Poisonous" in card.tags)
             if "aoe_enemies" in card.effects:
                 next_state.opponent_health = max(0, next_state.opponent_health - damage)
         elif "single_removal" in card.effects and action.target:
@@ -531,10 +560,8 @@ def apply_action(state: GameState, action: Action) -> GameState:
             damage = max(card.damage, card.attack, 1) + _spell_damage_bonus(next_state)
             if action.target == "enemy_hero":
                 next_state.opponent_health = max(0, next_state.opponent_health - damage)
-            else:
-                target = next((enemy for enemy in next_state.opponent_board if enemy.card_id == action.target), None)
-                if target:
-                    _deal_minion_damage(next_state.opponent_board, target, damage, "Poisonous" in card.tags)
+            elif damage_target is not None:
+                _deal_minion_damage(damage_target, damage, "Poisonous" in card.tags)
             if "Lifesteal" in card.tags:
                 next_state.hero_health = min(30, next_state.hero_health + damage)
         elif "draw" in card.effects:
@@ -558,7 +585,10 @@ def apply_action(state: GameState, action: Action) -> GameState:
             card.can_attack_face = "Rush" not in card.tags
             next_state.board.append(card)
         if is_spell:
+            # Resolve spell casualties before surviving after-cast triggers.
+            _remove_dead_minions(next_state)
             _trigger_wild_pyromancer(next_state)
+            return next_state
     elif action.kind == "hero_power":
         if (not next_state.hero_power_available or next_state.mana < next_state.hero_power_cost
                 or action.target is None):
@@ -568,9 +598,9 @@ def apply_action(state: GameState, action: Action) -> GameState:
         if action.target == "enemy_hero":
             next_state.opponent_health = max(0, next_state.opponent_health - next_state.hero_power_damage)
         else:
-            target = next((enemy for enemy in next_state.opponent_board if enemy.card_id == action.target), None)
+            target = next((t for t in _damage_targets(next_state) if t.card_id == action.target), None)
             if target:
-                _deal_minion_damage(next_state.opponent_board, target, next_state.hero_power_damage)
+                _deal_minion_damage(target, next_state.hero_power_damage)
     elif action.kind == "attack":
         attacker = next((card for card in next_state.board if card.card_id == action.card_id), None)
         taunts = [card for card in next_state.opponent_board if card.taunt]
@@ -590,9 +620,8 @@ def apply_action(state: GameState, action: Action) -> GameState:
             attacker.attacks_remaining -= 1
             attacker.can_attack = attacker.attacks_remaining > 0
             attacker.can_attack_face = attacker.attacks_remaining > 0
-            _deal_minion_damage(next_state.opponent_board, defender, attacker.attack, "Poisonous" in attacker.tags)
-            if attacker in next_state.board:
-                _deal_minion_damage(next_state.board, attacker, defender.attack, "Poisonous" in defender.tags)
+            _deal_minion_damage(defender, attacker.attack, "Poisonous" in attacker.tags)
+            _deal_minion_damage(attacker, defender.attack, "Poisonous" in defender.tags)
             if "Lifesteal" in attacker.tags:
                 next_state.hero_health = min(30, next_state.hero_health + attacker.attack)
     _remove_dead_minions(next_state)
@@ -619,6 +648,8 @@ def _state_signature(state: GameState) -> tuple[Any, ...]:
                 card.buff_health,
                 card.is_spell,
                 card.can_attack_face,
+                card.deathrattle_enemy_hero_damage,
+                card.deathrattle_draw,
             )
             for card in items
         ))
@@ -648,6 +679,9 @@ def state_signature(state: GameState) -> tuple[Any, ...]:
 
 def _damage_upper_bound(state: GameState) -> int:
     """Return a deliberately optimistic one-turn face-damage bound for safe pruning."""
+    if any(c.deathrattle_draw for c in state.board) or any(c.deathrattle_draw for c in state.hand):
+        # The hand alone cannot bound a draw chain. Applied face damage is capped at current HP.
+        return state.opponent_health
     spell_damage = _spell_damage_bonus(state)
     spell_damage += sum(
         max(0, card.spell_damage)
@@ -655,6 +689,10 @@ def _damage_upper_bound(state: GameState) -> int:
         if card.cost <= state.mana
     )
     total = max(0, state.my_hero_attack)
+    total += sum(max(0, card.deathrattle_enemy_hero_damage) for card in state.board)
+    buff_swings = max((card.attacks_remaining for card in state.board if card.can_attack), default=1)
+    if any({"Charge", "Windfury"} <= card.tags for card in state.hand):
+        buff_swings = max(buff_swings, 2)
     total += sum(
         max(0, card.attack) * max(0, card.attacks_remaining)
         for card in state.board
@@ -663,12 +701,13 @@ def _damage_upper_bound(state: GameState) -> int:
     for card in state.hand:
         if card.cost > state.mana:
             continue
-        if "direct_damage" in card.effects or "aoe_enemies" in card.effects:
+        total += max(0, card.deathrattle_enemy_hero_damage)
+        if ("direct_damage" in card.effects and "minion_only" not in card.effects) or "aoe_enemies" in card.effects:
             total += max(card.damage, card.attack, 1) + spell_damage
         if "Charge" in card.tags and "Rush" not in card.tags:
             total += max(0, card.attack) * (2 if "Windfury" in card.tags else 1)
         if "buff" in card.effects:
-            total += max(card.buff_attack, card.attack, 0)
+            total += max(card.buff_attack, card.attack, 0) * max(1, buff_swings)
     if state.hero_power_available and state.mana >= state.hero_power_cost:
         total += max(0, state.hero_power_damage)
     return total
