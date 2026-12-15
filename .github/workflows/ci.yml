@@ -34,6 +34,8 @@ jobs:
         run: pytest backend/tests/test_runtime_paths.py -q
       - name: Run backend tests
         run: pytest backend/tests -q
+      - name: Run benchmark tests
+        run: pytest backend/hs_benchmark/tests -q
 
   frontend:
     runs-on: ubuntu-latest

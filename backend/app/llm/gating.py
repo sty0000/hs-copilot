@@ -125,7 +125,8 @@ async def gate_and_rerank(
         }
 
     no_uncompiled = not any(
-        risk.has_uncompiled_tier3_cards for _, _, risk, _ in anchored
+        risk.has_uncompiled_tier3_cards or uncompiled(route)
+        for _, route, risk, _ in anchored
     )
     if (
         no_uncompiled
@@ -154,7 +155,7 @@ async def gate_and_rerank(
                 "mean_value": risk.mean_value,
                 "die_next_turn_probability": risk.die_next_turn_probability,
                 "lethal_probability": risk.lethal_probability,
-                "has_uncompiled_tier3_cards": risk.has_uncompiled_tier3_cards,
+                "has_uncompiled_tier3_cards": bool(risk.has_uncompiled_tier3_cards) or uncompiled(route),
                 "risk_anchor_source": source,
             },
         }

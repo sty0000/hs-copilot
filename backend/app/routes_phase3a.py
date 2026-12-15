@@ -224,7 +224,15 @@ def add_phase3a_routes(
             endpoint = str(request.get("endpoint") or bindings.get("local_endpoint") or "llama-local")
             routes = plan_routes(state, str(request.get("strategy", "节奏")), max_routes=top_k)
             if risk_by_line is None:
-                risk_by_line = evaluate_routes_with_cvar(state, routes)
+                if tier3_card_ids:
+                    risk_by_line = evaluate_routes_with_cvar(
+                        state,
+                        routes,
+                        tier3_card_ids=tier3_card_ids,
+                        compiled_card_ids=compiled_card_ids,
+                    )
+                else:
+                    risk_by_line = evaluate_routes_with_cvar(state, routes)
             result = await gate_and_rerank(
                 state,
                 routes,

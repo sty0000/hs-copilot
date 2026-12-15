@@ -194,3 +194,38 @@ def test_gated_api_gate3_fallback_boundaries(client, monkeypatch, completion, ex
     assert response.status_code == 200
     assert response.json()["gate"] == "fallback"
     assert response.json()["fallback_reason"] == expected_reason
+
+
+def test_gated_api_default_cvar_triggers_gate3_for_uncompiled_tier3(client, monkeypatch):
+    test_client, router = client
+    completion = FakeCompletion('{"chosen_line_id": 1, "reason": "考虑未编译三阶卡牌效应"}')
+    monkeypatch.setattr(router, "complete", completion)
+    monkeypatch.setattr(
+        "app.llm.gating.solve_lethal",
+        lambda state: type("Lethal", (), {"feasible": False, "actions": []})(),
+    )
+    monkeypatch.setattr(
+        "app.routes_phase3a.plan_routes",
+        lambda state, strategy, max_routes: [
+            Route("强路线", [Action("play", "c_strong", description="强牌")], 10.0, 0.0, 0.0),
+            Route("三阶路线", [Action("play", "TIER3_UNCOMPILED", description="三阶牌")], 0.1, 0.0, 0.1),
+        ],
+    )
+    response = test_client.post(
+        "/api/llm/analysis/gated",
+        json={
+            "state": contested_payload(),
+            "endpoint": "fake",
+            "delta_close": 0.01,
+            "tier3_card_ids": ["TIER3_UNCOMPILED"],
+            "compiled_card_ids": [],
+        },
+    )
+    body = response.json()
+    assert response.status_code == 200
+    assert body["gate"] == "gate3"
+    assert body["llm_used"] is True
+    assert body["risk_anchor_source"] == "cvar"
+    assert body["routes"][0]["risk"]["has_uncompiled_tier3_cards"] is False
+    assert body["routes"][1]["risk"]["has_uncompiled_tier3_cards"] is True
+    assert body["chosen_line_id"] == 1

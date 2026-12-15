@@ -7,9 +7,11 @@ from .schema import BenchmarkScenario, CardRef
 
 
 def _effects(card: CardSnapshot) -> set[str]:
+    import re
     text = card.clean_text
+    text_no_sp = re.sub(r"法术伤害\+\d+", "", text)
     effects: set[str] = set()
-    if "造成" in text or "伤害" in text:
+    if "造成" in text_no_sp or "伤害" in text_no_sp:
         effects.add("direct_damage")
     if "所有敌人" in text:
         effects.update({"aoe", "aoe_enemies"})
