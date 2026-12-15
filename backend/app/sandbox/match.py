@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Callable, Protocol
 
 from app.game.engine import Action, GameState, apply_action, legal_actions
+from app.game.risk_eval import phi
 
 
 class ActionPolicy(Protocol):
@@ -214,30 +215,14 @@ def _run_mini_hs_match(
             for action_number in range(max_actions_per_turn):
                 actor_state = make_view(player, turn)
                 options = legal_actions(actor_state)
-                from app.game.risk_eval import phi
-                if not options or all(action.kind == "pass" for action in options):
-                    if options:
-                        action = options[0]
-                        total_actions += 1
-                        pass_actions += 1
-                        trajectory.append({
-                            "turn": turn,
-                            "player": "A" if player == 0 else "B",
-                            "action_number": action_number + 1,
-                            "legal_action_index": 0,
-                            "legal_action_count": len(options),
-                            "action": asdict(action),
-                            "phi_30d": list(phi(actor_state)),
-                            "hero_health": health[player],
-                            "opponent_health": health[opponent],
-                            "fatigue": fatigue[player],
-                        })
+                if not options:
                     break
                 phi_before = list(phi(actor_state))
-                index = _select_index(policies[player], actor_state, options)
+                # A forced pass ends the turn without consuming a policy decision.
+                forced_pass = all(action.kind == "pass" for action in options)
+                index = 0 if forced_pass else _select_index(policies[player], actor_state, options)
                 action = options[index]
                 changed = apply_action(actor_state, action)
-                opponent = 1 - player
                 health[player] = changed.hero_health
                 health[opponent] = changed.opponent_health
                 hands[player] = changed.hand
@@ -258,6 +243,8 @@ def _run_mini_hs_match(
                 )
                 total_actions += 1
                 pass_actions += int(action.kind == "pass")
+                lethal = health[0] <= 0 or health[1] <= 0
+                turn_end = lethal or action.kind == "pass" or action_number + 1 == max_actions_per_turn
                 trajectory.append({
                     "turn": turn,
                     "player": "A" if player == 0 else "B",
@@ -266,13 +253,15 @@ def _run_mini_hs_match(
                     "legal_action_count": len(options),
                     "action": asdict(action),
                     "phi_30d": phi_before,
+                    "phi_after_30d": list(phi(changed)),
+                    "is_turn_end": turn_end,
                     "hero_health": health[player],
                     "opponent_health": health[opponent],
                     "fatigue": fatigue[player],
                 })
-                if health[0] <= 0 or health[1] <= 0:
+                if lethal:
                     return finish("A" if health[0] > 0 else "B", turn, "lethal")
-                if action.kind == "pass":
+                if turn_end:
                     break
 
     return finish("draw", start_turn + max_turns - 1, "truncated_draw")
@@ -353,6 +342,8 @@ def run_match(
                 "legal_action_index": index,
                 "legal_action_count": len(options),
                 "action": asdict(action),
+                "phi_after_30d": list(phi(changed)),
+                "is_turn_end": True,
                 "hero_health": state_a.hero_health,
                 "opponent_health": state_a.opponent_health,
             })
