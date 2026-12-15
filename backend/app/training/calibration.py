@@ -15,6 +15,10 @@ from app.game.scenario_eval import _builtin_value_model
 from app.sandbox.match import StrategyPolicy, run_match
 
 
+# turn, remaining mana, current player and game-over flag in risk_eval.phi
+AFTERSTATE_MASKED_INDICES = (1, 2, 25, 26)
+
+
 def _sigmoid(value: float) -> float:
     value = max(-60.0, min(60.0, value))
     return 1.0 / (1.0 + math.exp(-value))
@@ -69,9 +73,18 @@ def _validate_number(name: str, value: Any, *, minimum: float | None = None, max
     return number
 
 
+def _validated_mask(masked_indices: Sequence[int]) -> list[int]:
+    for index in masked_indices:
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < PHI_DIMENSION:
+            raise ValueError(f"masked_indices must be integer indices in [0, {PHI_DIMENSION})")
+    return sorted(set(masked_indices))
+
+
 def fit_texel(rows: Sequence[dict[str, Any]], *, seed: int = 0, val_fraction: float = 0.2,
-              l2: float = 0.01, learning_rate: float = 0.1, epochs: int = 500) -> dict[str, Any]:
+              l2: float = 0.01, learning_rate: float = 0.1, epochs: int = 500,
+              masked_indices: Sequence[int] = ()) -> dict[str, Any]:
     """Fit regularized logistic values and evaluate match-disjoint groups."""
+    masked = _validated_mask(masked_indices)
     _validate_number("l2", l2, minimum=0)
     _validate_number("learning_rate", learning_rate, minimum=0, strict_minimum=True)
     if isinstance(epochs, bool) or not isinstance(epochs, int) or epochs < 1:
@@ -83,12 +96,14 @@ def fit_texel(rows: Sequence[dict[str, Any]], *, seed: int = 0, val_fraction: fl
     theta = [0.0] * PHI_DIMENSION
     if train and len({r["outcome_z"] for r in train}) > 1:
         feature_matrix = np.asarray([row["phi_30d"] for row in train], dtype=float)
+        feature_matrix[:, masked] = 0.0
         targets = np.asarray([row["outcome_z"] for row in train], dtype=float)
         weights = np.zeros(PHI_DIMENSION, dtype=float)
         for epoch in range(epochs):
             logits = np.clip(feature_matrix @ weights, -60.0, 60.0)
             probabilities = 1.0 / (1.0 + np.exp(-logits))
             gradients = (feature_matrix.T @ (probabilities - targets)) / len(train) + float(l2) * weights
+            gradients[masked] = 0.0
             rate = float(learning_rate) / math.sqrt(1.0 + epoch / 100.0)
             weights -= rate * gradients
         theta = weights.tolist()
@@ -102,19 +117,21 @@ def fit_texel(rows: Sequence[dict[str, Any]], *, seed: int = 0, val_fraction: fl
         "train_rows": len(train), "val_rows": len(val),
         "train_match_ids": sorted({r["match_id"] for r in train}),
         "val_match_ids": sorted({r["match_id"] for r in val}),
+        "masked_indices": masked,
     }
     return {"theta": theta, "metrics": metrics}
 
 
 class _RecordingPolicy:
-    def __init__(self, strategy: str, epsilon: float, rng: random.Random, records: list):
+    def __init__(self, strategy: str, epsilon: float, rng: random.Random, records: list | None):
         self.base = StrategyPolicy(strategy)
         self.epsilon = epsilon
         self.rng = rng
         self.records = records
 
     def choose_action(self, state, legal):
-        self.records.append({"turn": state.turn, "phi_30d": list(phi(state))})
+        if self.records is not None:
+            self.records.append({"turn": state.turn, "phi_30d": list(phi(state))})
         if self.rng.random() < self.epsilon:
             return self.rng.randrange(len(legal))
         return self.base.choose_action(state, legal)
@@ -123,7 +140,11 @@ class _RecordingPolicy:
 def sample_self_play(num_games: int, *, seed: int, max_turns: int = 10,
                      epsilon: float = 0.1, val_fraction: float = 0.2,
                      mini_hs: bool = True, max_games: int | None = None,
-                     return_stats: bool = False) -> list[dict[str, Any]] | dict[str, Any]:
+                     return_stats: bool = False,
+                     sample_mode: str = "pre_action") -> list[dict[str, Any]] | dict[str, Any]:
+    """Sample policy decisions or one final post-action state per acting player-turn."""
+    if sample_mode not in ("pre_action", "afterstate"):
+        raise ValueError("sample_mode must be 'pre_action' or 'afterstate'")
     if max_games is not None:
         if isinstance(max_games, bool) or not isinstance(max_games, int) or max_games < 1:
             raise ValueError("max_games must be a positive integer")
@@ -140,8 +161,11 @@ def sample_self_play(num_games: int, *, seed: int, max_turns: int = 10,
         rng = random.Random(seed * 1_000_003 + game)
         match_id = f"cal-{seed}-{game}"
         records: list[list[dict[str, Any]]] = [[], []]
-        policies = [_RecordingPolicy(strategies[game % len(strategies)], epsilon, rng, records[0]),
-                    _RecordingPolicy(strategies[(game + 1) % len(strategies)], epsilon, rng, records[1])]
+        policies = [
+            _RecordingPolicy(strategies[(game + player) % len(strategies)], epsilon, rng,
+                             records[player] if sample_mode == "pre_action" else None)
+            for player in (0, 1)
+        ]
 
         def opening_hand(player: str) -> list:
             templates = [("minion", 1, 2, 1, 0), ("minion", 2, 2, 3, 0), ("minion", 3, 4, 3, 0),
@@ -164,6 +188,11 @@ def sample_self_play(num_games: int, *, seed: int, max_turns: int = 10,
         result = run_match(left, right, max_turns=max_turns, policy_a=policies[0],
                            policy_b=policies[1], mini_hs=mini_hs)
         stats[result.termination] = stats.get(result.termination, 0) + 1
+        if sample_mode == "afterstate":
+            for step in result.trajectory:
+                if step["is_turn_end"]:
+                    player = 0 if step["player"] == "A" else 1
+                    records[player].append({"turn": step["turn"], "phi_30d": step["phi_after_30d"]})
         for player, player_records in enumerate(records):
             score = 0.5 if result.winner == "draw" else float((result.winner == "A") == (player == 0))
             rows.extend({"match_id": match_id, "turn": item["turn"],
@@ -272,12 +301,14 @@ def search_ntbea(*, value_model: LinearValue, match_seeds: Sequence[int], seed: 
 def calibrate(num_games: int, *, seed: int, max_turns: int = 10, epsilon: float = 0.1,
               mini_hs: bool = True, max_games: int | None = None,
               l2_values: Sequence[float] = (0.01,), learning_rate: float = 0.1,
-              epochs: int = 500, ntbea_match_seeds: Sequence[int] | None = None) -> dict[str, Any]:
+              epochs: int = 500, ntbea_match_seeds: Sequence[int] | None = None,
+              sample_mode: str = "pre_action", masked_indices: Sequence[int] = ()) -> dict[str, Any]:
     """Fit a validation-selected value model and evaluate risk parameters.
 
     All L2 candidates share the same deterministic match-level validation split.
     NTBEA receives only the selected model and fixed evaluation seeds.
     """
+    masked = _validated_mask(masked_indices)
     l2_candidates = [_validate_number("l2", value, minimum=0) for value in l2_values]
     if not l2_candidates:
         raise ValueError("l2_values must not be empty")
@@ -286,11 +317,12 @@ def calibrate(num_games: int, *, seed: int, max_turns: int = 10, epsilon: float 
         raise ValueError("epochs must be a positive integer")
     sampled = sample_self_play(num_games, seed=seed, max_turns=max_turns,
                                epsilon=epsilon, mini_hs=mini_hs,
-                               max_games=max_games, return_stats=True)
+                               max_games=max_games, sample_mode=sample_mode, return_stats=True)
     rows = sampled["rows"]
     fits = [
         {"l2": l2, **fit_texel(rows, seed=seed, l2=l2,
-                                learning_rate=learning_rate, epochs=epochs)}
+                                learning_rate=learning_rate, epochs=epochs,
+                                masked_indices=masked)}
         for l2 in l2_candidates
     ]
     selected = min(
@@ -313,7 +345,7 @@ def calibrate(num_games: int, *, seed: int, max_turns: int = 10, epsilon: float 
     return {"theta": selected["theta"], "beta_max": search["best"]["beta_max"],
             "kappa": search["best"]["kappa"], "tau_lead": search["best"]["tau_lead"],
             "seed": seed, "num_games": num_games,
-            "metrics": {**selected["metrics"], "selected_l2": selected["l2"],
+            "metrics": {**selected["metrics"], "selected_l2": selected["l2"], "sample_mode": sample_mode,
                         "l2_sweep": sweep, "learning_rate": learning_rate,
                         "epochs": epochs, "ntbea_best": search["best"],
                         "ntbea_candidates": search["candidates"],
@@ -397,4 +429,4 @@ def load_calibrated_weights(path: str | Path) -> LinearValue:
 
 
 __all__ = ["fit_texel", "sample_self_play", "search_ntbea", "calibrate", "save_weights",
-           "load_calibrated_weights", "group_outcome_labels"]
+           "load_calibrated_weights", "group_outcome_labels", "AFTERSTATE_MASKED_INDICES"]
