@@ -88,8 +88,7 @@ def test_all_seventeen_solve_and_replay_with_exact_metrics(answers, tmp_path, mo
         data = json.loads(request.content)
         assert data["model"] == MODEL and data["stream"] is False
         assert data["temperature"] == 0.0 and data["max_tokens"] == 512
-        assert data["enable_thinking"] is False and data["chat_template_kwargs"] == {"enable_thinking": False}
-        assert data["thinking"] == {"type": "disabled"}
+        assert set(data) == {"model", "messages", "temperature", "max_tokens", "stream"}
         [message] = data["messages"]
         assert message["role"] == "user"
         scenario, content = answers[message["content"]]
@@ -224,6 +223,7 @@ def test_cli_never_outputs_secrets_even_on_provider_echo(tmp_path, monkeypatch, 
         assert set(request.extensions["timeout"].values()) == {3.5}
         payload = json.loads(request.content)
         assert "thinking" not in payload and payload["enable_thinking"] is False
+        assert payload["chat_template_kwargs"] == {"enable_thinking": False}
         assert payload["max_tokens"] == 99 and payload["model"] == "local"
         reply = next(replies)
         if isinstance(reply, Exception):
@@ -234,7 +234,7 @@ def test_cli_never_outputs_secrets_even_on_provider_echo(tmp_path, monkeypatch, 
     args = [
         "--suite", "v1", "--base-url", URL + "/v1/chat/completions", "--model", "local",
         "--api-key-env", "BENCHMARK_TEST_KEY", "--timeout", "3.5", "--max-tokens", "99",
-        "--output", str(output), "--fixture-cards",
+        "--output", str(output), "--fixture-cards", "--disable-thinking",
     ]
     assert cli.main(args, transport=httpx.MockTransport(respond)) == 0
     capture = capsys.readouterr()
@@ -245,6 +245,45 @@ def test_cli_never_outputs_secrets_even_on_provider_echo(tmp_path, monkeypatch, 
     rows = json.loads(text)["results"]
     assert rows[1]["reason"] == "network_error" and rows[3]["finish_reason"] == "other"
     assert not rows[3]["correct"]
+
+
+def test_response_previews_are_bounded_and_never_copy_private_fields(monkeypatch):
+    key = secrets.token_hex(24)
+    monkeypatch.setenv("HS_PILOT_API_KEY", key)
+    replies = iter([
+        httpx.Response(200, json={"choices": [{"message": {
+            "content": "答" * 350, "reasoning_content": "hidden reasoning",
+        }, "finish_reason": "length"}], "usage": {"reasoning_tokens": 8}}),
+        httpx.Response(503, json={"error": {"message": "错" * 350, "headers": {"X-Private": "hidden"}}},
+                       headers={"X-Private": "hidden header"}),
+        httpx.Response(401, text="Authorization: Bearer something-else"),
+        completion("z" * 298 + key),
+        completion(EMPTY),
+    ])
+    report = runner.run_benchmark(
+        model=MODEL, suite="v1", base_url=URL, fixture_cards=True,
+        transport=httpx.MockTransport(lambda req: next(replies)),
+    )
+    rows = report["results"]
+    assert rows[0]["raw_response_preview"] == "答" * 300 and rows[0]["reasoning_tokens"] == 8
+    assert rows[0]["reason"] == "length" and rows[0]["http_error_preview"] == ""
+    assert rows[1]["http_error_preview"] == "错" * 300 and rows[1]["raw_response_preview"] == ""
+    assert rows[2]["http_error_preview"] == rows[3]["raw_response_preview"] == "[redacted]"
+    assert rows[4]["raw_response_preview"] == EMPTY
+    assert not any(t in json.dumps(report) for t in ("hidden", "Authorization", "something-else", key[:20]))
+
+
+@pytest.mark.parametrize("flags", [[], ["--disable-thinking"]])
+def test_cli_thinking_controls_only_on_request(flags, tmp_path):
+    def respond(request):
+        data = json.loads(request.content)
+        extras = {k: v for k, v in data.items() if k not in {"model", "messages", "temperature", "max_tokens", "stream"}}
+        assert extras == ({"enable_thinking": False, "chat_template_kwargs": {"enable_thinking": False}} if flags else {})
+        return completion(EMPTY)
+
+    args = ["--base-url", URL, "--model", MODEL, "--suite", "v1", "--fixture-cards",
+            "--output", str(tmp_path / "out.json"), *flags]
+    assert cli.main(args, transport=httpx.MockTransport(respond)) == 0
 
 
 def test_cli_default_path_and_existing_file_prevents_requests(tmp_path, monkeypatch, capsys):
