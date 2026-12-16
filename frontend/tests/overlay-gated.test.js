@@ -1,0 +1,79 @@
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { GATED_MODE, GateSummary, requestOverlayAnalysis } from '../src/main'
+
+const state = { hand: ['A'], board: [{ card_id: 'B', attack: 2 }], turn: 3 }
+const response = {
+  gate: 'gate3', chosen_line_id: 1, risk_anchor_source: 'cvar', reason: '先破盾',
+  routes: [
+    { line_id: 0, label: '稳健', score: 10, actions: ['保留法力'], lethal_probability: 0.1, die_next_turn_probability: 0.15 },
+    { line_id: 1, label: '节奏', score: 9, actions: ['攻击', '出牌'], lethal_probability: 0.5, die_next_turn_probability: 0.2, risk: { cvar: -0.125 } },
+  ],
+}
+
+function serve(data, ok = true) {
+  const fetch = vi.fn().mockResolvedValue({ ok, status: ok ? 200 : 503, json: async () => data })
+  vi.stubGlobal('fetch', fetch)
+  return fetch
+}
+
+afterEach(() => vi.unstubAllGlobals())
+
+describe('Overlay gated analysis', () => {
+  it('posts only the snapshot and options, promotes the actual choice and preserves CVaR and risk', async () => {
+    const fetch = serve(response)
+    const result = await requestOverlayAnalysis(GATED_MODE, state, true)
+    expect(fetch).toHaveBeenCalledOnce()
+    const [url, options] = fetch.mock.calls[0]
+    expect(url).toBe('http://127.0.0.1:8765/api/llm/analysis/gated')
+    expect(options.method).toBe('POST')
+    expect(JSON.parse(options.body)).toEqual({ state, strategy: '节奏', kb_context: true })
+    expect(result.routes.map(route => route.line_id)).toEqual([1, 0])
+    expect(result.routes[0].actions).toEqual([{ description: '攻击' }, { description: '出牌' }])
+    expect(result.routes[0].rationale).toBe('CVaR -0.13')
+    expect(result.anti_lethal.risk).toBe(0.2)
+    expect(result.play_to_outs).toBeUndefined()
+    const html = renderToStaticMarkup(React.createElement(GateSummary, { decision: result.decision }))
+    for (const text of ['gate3', '风险锚点 cvar', '选中路线 #1', '先破盾', '未降级']) expect(html).toContain(text)
+  })
+
+  it.each(['gate1', 'gate2', 'fallback'])('shows %s including zero ID and engine fallback without a second request', async gate => {
+    const fetch = serve({ ...response, gate, chosen_line_id: 0, fallback_reason: gate === 'fallback' ? 'timeout' : null,
+      lethal_actions: gate === 'gate1' ? ['破盾', '打脸'] : [] })
+    const result = await requestOverlayAnalysis(GATED_MODE, state)
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(JSON.parse(fetch.mock.calls[0][1].body).kb_context).toBe(false)
+    expect(result.degraded).toBe(gate === 'fallback')
+    const html = renderToStaticMarkup(React.createElement(GateSummary, { decision: result.decision }))
+    expect(html).toContain(gate)
+    expect(html).toContain('选中路线 #0')
+    expect(html).toContain(gate === 'fallback' ? '已降级 · timeout' : '未降级')
+    if (gate === 'gate1') expect(html).toContain('破盾 → 打脸')
+  })
+
+  it.each([{ chosen_line_id: 5 }, { gate: 'other' }, { gate: ['gate3'] }, { routes: [response.routes[1], response.routes[1]] },
+    { routes: [{ ...response.routes[1], actions: [{}] }] }])('rejects invalid choices instead of inventing a recommendation', async bad => {
+    const fetch = serve({ ...response, ...bad })
+    await expect(requestOverlayAnalysis(GATED_MODE, state)).rejects.toThrow()
+    expect(fetch).toHaveBeenCalledOnce()
+  })
+
+  it('does not retry unavailable gated analysis through another endpoint', async () => {
+    const fetch = serve({}, false)
+    await expect(requestOverlayAnalysis(GATED_MODE, state)).rejects.toThrow('503')
+    expect(fetch).toHaveBeenCalledOnce()
+  })
+
+  it.each([0, 1, 2, 3])('preserves legacy mode %i and converts ID-only cards without mutating the snapshot', async mode => {
+    const fetch = serve({ routes: [] })
+    await requestOverlayAnalysis(mode, state, true)
+    const [url, options] = fetch.mock.calls[0]
+    expect(url).toBe('http://127.0.0.1:8765' + (mode === 0 ? '/api/analyze' : '/api/llm/analysis/mode'))
+    const body = JSON.parse(options.body)
+    expect(body.mode).toBe(mode)
+    expect(body.state).toEqual({ ...state, hand: [{ card_id: 'A' }] })
+    expect(body).not.toHaveProperty('kb_context')
+    expect(state.hand).toEqual(['A'])
+  })
+})
