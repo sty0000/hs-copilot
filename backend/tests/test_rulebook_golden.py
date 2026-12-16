@@ -1,5 +1,5 @@
 """Tier 0 golden transitions for the deterministic subset implemented by the engine."""
-from app.game.engine import Action, Card, GameState, apply_action, legal_actions
+from app.game.engine import Action, Card, GameState, advance_turn, apply_action, legal_actions, state_signature
 from app.sandbox.match import run_match
 
 
@@ -21,6 +21,80 @@ def step(state, kind, card_id=None, target=None):
 
 def targets(state, attacker):
     return {a.target for a in legal_actions(state) if a.kind == "attack" and a.card_id == attacker}
+
+
+def test_armor_absorbs_spell_power_and_deathrattle_in_order():
+    state = GameState(mana=8, opponent_armor=6, hero_power_available=True, hero_power_damage=2,
+                      hand=[spell("burn", "direct_damage", damage=3)],
+                      board=[unit("leper", 1, 1, deathrattle_enemy_hero_damage=2)],
+                      opponent_board=[unit("guard")])
+    after = step(state, "play", "burn", "enemy_hero")
+    assert (after.opponent_armor, after.opponent_health) == (3, 30)
+    after = step(after, "hero_power", target="enemy_hero")
+    after = step(after, "attack", "leper", "guard")
+    assert (after.opponent_armor, after.opponent_health) == (0, 29)
+    assert state.opponent_armor == 6
+
+
+def test_lifesteal_counts_absorbed_armor_but_not_shield():
+    state = GameState(hero_health=18, opponent_armor=2, board=[unit("drain", 3, 4, "Lifesteal")],
+                      opponent_board=[unit("shield", 1, 2, "Divine Shield")])
+    assert step(state, "attack", "drain", "shield").hero_health == 18
+    after = step(state, "attack", "drain", "enemy_hero")
+    assert (after.hero_health, after.opponent_health, after.opponent_armor) == (21, 29, 0)
+
+
+def test_weapon_attack_respects_taunt_retaliation_and_durability():
+    state = GameState(hero_armor=1, hero_weapon_attack=3, hero_weapon_durability=2,
+                      opponent_board=[unit("taunt", 4, 3, "Taunt")])
+    assert apply_action(state, Action("hero_attack", target="enemy_hero")) == state
+    after = step(state, "hero_attack", target="taunt")
+    assert (after.hero_health, after.hero_armor, after.hero_weapon_durability) == (27, 0, 1)
+    assert not after.hero_can_attack and not after.opponent_board
+    assert apply_action(after, Action("hero_attack", target="enemy_hero")) == after
+    final = step(advance_turn(after), "hero_attack", target="enemy_hero")
+    assert (final.opponent_health, final.hero_weapon_attack, final.hero_weapon_durability) == (27, 0, 0)
+
+
+def test_defending_hero_never_hits_back_or_consumes_durability():
+    state = GameState(hero_weapon_attack=2, hero_weapon_durability=1, board=[unit("attacker")],
+                      opponent_weapon_attack=9, opponent_weapon_durability=3)
+    result = step(step(state, "hero_attack", target="enemy_hero"), "attack", "attacker", "enemy_hero")
+    assert result.hero_health == 30 and result.board[0].health == 2
+    assert result.opponent_health == 26 and result.opponent_weapon_durability == 3
+
+
+def test_advance_turn_refreshes_incoming_view_and_burns_on_full_hand():
+    state = GameState(mana=0, max_mana=9, hero_can_attack=False, hero_attacks_remaining=0,
+                      hand=[unit(str(i)) for i in range(10)], deck=[unit("burn")], deck_size=1,
+                      board=[unit("rush", 1, 3, "Rush", "Windfury", can_attack_face=False,
+                                  attacks_remaining=0, can_attack=False), unit("sleep", can_attack=False)])
+    after = advance_turn(state)
+    assert (after.turn, after.current_player, after.mana, after.max_mana) == (2, "opponent", 10, 10)
+    assert after.hero_can_attack and after.hero_attacks_remaining == 1 and after.hero_power_available
+    assert all(c.can_attack and c.can_attack_face for c in after.board)
+    assert [c.attacks_remaining for c in after.board] == [2, 1]
+    assert not after.deck and not after.deck_size and after.hand == state.hand
+    assert state.deck_size == 1 and not state.board[0].can_attack
+
+
+def test_turn_draw_then_empty_deck_fatigue_and_mana_cap():
+    state = GameState(max_mana=10, deck_size=1, deck=[unit("top")], hero_armor=2)
+    state = advance_turn(state)
+    assert state.hand[0].card_id == "top" and state.mana == 10
+    state = advance_turn(advance_turn(state))
+    assert (state.fatigue, state.hero_armor, state.hero_health) == (2, 0, 29)
+
+
+def test_armor_and_hero_action_state_are_distinct_in_search():
+    state = GameState()
+    for key in ("hero_armor", "opponent_armor", "hero_weapon_attack", "hero_weapon_durability",
+                "opponent_weapon_attack", "opponent_weapon_durability", "hero_attacks_remaining",
+                "hero_can_attack", "max_mana"):
+        other = state.copy()
+        setattr(other, key, 0 if getattr(state, key) else 2)
+        assert state_signature(other) != state_signature(state)
+        assert other.copy() == other
 
 
 def test_divine_shield_absorbs_exactly_one_hit_but_not_retaliation():

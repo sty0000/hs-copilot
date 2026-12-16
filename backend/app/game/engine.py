@@ -4,7 +4,7 @@ import json
 import math
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable
 
 
@@ -69,6 +69,15 @@ class GameState:
     hero_power_cost: int = 2
     hero_power_damage: int = 0
     hero_power_available: bool = False
+    max_mana: int | None = None
+    hero_armor: int = 0
+    opponent_armor: int = 0
+    hero_weapon_attack: int = 0
+    hero_weapon_durability: int = 0
+    opponent_weapon_attack: int = 0
+    opponent_weapon_durability: int = 0
+    hero_can_attack: bool = True
+    hero_attacks_remaining: int = 1
 
     def copy(self) -> "GameState":
         def clone_cards(cards: list[Card]) -> list[Card]:
@@ -84,18 +93,9 @@ class GameState:
                 deathrattle_draw=card.deathrattle_draw,
             ) for card in cards]
 
-        return GameState(
-            turn=self.turn, mana=self.mana, hero_health=self.hero_health,
-            opponent_health=self.opponent_health, hand=clone_cards(self.hand),
-            board=clone_cards(self.board), opponent_board=clone_cards(self.opponent_board),
-            deck_size=self.deck_size, opponent_deck_size=self.opponent_deck_size,
-            fatigue=self.fatigue, secrets=list(self.secrets), my_hero_attack=self.my_hero_attack,
-            opponent_hero_attack=self.opponent_hero_attack, current_player=self.current_player,
-            match_id=self.match_id, game_over=self.game_over, game_mode=self.game_mode,
-            ranked_deck_id=self.ranked_deck_id, played_cards=list(self.played_cards),
-            deck=clone_cards(self.deck), hero_power_cost=self.hero_power_cost,
-            hero_power_damage=self.hero_power_damage, hero_power_available=self.hero_power_available,
-        )
+        return replace(self, hand=clone_cards(self.hand), board=clone_cards(self.board),
+                       opponent_board=clone_cards(self.opponent_board), deck=clone_cards(self.deck),
+                       secrets=list(self.secrets), played_cards=list(self.played_cards))
 
 
 @dataclass(slots=True)
@@ -212,10 +212,7 @@ class StreamingStateAdapter:
         elif kind in {"DAMAGE", "HERO_DAMAGE"}:
             amount = int(event.get("amount", event.get("damage", 0)))
             player = event.get("player", "me")
-            if player in {"me", "self", 1, "1"}:
-                self.state.hero_health = max(0, self.state.hero_health - amount)
-            else:
-                self.state.opponent_health = max(0, self.state.opponent_health - amount)
+            _deal_hero_damage(self.state, amount, friendly=player in {"me", "self", 1, "1"})
         elif kind in {"GAME_START", "MATCH_START", "CREATE_GAME"}:
             self.match_id = str(event.get("match_id", event.get("matchId", ""))) or self.match_id
             self.state.match_id = self.match_id
@@ -435,14 +432,30 @@ def _spell_damage_bonus(state: GameState) -> int:
     return sum(card.spell_damage for card in state.board)
 
 
-def _deal_minion_damage(target: Card, amount: int, poisonous: bool = False) -> None:
+def _deal_hero_damage(state: GameState, amount: int, *, friendly: bool = False) -> int:
+    """Return damage absorbed by armor and health together."""
+    amount = max(0, amount)
+    armor = state.hero_armor if friendly else state.opponent_armor
+    absorbed = min(armor, amount)
+    lost = min(state.hero_health if friendly else state.opponent_health, amount - absorbed)
+    if friendly:
+        state.hero_armor -= absorbed
+        state.hero_health -= lost
+    else:
+        state.opponent_armor -= absorbed
+        state.opponent_health -= lost
+    return absorbed + lost
+
+
+def _deal_minion_damage(target: Card, amount: int, poisonous: bool = False) -> int:
     # Leave casualties in place until both sides of combat (or the whole AoE) resolve.
     if amount <= 0:
-        return
+        return 0
     if "Divine Shield" in target.tags:
         target.tags.remove("Divine Shield")
-    else:
-        target.health = 0 if poisonous else target.health - amount
+        return 0
+    target.health = 0 if poisonous else target.health - amount
+    return amount
 
 
 def _remove_dead_minions(state: GameState) -> None:
@@ -451,7 +464,7 @@ def _remove_dead_minions(state: GameState) -> None:
     state.opponent_board = [card for card in state.opponent_board if card.health > 0]
     for card in dead:
         if card.deathrattle_enemy_hero_damage > 0:
-            state.opponent_health = max(0, state.opponent_health - card.deathrattle_enemy_hero_damage)
+            _deal_hero_damage(state, card.deathrattle_enemy_hero_damage)
         for _ in range(card.deathrattle_draw):
             _draw_card(state)
 
@@ -476,7 +489,28 @@ def _draw_card(state: GameState) -> None:
         state.deck_size -= 1
         return
     state.fatigue += 1
-    state.hero_health = max(0, state.hero_health - state.fatigue)
+    _deal_hero_damage(state, state.fatigue, friendly=True)
+
+
+def advance_turn(state: GameState) -> GameState:
+    """Start the next turn on the incoming player's projection (one hand and deck)."""
+    result = state.copy()
+    result.turn += 1
+    result.current_player = "opponent" if state.current_player == "me" else "me"
+    cap = state.mana if state.max_mana is None else state.max_mana
+    result.mana = result.max_mana = min(10, cap + 1)
+    result.hero_power_available = result.hero_can_attack = True
+    result.hero_attacks_remaining = 1
+    for unit in result.board:
+        unit.can_attack = unit.can_attack_face = True
+        unit.attacks_remaining = 2 if "Windfury" in unit.tags else 1
+    _draw_card(result)
+    return result
+
+
+def _armed(state: GameState) -> bool:
+    return (state.hero_can_attack and state.hero_attacks_remaining > 0
+            and state.hero_weapon_attack > 0 and state.hero_weapon_durability > 0)
 
 
 def _damage_targets(state: GameState, *, minion_only: bool = False) -> Iterable[Card]:
@@ -521,6 +555,10 @@ def legal_actions(state: GameState) -> list[Action]:
             Action("hero_power", target=target.card_id, attack=state.hero_power_damage, description="使用英雄技能")
             for target in _damage_targets(state)
         )
+    if _armed(state):
+        for target in taunts or [*state.opponent_board, None]:
+            actions.append(Action("hero_attack", target=target.card_id if target else "enemy_hero",
+                                  attack=state.hero_weapon_attack, description="英雄攻击"))
     for card in state.board:
         if card.attack > 0 and card.can_attack and card.attacks_remaining > 0:
             targets = taunts or state.opponent_board
@@ -561,15 +599,17 @@ def apply_action(state: GameState, action: Action) -> GameState:
                 for ally in next_state.board:
                     _deal_minion_damage(ally, damage, "Poisonous" in card.tags)
             if "aoe_enemies" in card.effects:
-                next_state.opponent_health = max(0, next_state.opponent_health - damage)
+                _deal_hero_damage(next_state, damage)
         elif "single_removal" in card.effects and action.target:
             next_state.opponent_board = [enemy for enemy in next_state.opponent_board if enemy.card_id != action.target]
         elif "direct_damage" in card.effects:
             damage = max(card.damage, card.attack, 1) + _spell_damage_bonus(next_state)
             if action.target == "enemy_hero":
-                next_state.opponent_health = max(0, next_state.opponent_health - damage)
+                damage = _deal_hero_damage(next_state, damage)
             elif damage_target is not None:
-                _deal_minion_damage(damage_target, damage, "Poisonous" in card.tags)
+                damage = _deal_minion_damage(damage_target, damage, "Poisonous" in card.tags)
+            else:
+                damage = 0
             if "Lifesteal" in card.tags:
                 next_state.hero_health = min(30, next_state.hero_health + damage)
         elif "draw" in card.effects:
@@ -604,11 +644,29 @@ def apply_action(state: GameState, action: Action) -> GameState:
         next_state.mana -= next_state.hero_power_cost
         next_state.hero_power_available = False
         if action.target == "enemy_hero":
-            next_state.opponent_health = max(0, next_state.opponent_health - next_state.hero_power_damage)
+            _deal_hero_damage(next_state, next_state.hero_power_damage)
         else:
             target = next((t for t in _damage_targets(next_state) if t.card_id == action.target), None)
             if target:
                 _deal_minion_damage(target, next_state.hero_power_damage)
+    elif action.kind == "hero_attack":
+        if not _armed(next_state):
+            return next_state
+        defender = next((c for c in next_state.opponent_board if c.card_id == action.target), None)
+        if any(c.taunt for c in next_state.opponent_board) and not (defender and defender.taunt):
+            return next_state
+        if action.target == "enemy_hero":
+            _deal_hero_damage(next_state, next_state.hero_weapon_attack)
+        elif defender:
+            _deal_minion_damage(defender, next_state.hero_weapon_attack)
+            _deal_hero_damage(next_state, defender.attack, friendly=True)
+        else:
+            return next_state
+        next_state.hero_weapon_durability -= 1
+        if not next_state.hero_weapon_durability:
+            next_state.hero_weapon_attack = 0
+        next_state.hero_attacks_remaining -= 1
+        next_state.hero_can_attack = next_state.hero_attacks_remaining > 0
     elif action.kind == "attack":
         attacker = next((card for card in next_state.board if card.card_id == action.card_id), None)
         taunts = [card for card in next_state.opponent_board if card.taunt]
@@ -620,7 +678,9 @@ def apply_action(state: GameState, action: Action) -> GameState:
             attacker.attacks_remaining -= 1
             attacker.can_attack = attacker.attacks_remaining > 0
             attacker.can_attack_face = attacker.attacks_remaining > 0
-            next_state.opponent_health = max(0, next_state.opponent_health - attacker.attack)
+            dealt = _deal_hero_damage(next_state, attacker.attack)
+            if "Lifesteal" in attacker.tags:
+                next_state.hero_health = min(30, next_state.hero_health + dealt)
         else:
             defender = next((card for card in next_state.opponent_board if card.card_id == action.target), None)
             if defender is None or (taunts and not defender.taunt):
@@ -628,10 +688,10 @@ def apply_action(state: GameState, action: Action) -> GameState:
             attacker.attacks_remaining -= 1
             attacker.can_attack = attacker.attacks_remaining > 0
             attacker.can_attack_face = attacker.can_attack_face and attacker.can_attack
-            _deal_minion_damage(defender, attacker.attack, "Poisonous" in attacker.tags)
+            dealt = _deal_minion_damage(defender, attacker.attack, "Poisonous" in attacker.tags)
             _deal_minion_damage(attacker, defender.attack, "Poisonous" in defender.tags)
             if "Lifesteal" in attacker.tags:
-                next_state.hero_health = min(30, next_state.hero_health + attacker.attack)
+                next_state.hero_health = min(30, next_state.hero_health + dealt)
     _remove_dead_minions(next_state)
     return next_state
 
@@ -677,6 +737,9 @@ def _state_signature(state: GameState) -> tuple[Any, ...]:
         state.hero_power_cost,
         state.hero_power_damage,
         state.hero_power_available,
+        state.hero_armor, state.opponent_armor, state.hero_weapon_attack, state.hero_weapon_durability,
+        state.opponent_weapon_attack, state.opponent_weapon_durability, state.hero_can_attack,
+        state.hero_attacks_remaining, state.current_player, state.max_mana,
     )
 
 
@@ -697,6 +760,8 @@ def _damage_upper_bound(state: GameState) -> int:
         if card.cost <= state.mana
     )
     total = max(0, state.my_hero_attack)
+    if _armed(state):
+        total += state.hero_weapon_attack * state.hero_attacks_remaining
     total += sum(max(0, card.deathrattle_enemy_hero_damage) for card in state.board)
     buff_swings = max((card.attacks_remaining for card in state.board if card.can_attack), default=1)
     if any({"Charge", "Windfury"} <= card.tags for card in state.hand):
@@ -803,7 +868,8 @@ def _lethal_first(
         hand_key = tuple(sorted(card.card_id for card in current.hand))
         board_key = tuple(sorted(f"{card.card_id}:{card.health}:{card.can_attack}:{','.join(sorted(card.tags))}" for card in current.board))
         enemy_key = tuple(sorted(f"{card.card_id}:{card.health}:{','.join(sorted(card.tags))}" for card in current.opponent_board))
-        key = (current.mana, hand_key, board_key, enemy_key, current.opponent_health)
+        key = (current.mana, hand_key, board_key, enemy_key, current.opponent_health,
+               current.opponent_armor, current.hero_weapon_durability, current.hero_attacks_remaining)
         if key in visited:
             return
         visited.add(key)
@@ -815,7 +881,8 @@ def _lethal_first(
         ))
         for action in options:
             updated = apply_action(current, action)
-            if updated.mana == current.mana and updated.opponent_health == current.opponent_health and updated.opponent_board == current.opponent_board:
+            if (updated.mana == current.mana and updated.opponent_health == current.opponent_health
+                    and updated.opponent_armor == current.opponent_armor and updated.opponent_board == current.opponent_board):
                 continue
             visit(updated, [*actions, action])
 
