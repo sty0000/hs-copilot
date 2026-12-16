@@ -36,12 +36,14 @@ def main(argv: Sequence[str] | None = None, *, transport: httpx.BaseTransport | 
     parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     parser.add_argument("--output", type=Path, help="new report path (existing files are never overwritten)")
     parser.add_argument("--fixture-cards", action="store_true", help="use the two pinned offline card snapshots")
+    parser.add_argument("--disable-thinking", action="store_true", help="opt into llama-server thinking controls")
     args = parser.parse_args(argv)
     try:
         report = run_benchmark(
             suite=args.suite, base_url=args.base_url, model=args.model, api_key_env=args.api_key_env,
             timeout=args.timeout, max_tokens=args.max_tokens, transport=transport,
             output=args.output or default_output(args.suite, args.model), fixture_cards=args.fixture_cards,
+            disable_thinking=args.disable_thinking,
         )
     except FileExistsError:
         parser.error("output already exists, choose a new --output")

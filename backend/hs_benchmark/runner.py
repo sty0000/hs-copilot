@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -71,38 +72,69 @@ def _count(value: Any) -> int:
     return value if type(value) is int and value >= 0 else 0
 
 
+_SENSITIVE = re.compile(
+    r"authorization|bearer\s|api[-_ ]?key|cookie|headers?\b|password|secret|access[_-]?token|"
+    r"reasoning_content|<think|sk-[\w-]+|(?:^|\s)[a-z][\w]*-[\w-]+:\s*|[?&](?:key|token)=|"
+    r"^\s*(?:host|accept|origin|referer|via|date|server|location|connection):|"
+    r"""['"](?:key|token|x-[\w-]+|content-type)['"]\s*:""",
+    re.I | re.M,
+)
+
+
+def _preview(text: object, key: str) -> str:
+    """Inspect the entire field before slicing, so a boundary cannot split a credential."""
+    if not isinstance(text, str):
+        return ""
+    if (key and key in text) or _SENSITIVE.search(text):
+        return "[redacted]"
+    return text[:300]
+
+
+def _error_message(response: httpx.Response) -> str:
+    try:
+        body = response.json()
+    except (ValueError, RecursionError):
+        return response.text if response.headers.get("content-type", "").startswith("text/plain") else ""
+    if isinstance(body, dict):
+        error = body.get("error", body)
+        message = error.get("message") if isinstance(error, dict) else error
+        return message if isinstance(message, str) else ""
+    return ""
+
+
 def _complete(
     client: httpx.Client, url: str, scenario_id: str, prompt: str, model: str, max_tokens: int,
-) -> CompletionLedger:
+    *, disable_thinking: bool, key: str,
+) -> tuple[CompletionLedger, str, str]:
     payload = {
         "model": model, "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.0, "max_tokens": max_tokens, "stream": False,
-        "enable_thinking": False, "chat_template_kwargs": {"enable_thinking": False},
     }
-    if "deepseek" in model.lower():
-        payload["thinking"] = {"type": "disabled"}
+    if disable_thinking:
+        payload.update(enable_thinking=False, chat_template_kwargs={"enable_thinking": False})
 
     start = time.perf_counter()
     http_status = None
     usage: dict[str, Any] = {}
 
-    def entry(status: str, content: str | None = None, finish: str | None = None) -> CompletionLedger:
+    def entry(status: str, content: str | None = None, finish: str | None = None, *, error: str = ""):
         details = usage.get("completion_tokens_details")
         reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
-        return CompletionLedger(
-            scenario_id=scenario_id, status=status, content=content, finish_reason=finish,
+        ledger = CompletionLedger(
+            scenario_id=scenario_id, status=status, content=content if status == "ok" else None, finish_reason=finish,
             latency_ms=round((time.perf_counter() - start) * 1000), http_status=http_status,
             input_tokens=_count(usage.get("prompt_tokens", usage.get("input_tokens"))),
             completion_tokens=_count(usage.get("completion_tokens", usage.get("output_tokens"))),
             reasoning_tokens=_count(usage.get("reasoning_tokens") if reasoning is None else reasoning),
         )
+        return ledger, _preview(content, key), _preview(error, key)
 
-    # Never echo raw exceptions, error bodies, reasoning or arbitrary provider strings.
+    # Only inspect the final assistant content or the error message, never the reasoning trace.
     try:
         response = client.post(url, json=payload)
         http_status = response.status_code
         if not response.is_success:
-            return entry("http_error")
+            return entry("http_error", error=_error_message(response))
         data = response.json()
     except httpx.TimeoutException:
         return entry("timeout")
@@ -125,7 +157,7 @@ def _complete(
     message = choice.get("message")
     content = message.get("content") if isinstance(message, dict) else None
     if finish not in (None, "stop", "eos", "eos_token"):
-        return entry("length" if finish == "length" else "incomplete", finish=finish)
+        return entry("length" if finish == "length" else "incomplete", content, finish)
     if not isinstance(content, str) or not content.strip():
         return entry("missing_content", finish=finish)
     return entry("ok", content, finish)
@@ -180,6 +212,7 @@ def run_benchmark(
     *, base_url: str, model: str, suite: str = "all", api_key_env: str = DEFAULT_KEY_ENV,
     timeout: float = DEFAULT_TIMEOUT, max_tokens: int = DEFAULT_MAX_TOKENS,
     output: Path | None = None, fixture_cards: bool = False,
+    disable_thinking: bool = False,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
     """Validate and render the entire suite before sending a single request per puzzle."""
@@ -209,7 +242,10 @@ def run_benchmark(
         timeout=timeout, headers=headers, transport=transport, trust_env=False, follow_redirects=False,
     ) as client, (output.open("x", encoding="utf-8") if output else nullcontext()) as handle:
         for scenario, prompt in zip(scenarios, prompts, strict=True):
-            ledger = _complete(client, url, scenario.scenario_id, prompt, model, max_tokens)
+            ledger, raw_preview, error_preview = _complete(
+                client, url, scenario.scenario_id, prompt, model, max_tokens,
+                disable_thinking=disable_thinking, key=key,
+            )
             grade, valid = _grade(scenario, ledger, cards)
             results.append({
                 "scenario_id": grade.scenario_id, "category": scenario.category,
@@ -218,6 +254,7 @@ def run_benchmark(
                 "http_status": ledger.http_status, "latency_ms": ledger.latency_ms,
                 "finish_reason": ledger.finish_reason, "input_tokens": ledger.input_tokens,
                 "completion_tokens": ledger.completion_tokens, "reasoning_tokens": ledger.reasoning_tokens,
+                "raw_response_preview": raw_preview, "http_error_preview": error_preview,
             })
         report = _summarize(model, suite, results)
         if handle is not None:
