@@ -1,4 +1,5 @@
 {
+  "schema_version": 1,
   "id": "pack_opening",
   "name": "开包五槽颜色识别",
   "start": "slot1",
