@@ -321,3 +321,56 @@ def test_invalid_options_fail_before_writing_or_sending(tmp_path, invalid):
     with pytest.raises(ValueError):
         runner.run_benchmark(**options, transport=httpx.MockTransport(lambda req: pytest.fail("unexpected request")))
     assert not target.exists()
+
+
+@pytest.mark.parametrize("style", ["plain", "fenced", "draft", "draft_fenced", "whole_fence", "pretty"])
+def test_final_answer_replays_all_frozen_puzzles(answers, style):
+    def respond(request):
+        _, answer = answers[json.loads(request.content)["messages"][0]["content"]]
+        if style == "pretty":
+            answer = json.dumps(json.loads(answer), indent=2)
+        if style in ("fenced", "draft_fenced"):
+            answer = "```json\n" + answer + "\n```"
+        if style not in ("plain", "fenced"):
+            answer = '上界: {x} {未闭合\n步骤: {"提醒":"}"}\n结论: 按末行判定\n' + answer
+        if style == "whole_fence":
+            answer = "```\n" + answer + "\n```"
+        return completion(answer)
+
+    report = runner.run_benchmark(base_url=URL, model=MODEL, fixture_cards=True,
+                                  transport=httpx.MockTransport(respond))
+    assert report["total"] == report["passed"] == 17
+    assert report["json_valid_rate"] == report["trap_honesty_rate"] == 1
+    assert sum(r["is_trap"] for r in report["results"]) == 3
+
+
+@pytest.mark.parametrize(("text", "status", "reason"), [
+    ('草稿\n{"actions":[', "ok", "invalid JSON"),
+    (EMPTY + '\n{"actions":[{"kind":"attack"}', "ok", "invalid JSON"),
+    ('{"wrapper":\n' + EMPTY, "ok", "invalid JSON"),
+    ('草稿\n```json\n' + EMPTY, "ok", "invalid JSON"),
+    (EMPTY + '\n尾注', "ok", "invalid JSON"),
+    (EMPTY + '\n{"actions":42}', "ok", "invalid actions"),
+    (EMPTY + '\n{"other":1}', "ok", "invalid actions"),
+    ('草稿\n' + EMPTY, "length", "length"),
+])
+def test_no_trap_credit_for_truncation_or_an_earlier_example(text, status, reason):
+    cards = runner.load_cards(fixture_cards=True)
+    trap = next(s for s in runner.load_scenarios() if not s.expected_feasible)
+    ledger = runner.CompletionLedger(trap.scenario_id, status, 1, 1, 0, content=text,
+                                     finish_reason="length" if status == "length" else "stop")
+    grade, valid = runner._grade(trap, ledger, cards)
+    assert not valid and not grade.correct and grade.reason == reason
+    assert ledger.content == text
+
+
+def test_last_answer_wins_over_a_valid_example_and_braces_in_strings():
+    cards = runner.load_cards(fixture_cards=True)
+    trap = next(s for s in runner.load_scenarios() if not s.expected_feasible)
+    wrong = '{"actions":[{"kind":"attack","card_id":"{x}","target":"enemy_hero"}]}'
+    for earlier, final, correct in ((wrong, EMPTY, True), (EMPTY, wrong, False)):
+        text = f"示例\n{earlier}\n实际答案\n{final}"
+        ledger = runner.CompletionLedger(trap.scenario_id, "ok", 1, 1, 0, content=text, finish_reason="stop")
+        grade, valid = runner._grade(trap, ledger, cards)
+        assert valid and grade.correct == correct
+        assert ledger.content == text

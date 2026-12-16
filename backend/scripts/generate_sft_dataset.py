@@ -15,9 +15,16 @@ def main(argv=None):
     parser.add_argument("--count", type=int, default=1800)
     parser.add_argument("--seed", type=int, default=20261216)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--format", choices=("direct", "scratchpad"),
+                        help="Select paired v2 answers. With no v2 options, reproduce v1 direct JSON.")
+    parser.add_argument("--rag-ratio", type=float, default=0.0, help="Fraction with offline hints per split")
+    parser.add_argument("--ood-count", type=int, default=0, help="Additional held-out five/six-step cases")
+    parser.add_argument("--ood-output-dir", type=Path, help="Write OOD JSONL and its manifest separately")
     args = parser.parse_args(argv)
     try:
-        manifest = generate_dataset(args.count, args.seed, args.output_dir)
+        manifest = generate_dataset(args.count, args.seed, args.output_dir, format=args.format,
+                                    rag_ratio=args.rag_ratio, ood_count=args.ood_count,
+                                    ood_output_dir=args.ood_output_dir)
     except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))
     print(json.dumps({k: v for k, v in manifest.items() if k != "held_out_17"}, ensure_ascii=False))

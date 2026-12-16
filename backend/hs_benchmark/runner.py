@@ -7,6 +7,7 @@ import os
 import re
 import time
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -163,16 +164,50 @@ def _complete(
     return entry("ok", content, finish)
 
 
+def _final_json(content: str) -> tuple[str, Any]:
+    """Only grade a complete terminal answer, never an example earlier in the draft."""
+    text = content.strip()
+    if text.endswith("```"):
+        _, fence, body = text[:-3].rpartition("```")
+        if not fence or text.count("```") % 2:
+            raise ValueError("unpaired closing fence")
+        # A single Markdown fence can wrap the final object or the entire reply.
+        text = re.sub(r"(?i)^json\b", "", body.strip()).strip()
+    try:
+        return text, json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    if text.count("```") % 2 or not text.endswith("}"):
+        raise ValueError("incomplete final answer")
+
+    # Start at line boundaries, so braces inside prose, strings, and nested
+    # actions cannot be mistaken for an independent answer. Allow pretty JSON.
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"(?m)^[ \t]*([\[{])", text):
+        start = match.start(1)
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            if re.match(r'(?:\{\s*"|\[\s*[\[{"])', text[start:]):
+                raise  # don't salvage a nested object from a truncated envelope
+            continue
+        if end == len(text) and isinstance(value, dict):
+            return text[start:], value
+    raise ValueError("missing final JSON object")
+
+
 def _grade(
     scenario: BenchmarkScenario, ledger: CompletionLedger, cards: CardLibrary,
 ) -> tuple[EvaluationResult, bool]:
     if ledger.status != "ok":
         reason = f"http {ledger.http_status}" if ledger.status == "http_error" else ledger.status
         return EvaluationResult(scenario.scenario_id, False, reason), False
+    if ledger.finish_reason == "length":
+        return EvaluationResult(scenario.scenario_id, False, "length"), False
     # Validity means the model returned the required action envelope. A legal JSON
     # answer can still fail replay because its targets or action order are wrong.
     try:
-        obj = json.loads(ledger.content or "")
+        content, obj = _final_json(ledger.content or "")
     except (ValueError, RecursionError):
         return EvaluationResult(scenario.scenario_id, False, "invalid JSON"), False
     actions = obj.get("actions") if isinstance(obj, dict) else None
@@ -182,7 +217,7 @@ def _grade(
         for action in actions
     ):
         return EvaluationResult(scenario.scenario_id, False, "invalid actions"), False
-    return evaluate(scenario, ledger, cards), True
+    return evaluate(scenario, replace(ledger, content=content), cards), True
 
 
 def _summarize(model: str, suite: str, results: list[dict[str, Any]]) -> dict[str, Any]:
