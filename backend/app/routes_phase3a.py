@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import re
+import sqlite3
+from copy import deepcopy
 from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -20,6 +23,12 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
     return {
         "turn": state.turn, "mana": state.mana, "hero_health": state.hero_health,
         "opponent_health": state.opponent_health, "deck_size": state.deck_size,
+        "hero_armor": state.hero_armor, "opponent_armor": state.opponent_armor,
+        "hero_weapon_attack": state.hero_weapon_attack, "hero_weapon_durability": state.hero_weapon_durability,
+        "opponent_weapon_attack": state.opponent_weapon_attack, "opponent_weapon_durability": state.opponent_weapon_durability,
+        "hero_can_attack": state.hero_can_attack, "hero_attacks_remaining": state.hero_attacks_remaining,
+        "hero_power_available": state.hero_power_available, "hero_power_cost": state.hero_power_cost,
+        "hero_power_damage": state.hero_power_damage, "my_hero_attack": state.my_hero_attack,
         "opponent_deck_size": state.opponent_deck_size, "game_mode": mode_adapter.state.mode,
         "ranked_deck_id": state.ranked_deck_id or mode_adapter.state.decks.ranked_deck_id, "game_over": state.game_over,
         "hand": [card.card_id for card in state.hand],
@@ -27,6 +36,55 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
         "opponent_board": [card.card_id for card in state.opponent_board],
         "played_cards": list(state.played_cards), "completed_steps": adapter.completed_steps[-20:],
     }
+
+
+def retrieve_kb_context(store: KnowledgeStore, state: GameState) -> tuple[str, ...]:
+    """Rank public board/history evidence without querying either player's hidden zones."""
+    visible = state.board + state.opponent_board
+    observed = [card.card_id for card in visible] + state.played_cards[-20:]
+    ids = {item for item in observed if item and item.lower() != "unknown"}
+    if not ids:
+        return ()
+    placeholders = ",".join("?" for _ in ids)
+    names = {card.name for card in visible if card.name and card.name != "未知牌"}
+    signature_ids = set(ids)
+    for row in store.connection.execute(
+        f"SELECT name, dbf_id FROM cards WHERE card_id IN ({placeholders})", sorted(ids)
+    ):
+        if row["name"]:
+            names.add(row["name"])
+        if row["dbf_id"] is not None:
+            signature_ids.add(str(row["dbf_id"]))
+
+    # Match by the amount of distinct evidence. Prefer rules on ties.
+    ranked: dict[str, tuple[int, int]] = {}
+
+    def add(label: str, text: str, hits: int, priority: int) -> None:
+        hint = f"[{label}] " + " ".join(text.split())[:150]
+        ranked[hint] = min(ranked.get(hint, (0, 0)), (-hits, -priority))
+
+    keywords = names | {tag for card in visible for tag in card.tags}
+    for rule in store.active_overrides(ids, " ".join(sorted(keywords))):
+        hits = len(ids.intersection(json.loads(rule["card_ids"] or "[]")))
+        add("规则", f"{rule['title']} {rule['text']}", max(1, hits), 3)
+    for name, deck in store.archetypes().items():
+        matches = signature_ids.intersection(map(str, deck.get("signature", [])))
+        if matches:
+            answers = "、".join(map(str, deck.get("answers", [])[:3]))
+            add("套牌", f"{deck.get('title') or name} 命中 {len(matches)} 张 {answers}", len(matches), 2)
+
+    # Limit FTS work, including the store's Chinese substring fallback. Never
+    # pass raw user-defined FTS expressions or substring wildcards to search_notes.
+    terms = sorted(names) + sorted(ids - names)
+    terms = [term for term in terms if re.fullmatch(r"\w{2,64}", term)][:16]
+    for term in terms:
+        for note in store.search_notes(term):
+            text = f"{note['title']} {note['body']}"
+            hits = sum(key.casefold() in text.casefold() for key in terms)
+            if hits:
+                add("笔记", text, hits, 1)
+
+    return tuple(sorted(ranked, key=lambda hint: (ranked[hint], hint))[:3])
 
 
 def add_phase3a_routes(
@@ -106,9 +164,20 @@ def add_phase3a_routes(
         picked = request.get("picked", [])
         if not isinstance(cards, list) or not isinstance(picked, list):
             raise HTTPException(status_code=422, detail="cards 和 picked 必须为列表")
+        if not all(isinstance(card, dict) for card in cards + picked):
+            raise HTTPException(status_code=422, detail="候选和已选牌必须为卡牌对象")
         scores = {row["card_id"]: row["score"] for row in get_store().arena_tier_scores()}
-        picks = tiered_arena_picks([card_from_json(card) for card in cards], [card_from_json(card) for card in picked], scores, str(request.get("phase", "early")))
-        return {"picks": [{"name": pick.name, "score": pick.score, "reasons": pick.reasons} for pick in picks]}
+        try:
+            picks = tiered_arena_picks(
+                [card_from_json(card) for card in cards], [card_from_json(card) for card in picked],
+                scores, str(request.get("phase", "early")),
+            )
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(status_code=422, detail="无效的卡牌数值") from exc
+        return {"picks": [
+            {"card_id": pick.card_id, "name": pick.name, "score": pick.score, "reasons": pick.reasons}
+            for pick in picks
+        ]}
 
     @app.post("/api/deck/validate")
     async def validate_deck(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -217,10 +286,22 @@ def add_phase3a_routes(
                         lethal_probability=float(raw_anchor["lethal_probability"]),
                         has_uncompiled_tier3_cards=bool(raw_anchor["has_uncompiled_tier3_cards"]),
                     )
-            state = state_from_payload(request.get("state", {}))
+            use_kb = request.get("kb_context", False)
+            if not isinstance(use_kb, bool):
+                raise ValueError("kb_context must be a boolean")
+            state = state_from_payload(request.get("state", {}), live=adapter.state)
             state.game_mode = mode_adapter.state.mode
             state.ranked_deck_id = mode_adapter.state.decks.ranked_deck_id
-            bindings = get_store().llm_bindings()
+            db = get_store()
+            bindings = db.llm_bindings()
+
+            def context() -> tuple[str, ...]:
+                try:
+                    return retrieve_kb_context(db, state)
+                except (sqlite3.Error, ValueError, TypeError, AttributeError):
+                    # A stale or unavailable optional KB must not block engine candidates.
+                    return ()
+
             endpoint = str(request.get("endpoint") or bindings.get("local_endpoint") or "llama-local")
             routes = plan_routes(state, str(request.get("strategy", "节奏")), max_routes=top_k)
             if risk_by_line is None:
@@ -244,6 +325,7 @@ def add_phase3a_routes(
                 delta_close=delta_close,
                 top_k=top_k,
                 timeout=timeout,
+                kb_context=context if use_kb else (),
             )
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -427,10 +509,28 @@ def add_phase3a_routes(
             return
 
 
-def state_from_payload(payload: dict[str, Any]) -> GameState:
-    def cards(items: list[dict[str, Any]]) -> list[Card]:
+def state_from_payload(payload: dict[str, Any], *, live: GameState | None = None) -> GameState:
+    if not isinstance(payload, dict):
+        raise ValueError("state must be an object")
+    played = payload.get("played_cards", [])
+    if not isinstance(played, list) or not all(isinstance(card, str) for card in played):
+        raise ValueError("played_cards must be an array of card IDs")
+
+    def cards(zone: str) -> list[Card]:
+        items = payload.get(zone, [])
+        if not isinstance(items, list):
+            raise ValueError("expected a card array")
+        # /api/state uses compact IDs. Resolve against the same visible zone
+        # only, preserving effects, damage and duplicate IDs in board order.
+        if items and isinstance(items[0], str) and live is not None and zone != "deck":
+            current = getattr(live, zone)
+            if items != [card.card_id for card in current]:
+                raise ValueError("stale overlay snapshot, refresh /api/state")
+            return deepcopy(current)
         result: list[Card] = []
         for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("expected a card object")
             tags = set(item.get("tags", []))
             if item.get("taunt"):
                 tags.add("Taunt")
@@ -459,10 +559,19 @@ def state_from_payload(payload: dict[str, Any]) -> GameState:
         mana=int(payload.get("mana", 1)),
         hero_health=int(payload.get("hero_health", 30)),
         opponent_health=int(payload.get("opponent_health", 30)),
-        hand=cards(payload.get("hand", [])),
-        board=cards(payload.get("board", [])),
-        opponent_board=cards(payload.get("opponent_board", [])),
-        deck=cards(payload.get("deck", [])),
+        played_cards=list(played),
+        hero_armor=int(payload.get("hero_armor", 0)),
+        opponent_armor=int(payload.get("opponent_armor", 0)),
+        hero_weapon_attack=int(payload.get("hero_weapon_attack", 0)),
+        hero_weapon_durability=int(payload.get("hero_weapon_durability", 0)),
+        opponent_weapon_attack=int(payload.get("opponent_weapon_attack", 0)),
+        opponent_weapon_durability=int(payload.get("opponent_weapon_durability", 0)),
+        hero_can_attack=bool(payload.get("hero_can_attack", True)),
+        hero_attacks_remaining=int(payload.get("hero_attacks_remaining", 1)),
+        hand=cards("hand"),
+        board=cards("board"),
+        opponent_board=cards("opponent_board"),
+        deck=cards("deck"),
         deck_size=int(payload.get("deck_size", 30)),
         opponent_deck_size=int(payload.get("opponent_deck_size", 30)),
         hero_power_available=bool(payload.get("hero_power_available", False)),
