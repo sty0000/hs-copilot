@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.deck import DeckCodec, build_deck, decode_deckstring
 from app.arena import tiered_arena_picks
-from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_payload, monte_carlo_outs, plan_routes
+from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_json, card_from_payload, monte_carlo_outs, plan_routes
 from app.game.scenario_eval import evaluate_routes_with_cvar
 from app.knowledge import KnowledgeStore
 from app.llm import ContextAssembler, LLMEndpoint, LLMRouter, SolverAnchor, analyze_with_dag, gate_and_rerank, review_game_over

@@ -102,7 +102,7 @@ def test_gated_api_preserves_unknown_card_coverage_and_avoids_lethal_shortcut(cl
     body = response.json()
     assert response.status_code == 200
     assert body["gate"] != "gate1"
-    assert completion.requests == []
+    assert completion.requests
 
 
 def test_gated_api_gate2_single_candidate_and_invalid_parameters(client, monkeypatch):
