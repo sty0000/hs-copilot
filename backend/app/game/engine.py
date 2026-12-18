@@ -698,6 +698,17 @@ def _action_key(action: Action) -> tuple[str, str | None, str | None]:
 
 
 def _is_legal_action(state: GameState, action: Action) -> bool:
+    if action.kind == "pass":
+        return action.card_id is None and action.target is None
+    if action.kind == "play" and action.card_id is not None:
+        card = next((candidate for candidate in state.hand if candidate.card_id == action.card_id), None)
+        if card is None or card.cost > state.mana or _board_full_for(state, card):
+            return False
+        if "single_removal" in card.effects:
+            valid_targets = {enemy.card_id for enemy in state.opponent_board}
+            return action.target in valid_targets or action.target == "enemy_board"
+        if "aoe" in card.effects:
+            return action.target in {None, "enemy_board"}
     return _action_key(action) in {_action_key(candidate) for candidate in legal_actions(state)}
 
 

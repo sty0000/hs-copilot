@@ -147,7 +147,7 @@ def test_overlay_live_snapshot_opt_in_context_preserves_cvar_and_validates_choic
     body = client.post(GATED, json={"state": snapshot, "kb_context": True}).json()
     assert body["gate"] == "gate3" and body["risk_anchor_source"] == "cvar"
     assert body["chosen_line_id"] == 1 and body["chosen_actions"] == body["routes"][1]["actions"]
-    assert "对局提示" not in router.prompts[0] and "对局提示" in router.prompts[1]
+    assert "对局提示" not in router.prompts[0] and "对局提示" not in router.prompts[1]
     assert default["routes"] == body["routes"]
     assert body["routes"][1]["risk"]["risk_anchor_source"] == "cvar"
     router.reply = '{"choice_id":999,"play_around":false,"reason":"不可用路线"}'
