@@ -44,7 +44,7 @@ def _hash_image(image: Image.Image) -> str:
     sample = image.convert("L").resize((8, 8))
     mean = sum(sample.getdata()) / 64
     bits = "".join("1" if pixel >= mean else "0" for pixel in sample.getdata())
-    return f"fallback-{int(bits, 2):016x}"
+    return f"{int(bits, 2):016x}"
 
 
 def recognize_screenshot(source: Any, store: Any) -> list[dict[str, Any]]:

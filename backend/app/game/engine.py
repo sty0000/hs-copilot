@@ -224,7 +224,14 @@ def _card_coverage(data: dict[str, Any]) -> CardCoverage:
             pass
     if data.get("known") is False or str(data.get("card_id", data.get("id", ""))).upper() in {"", "UNKNOWN", "?"}:
         return CardCoverage.OPAQUE
-    if not data.get("text") and not data.get("cardText") and not data.get("effects"):
+    card_type = str(data.get("card_type", data.get("type", ""))).upper()
+    has_description = bool(data.get("text") or data.get("cardText"))
+    if not has_description and card_type != "SPELL":
+        # A known whiteboard minion (or another known non-spell with no rules
+        # text) has no hidden effect to proxy. Treating it as partial coverage
+        # would incorrectly disable deterministic lethal verification.
+        return CardCoverage.EXACT
+    if not has_description and not data.get("effects"):
         return CardCoverage.PARTIAL_PROXY
     return CardCoverage.EXACT
 
@@ -708,7 +715,9 @@ def _is_legal_action(state: GameState, action: Action) -> bool:
             valid_targets = {enemy.card_id for enemy in state.opponent_board}
             return action.target in valid_targets or action.target == "enemy_board"
         if "aoe" in card.effects:
-            return action.target in {None, "enemy_board"}
+            # Some legacy callers represent an all-enemy spell as face-targeted
+            # even though the resolver applies its effect globally.
+            return action.target in {None, "enemy_board", "enemy_hero"}
     return _action_key(action) in {_action_key(candidate) for candidate in legal_actions(state)}
 
 
