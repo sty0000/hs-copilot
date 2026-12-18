@@ -17,7 +17,20 @@ from .ranking import (
     anchors_from_risk_evaluation,
     default_risk_evaluator,
 )
-from .router import AsyncDAG, DAGNode, LLMEndpoint, LLMRequest, LLMRouter
+from .router import (
+    AsyncDAG,
+    DAGNode,
+    DeterministicSSEStub,
+    LLMEndpoint,
+    LLMRequest,
+    LLMRouter,
+    RoutingTier,
+    ThreeTierRouter,
+    TierRouter,
+    WatchdogLimits,
+    WatchdogResult,
+    WatchdogTrip,
+)
 
 __all__ = [
     "AsyncDAG",
@@ -25,9 +38,16 @@ __all__ = [
     "CardCoverage",
     "ContextAssembler",
     "DAGNode",
+    "DeterministicSSEStub",
     "LLMEndpoint",
     "LLMRequest",
     "LLMRouter",
+    "RoutingTier",
+    "ThreeTierRouter",
+    "TierRouter",
+    "WatchdogLimits",
+    "WatchdogResult",
+    "WatchdogTrip",
     "LlamaServerConfig",
     "LlamaServerManager",
     "RerankDecision",
