@@ -5,7 +5,43 @@ import math
 import re
 import time
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import Any, Iterable
+
+try:
+    from app.core.contracts import CandidateLine, CardCoverage
+except ImportError:  # Keep the engine usable on the pre-contract baseline.
+    class CardCoverage(str, Enum):
+        EXACT = "exact"
+        PARTIAL_PROXY = "partial_proxy"
+        OPAQUE = "opaque"
+
+    @dataclass(frozen=True, slots=True)
+    class CandidateLine:
+        line_id: int
+        label: str
+        actions: tuple[str, ...]
+        j_risk: float
+        cvar: float
+        mean_value: float
+        die_next_turn_probability: float
+        lethal_probability: float
+        card_coverage: CardCoverage = CardCoverage.EXACT
+
+        def to_dict(self) -> dict[str, Any]:
+            return {
+                "line_id": self.line_id,
+                "label": self.label,
+                "actions": list(self.actions),
+                "solver_anchors": {
+                    "j_risk": self.j_risk,
+                    "cvar": self.cvar,
+                    "mean_value": self.mean_value,
+                    "die_next_turn_probability": self.die_next_turn_probability,
+                    "lethal_probability": self.lethal_probability,
+                    "card_coverage": self.card_coverage.value,
+                },
+            }
 
 
 KEYWORD_ALIASES = {
@@ -38,6 +74,15 @@ class Card:
     can_attack_face: bool = True
     deathrattle_enemy_hero_damage: int = 0
     deathrattle_draw: int = 0
+    coverage: CardCoverage = CardCoverage.EXACT
+
+    def __post_init__(self) -> None:
+        try:
+            self.coverage = CardCoverage(self.coverage)
+        except ValueError as exc:
+            raise ValueError("coverage must be a CardCoverage value") from exc
+        if self.card_id.strip().upper() in {"", "UNKNOWN", "?", "UNKNOWN_CARD"}:
+            self.coverage = CardCoverage.OPAQUE
 
     @property
     def taunt(self) -> bool:
@@ -79,6 +124,10 @@ class GameState:
     hero_can_attack: bool = True
     hero_attacks_remaining: int = 1
 
+    @property
+    def coverage_ratio(self) -> float:
+        return coverage_ratio(self)
+
     def copy(self) -> "GameState":
         def clone_cards(cards: list[Card]) -> list[Card]:
             return [Card(
@@ -91,6 +140,7 @@ class GameState:
                 can_attack_face=card.can_attack_face,
                 deathrattle_enemy_hero_damage=card.deathrattle_enemy_hero_damage,
                 deathrattle_draw=card.deathrattle_draw,
+                coverage=card.coverage,
             ) for card in cards]
 
         return replace(self, hand=clone_cards(self.hand), board=clone_cards(self.board),
@@ -161,7 +211,54 @@ def card_from_json(data: dict[str, Any]) -> Card:
         buff_attack=int(data.get("buff_attack", 0) or 0),
         buff_health=int(data.get("buff_health", 0) or 0),
         is_spell=bool(data.get("is_spell", str(data.get("type", "")).upper() == "SPELL")),
+        coverage=_card_coverage(data),
     )
+
+
+def _card_coverage(data: dict[str, Any]) -> CardCoverage:
+    raw = data.get("coverage", data.get("card_coverage"))
+    if raw is not None:
+        try:
+            return CardCoverage(raw)
+        except ValueError:
+            pass
+    if data.get("known") is False or str(data.get("card_id", data.get("id", ""))).upper() in {"", "UNKNOWN", "?"}:
+        return CardCoverage.OPAQUE
+    if not data.get("text") and not data.get("cardText") and not data.get("effects"):
+        return CardCoverage.PARTIAL_PROXY
+    return CardCoverage.EXACT
+
+
+def _coverage_rank(coverage: CardCoverage) -> int:
+    return {CardCoverage.EXACT: 2, CardCoverage.PARTIAL_PROXY: 1, CardCoverage.OPAQUE: 0}[coverage]
+
+
+def card_coverage_ratio(state: GameState) -> float:
+    """Return the fraction of visible cards with exact symbolic coverage."""
+    cards = [*state.hand, *state.board, *state.opponent_board]
+    if not cards:
+        return 1.0
+    return sum(card.coverage is CardCoverage.EXACT for card in cards) / len(cards)
+
+
+def coverage_ratio(state: GameState) -> float:
+    return card_coverage_ratio(state)
+
+
+def _state_card_coverage(state: GameState) -> CardCoverage:
+    cards = [*state.hand, *state.board, *state.opponent_board]
+    if not cards:
+        return CardCoverage.EXACT
+    rank = min(_coverage_rank(card.coverage) for card in cards)
+    return (CardCoverage.EXACT if rank == 2 else CardCoverage.PARTIAL_PROXY if rank == 1 else CardCoverage.OPAQUE)
+
+
+def card_coverage(state: GameState) -> dict[str, Any]:
+    cards = [*state.hand, *state.board, *state.opponent_board]
+    counts = {coverage.value: 0 for coverage in CardCoverage}
+    for card in cards:
+        counts[card.coverage.value] += 1
+    return {"coverage_ratio": card_coverage_ratio(state), "counts": counts, "total": len(cards)}
 
 
 def _number_before_damage(text: str) -> int:
@@ -571,7 +668,17 @@ def legal_actions(state: GameState) -> list[Action]:
     return actions
 
 
+def _action_key(action: Action) -> tuple[str, str | None, str | None]:
+    return action.kind, action.card_id, action.target
+
+
+def _is_legal_action(state: GameState, action: Action) -> bool:
+    return _action_key(action) in {_action_key(candidate) for candidate in legal_actions(state)}
+
+
 def apply_action(state: GameState, action: Action) -> GameState:
+    if not isinstance(action, Action) or not _is_legal_action(state, action):
+        return state.copy()
     next_state = state.copy()
     if action.kind == "play" and action.card_id:
         card = next((candidate for candidate in next_state.hand if candidate.card_id == action.card_id), None)
@@ -718,6 +825,7 @@ def _state_signature(state: GameState) -> tuple[Any, ...]:
                 card.can_attack_face,
                 card.deathrattle_enemy_hero_damage,
                 card.deathrattle_draw,
+                card.coverage.value,
             )
             for card in items
         ))
@@ -795,7 +903,13 @@ def solve_lethal(
         raise ValueError("max_solutions and max_nodes must be at least 1")
     initial_mana = state.mana
     initial_health = state.opponent_health
+    coverage = _state_card_coverage(state)
     upper_bound = _damage_upper_bound(state)
+    if coverage is not CardCoverage.EXACT:
+        # Proxies can estimate damage but cannot certify lethal.
+        return PuzzleSolution(False, max_damage=min(upper_bound, max(0, initial_health - 1)),
+                              damage=min(upper_bound, max(0, initial_health - 1)),
+                              upper_bound=upper_bound, prepruned=True)
     if not any("draw" in card.effects for card in state.hand) and upper_bound < initial_health:
         return PuzzleSolution(False, upper_bound=upper_bound, prepruned=True)
 
@@ -898,6 +1012,7 @@ def plan_routes(
 ) -> list[Route]:
     if max_routes < 1:
         raise ValueError("max_routes must be positive")
+    max_routes = min(max_routes, 5)
     start = time.perf_counter()
     deadline = start + 0.22
     lethal_damage, lethal_actions = _lethal_first(state, strategy, deadline)
@@ -932,8 +1047,36 @@ def plan_routes(
         die_next = min(0.99, max(0.0, (threat + 4 - final.hero_health) / max(final.hero_health, 1)))
         label = "极限斩杀" if final.opponent_health <= 0 else ("稳健防斩杀" if die_next > 0.65 else "节奏施压")
         routes.append(Route(label, actions, evaluate_state(final, strategy), lethal, die_next,
-                            [f"评估分 {evaluate_state(final, strategy):.2f}"], ["effect_simulator", "lethal_dfs", "beam_search"]))
+                            [f"评估分 {evaluate_state(final, strategy):.2f}",
+                             f"coverage_ratio={final.coverage_ratio:.3f}"], ["effect_simulator", "lethal_dfs", "beam_search"]))
     return sorted(routes, key=lambda route: (route.label == "极限斩杀", route.score), reverse=True)[:max_routes]
+
+
+def candidate_lines(
+    state: GameState,
+    strategy: str = "节奏",
+    beam_width: int = 8,
+    depth: int = 3,
+    top_k: int = 3,
+) -> list[CandidateLine]:
+    if not 3 <= top_k <= 5:
+        raise ValueError("top_k must be in [3, 5]")
+    routes = plan_routes(state, strategy, beam_width, depth, top_k)
+    coverage = _state_card_coverage(state)
+    lines = []
+    for line_id, route in enumerate(routes):
+        final = state
+        for action in route.actions:
+            final = apply_action(final, action)
+        value = evaluate_state(final, strategy)
+        lines.append(CandidateLine(
+            line_id=line_id, label=route.label,
+            actions=tuple(action.description for action in route.actions),
+            j_risk=value, cvar=value - route.die_next_turn_probability,
+            mean_value=value, die_next_turn_probability=route.die_next_turn_probability,
+            lethal_probability=route.lethal_probability, card_coverage=coverage,
+        ))
+    return lines
 
 
 def read_archetype(cards_played: Iterable[str], archetypes: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
