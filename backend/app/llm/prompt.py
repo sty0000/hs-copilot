@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+
+_GATE3_SCHEMA_BASE: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "choice_id": {"type": "integer"},
+        "play_around": {"type": "boolean"},
+        "reason": {"type": "string", "minLength": 1},
+    },
+    "required": ["choice_id", "play_around", "reason"],
+}
+
+
+def gate3_json_schema(choice_ids: Sequence[int]) -> dict[str, Any]:
+    """Return the strict response schema for one immutable Top-K candidate set."""
+    schema = json.loads(json.dumps(_GATE3_SCHEMA_BASE))
+    schema["properties"]["choice_id"]["enum"] = list(choice_ids)
+    return schema
+
+
+def render_gate3_prompt(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    unknown_card_texts: Mapping[str, str] | None = None,
+    max_chars: int = 4800,
+) -> str:
+    """Render a compact real-time Gate 3 prompt without strategy/RAG text.
+
+    ``unknown_card_texts`` is deliberately the only optional knowledge input.
+    The caller marks a candidate's ``card_coverage`` as ``partial_proxy`` or
+    ``opaque`` when its original card text is needed to interpret the line.
+    """
+    choice_ids = [int(candidate["line_id"]) for candidate in candidates]
+    compact: list[dict[str, Any]] = []
+    unknown = unknown_card_texts or {}
+    for candidate in candidates:
+        row: dict[str, Any] = {
+            "line_id": int(candidate["line_id"]),
+            "label": str(candidate["label"]),
+            "actions": list(candidate.get("actions", [])),
+            "solver_anchors": candidate.get("solver_anchors", {}),
+        }
+        coverage = str(candidate.get("card_coverage", candidate.get("solver_anchors", {}).get("card_coverage", "exact")))
+        if coverage in {"partial_proxy", "opaque"}:
+            row["unknown_card_text"] = {
+                card_id: str(unknown[card_id])
+                for card_id in candidate.get("unknown_card_ids", [])
+                if card_id in unknown
+            }
+        compact.append(row)
+    payload = json.dumps(compact, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    schema = json.dumps(gate3_json_schema(choice_ids), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    prompt = (
+        "Gate3: choose one candidate by solver risk. Do not invent actions or alter numbers. "
+        "Return only JSON matching this schema: " + schema + "\nCandidates:" + payload
+    )
+    if len(prompt) > max_chars:
+        raise ValueError("Gate3 prompt exceeds the configured real-time limit")
+    return prompt
+
+
+# Keep the singular module name discoverable to callers that use renderer-style imports.
+render_prompt = render_gate3_prompt

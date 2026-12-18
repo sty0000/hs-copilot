@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.deck import DeckCodec, build_deck, decode_deckstring
 from app.arena import tiered_arena_picks
-from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_json, monte_carlo_outs, plan_routes
+from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_json, card_from_payload, monte_carlo_outs, plan_routes
 from app.game.scenario_eval import evaluate_routes_with_cvar
 from app.knowledge import KnowledgeStore
 from app.llm import ContextAssembler, LLMEndpoint, LLMRouter, SolverAnchor, analyze_with_dag, gate_and_rerank, review_game_over
@@ -531,27 +531,10 @@ def state_from_payload(payload: dict[str, Any], *, live: GameState | None = None
         for item in items:
             if not isinstance(item, dict):
                 raise ValueError("expected a card object")
-            tags = set(item.get("tags", []))
-            if item.get("taunt"):
-                tags.add("Taunt")
-            result.append(Card(
-                card_id=str(item.get("card_id", item.get("id", "unknown"))),
-                name=str(item.get("name", "未知牌")),
-                cost=int(item.get("cost", 0)),
-                attack=int(item.get("attack", 0)),
-                health=int(item.get("health", 0)),
-                tags=tags,
-                effects=set(item.get("effects", [])),
-                damage=int(item.get("damage", 0)),
-                spell_damage=int(item.get("spell_damage", 0)),
-                can_attack=bool(item.get("can_attack", True)),
-                attacks_remaining=int(item.get("attacks_remaining", 1)),
-                card_type=str(item.get("card_type", item.get("type", ""))).upper(),
-                buff_attack=int(item.get("buff_attack", 0)),
-                buff_health=int(item.get("buff_health", 0)),
-                is_spell=bool(item.get("is_spell", False)),
-                can_attack_face=bool(item.get("can_attack_face", True)),
-            ))
+            card = card_from_payload(item)
+            card.can_attack = bool(item.get("can_attack", True))
+            card.can_attack_face = bool(item.get("can_attack_face", True))
+            result.append(card)
         return result
 
     return GameState(

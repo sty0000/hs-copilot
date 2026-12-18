@@ -6,7 +6,11 @@ import re
 from typing import Any
 
 from PIL import Image
-import imagehash
+
+try:
+    import imagehash
+except ImportError:
+    imagehash = None
 
 from app.vision.pipeline import run_pipeline
 
@@ -32,7 +36,15 @@ def _image_from_input(source: Any) -> Image.Image:
 
 
 def _hash_image(image: Image.Image) -> str:
-    return str(imagehash.phash(image))
+    if imagehash is not None:
+        return str(imagehash.phash(image))
+    # Keep the read-only OCR endpoint usable in minimal CPU installs. This
+    # deterministic fallback is intentionally a compact image signature, not a
+    # perceptual-hash substitute for production-quality matching.
+    sample = image.convert("L").resize((8, 8))
+    mean = sum(sample.getdata()) / 64
+    bits = "".join("1" if pixel >= mean else "0" for pixel in sample.getdata())
+    return f"{int(bits, 2):016x}"
 
 
 def recognize_screenshot(source: Any, store: Any) -> list[dict[str, Any]]:

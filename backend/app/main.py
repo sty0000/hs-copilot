@@ -11,7 +11,7 @@ from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, monte_carlo_outs, plan_routes
+from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_payload, monte_carlo_outs, plan_routes
 from app.knowledge import DATABASE_PATH, KnowledgeStore, ensure_data_dir, get_database_path
 from app.knowledge.secrets import SecretEncryptionError
 from app.knowledge.paths import TEMPLATE_DATABASE_PATH
@@ -87,8 +87,8 @@ class LogEventRequest(BaseModel):
 
 
 def state_from_payload(payload: dict[str, Any]) -> GameState:
-    def cards(items: list[dict[str, Any]]) -> list[Card]:
-        return [Card(card_id=str(item.get("card_id", item.get("id", "unknown"))), name=str(item.get("name", "未知牌")), cost=int(item.get("cost", 0)), attack=int(item.get("attack", 0)), health=int(item.get("health", 0)), tags=set(item.get("tags", [])), effects=set(item.get("effects", []))) for item in items]
+    def cards(items: list[dict[str, Any]]) -> list[Any]:
+        return [card_from_payload(item) for item in items]
     return GameState(turn=int(payload.get("turn", 1)), mana=int(payload.get("mana", 1)), hero_health=int(payload.get("hero_health", 30)), opponent_health=int(payload.get("opponent_health", 30)), hand=cards(payload.get("hand", [])), board=cards(payload.get("board", [])), opponent_board=cards(payload.get("opponent_board", [])), deck_size=int(payload.get("deck_size", 30)), opponent_deck_size=int(payload.get("opponent_deck_size", 30)))
 
 

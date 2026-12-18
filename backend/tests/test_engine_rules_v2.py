@@ -1,4 +1,4 @@
-from app.game.engine import Action, Card, GameState, apply_action, legal_actions, solve_lethal
+from app.game.engine import Action, Card, CardCoverage, GameState, apply_action, card_from_json, legal_actions, solve_lethal
 
 
 def test_wild_pyromancer_with_buff_and_smite_is_infeasible_against_six_health():
@@ -44,6 +44,14 @@ def test_consecration_boar_and_recruit_have_two_legal_lethal_solutions():
     solution = solve_lethal(state, max_solutions=8)
     assert solution.feasible
     assert len(solution.all_solutions) >= 2
+
+
+def test_known_whiteboard_minion_is_exact_and_does_not_preprune_lethal():
+    recruit = card_from_json({"card_id": "CS2_101t", "name": "白银之手新兵", "cost": 1, "attack": 1, "health": 1, "type": "MINION"})
+    assert recruit.coverage is CardCoverage.EXACT
+    state = GameState(mana=0, opponent_health=1, board=[Card("recruit", "白银之手新兵", attack=1, health=1, can_attack=True)])
+    solution = solve_lethal(state)
+    assert solution.feasible
 
 
 def test_insufficient_mana_does_not_create_play_action_or_lethal():

@@ -11,7 +11,7 @@ from app.llm import LLMRouter
 
 
 class FakeCompletion:
-    def __init__(self, text: str = '{"chosen_line_id":0,"reason":"fake"}', *, finish_reason: str | None = None, delay: float = 0) -> None:
+    def __init__(self, text: str = '{"choice_id":0,"play_around":false,"reason":"fake"}', *, finish_reason: str | None = None, delay: float = 0) -> None:
         self.text = text
         self.finish_reason = finish_reason
         self.delay = delay
@@ -76,6 +76,35 @@ def test_gated_api_gate1_returns_lethal_actions_without_llm(client, monkeypatch)
     assert completion.requests == []
 
 
+def test_gated_api_preserves_unknown_card_coverage_and_avoids_lethal_shortcut(client, monkeypatch):
+    test_client, router = client
+    completion = FakeCompletion()
+    monkeypatch.setattr(router, "complete", completion)
+    response = test_client.post(
+        "/api/llm/analysis/gated",
+        json={
+            "state": {
+                "mana": 1,
+                "opponent_health": 2,
+                "hand": [{
+                    "card_id": "unresolved-bolt",
+                    "name": "未知直伤",
+                    "cost": 1,
+                    "damage": 2,
+                    "effects": ["direct_damage"],
+                    "known": False,
+                    "coverage": "opaque",
+                }],
+            },
+            "endpoint": "fake",
+        },
+    )
+    body = response.json()
+    assert response.status_code == 200
+    assert body["gate"] != "gate1"
+    assert completion.requests
+
+
 def test_gated_api_gate2_single_candidate_and_invalid_parameters(client, monkeypatch):
     test_client, router = client
     completion = FakeCompletion()
@@ -118,7 +147,7 @@ def test_gated_api_gate2_decisive_risk_gap_short_circuits(client, monkeypatch):
 
 def test_gated_api_gate3_defaults_to_real_cvar_and_renders_anchors(client, monkeypatch):
     test_client, router = client
-    completion = FakeCompletion('{"chosen_line_id":0,"reason":"fake"}')
+    completion = FakeCompletion('{"choice_id":0,"play_around":false,"reason":"fake"}')
     monkeypatch.setattr(router, "complete", completion)
     response = test_client.post("/api/llm/analysis/gated", json={"state": contested_payload(), "endpoint": "fake"})
     body = response.json()
@@ -137,7 +166,7 @@ def test_gated_api_gate3_defaults_to_real_cvar_and_renders_anchors(client, monke
 
 def test_gated_api_uncompiled_tier3_forces_gate3_with_injected_anchors(client, monkeypatch):
     test_client, router = client
-    completion = FakeCompletion('{"chosen_line_id":0,"reason":"fake"}')
+    completion = FakeCompletion('{"choice_id":0,"play_around":false,"reason":"fake"}')
     monkeypatch.setattr(router, "complete", completion)
     response = test_client.post(
         "/api/llm/analysis/gated",
@@ -166,9 +195,9 @@ def test_gated_api_uncompiled_tier3_forces_gate3_with_injected_anchors(client, m
 @pytest.mark.parametrize(
     "completion, expected_reason",
     [
-        (FakeCompletion('{"chosen_line_id":0,"reason":"x"}', finish_reason="length"), "truncated"),
+        (FakeCompletion('{"choice_id":0,"play_around":false,"reason":"x"}', finish_reason="length"), "truncated"),
         (FakeCompletion("not-json"), "invalid_schema"),
-        (FakeCompletion('{"chosen_line_id":0,"reason":"x"}', delay=0.05), "timeout"),
+        (FakeCompletion('{"choice_id":0,"play_around":false,"reason":"x"}', delay=0.05), "timeout"),
     ],
 )
 def test_gated_api_gate3_fallback_boundaries(client, monkeypatch, completion, expected_reason):
@@ -198,7 +227,7 @@ def test_gated_api_gate3_fallback_boundaries(client, monkeypatch, completion, ex
 
 def test_gated_api_default_cvar_triggers_gate3_for_uncompiled_tier3(client, monkeypatch):
     test_client, router = client
-    completion = FakeCompletion('{"chosen_line_id": 1, "reason": "考虑未编译三阶卡牌效应"}')
+    completion = FakeCompletion('{"choice_id":1,"play_around":false,"reason":"考虑未编译三阶卡牌效应"}')
     monkeypatch.setattr(router, "complete", completion)
     monkeypatch.setattr(
         "app.llm.gating.solve_lethal",

@@ -96,12 +96,26 @@ def test_router_sends_explicit_thinking_disable_for_supported_endpoint(monkeypat
     import httpx
 
     monkeypatch.setattr(httpx, "AsyncClient", Client)
-    router = LLMRouter()
+    router = LLMRouter(allow_remote=True)
     router.register(LLMEndpoint("thinking", "https://cloud.example/v1", "qwen-cloud", supports_thinking=True))
     assert asyncio.run(router.complete(LLMRequest("test", enable_thinking=True, reasoning_budget=512), "thinking"))["text"] == "回答"
     assert captured["payload"]["chat_template_kwargs"] == {"enable_thinking": True}
     assert captured["payload"]["reasoning_budget"] == 512
     assert captured["client_options"] == {"timeout": 30}
+
+
+def test_router_rejects_remote_endpoint_by_default_without_constructing_client(monkeypatch):
+    import httpx
+
+    class Client:
+        def __init__(self, **kwargs):
+            raise AssertionError("offline router must not construct a remote HTTP client")
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    router = LLMRouter()
+    router.register(LLMEndpoint("remote", "https://example.test/v1", "remote-model"))
+    with pytest.raises(RuntimeError, match="remote LLM endpoint is disabled"):
+        asyncio.run(router.complete(LLMRequest("test"), "remote"))
 
 
 def test_router_normalizes_openai_compatible_urls(monkeypatch):
@@ -130,7 +144,7 @@ def test_router_normalizes_openai_compatible_urls(monkeypatch):
 
     import httpx
     monkeypatch.setattr(httpx, "AsyncClient", Client)
-    router = LLMRouter()
+    router = LLMRouter(allow_remote=True)
     for index, base_url in enumerate(("https://example.test/v1", "https://example.test", "https://example.test/v1/chat/completions")):
         name = f"endpoint-{index}"
         router.register(LLMEndpoint(name, base_url, "model"))

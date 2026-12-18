@@ -13,11 +13,11 @@ from app.llm.router import LLMEndpoint, LLMRequest, LLMRouter
 class FakeRouter:
     def __init__(
         self,
-        text: object = '{"chosen_line_id":1,"reason":"tie-break"}',
+        text: object = '{"choice_id":1,"play_around":false,"reason":"tie-break"}',
         *,
         delay: float = 0,
         finish_reason: str | None = None,
-        status_code: int = 200,
+        status_code: int | str | None = 200,
         error: Exception | None = None,
     ) -> None:
         self.text = text
@@ -124,8 +124,10 @@ async def test_gate3_sends_immutable_candidates_and_solver_anchors():
     )
     assert result["gate"] == "gate3"
     assert result["chosen_line_id"] == 1
+    assert result["choice_id"] == 1
+    assert result["play_around"] is False
     request = router.requests[0][0]
-    payload = json.loads(request.prompt.split("候选及求解器锚点：", 1)[1])
+    payload = json.loads(request.prompt.split("Candidates:", 1)[1])
     assert len(payload) == 3
     assert payload[0]["line_id"] == 0
     assert "chosen_line_id" not in payload[0]
@@ -144,10 +146,12 @@ async def test_gate3_sends_immutable_candidates_and_solver_anchors():
         "",
         "1.0",
         "-1",
-        '{"chosen_line_id":true,"reason":"x"}',
-        '{"chosen_line_id":42,"reason":"x"}',
-        '{"chosen_line_id":0,"reason":"x","actions":[]}',
-        '{"chosen_line_id":0,"reason":1}',
+        '{"choice_id":true,"play_around":false,"reason":"x"}',
+        '{"choice_id":42,"play_around":false,"reason":"x"}',
+        '{"choice_id":0,"play_around":false,"reason":"x","actions":[]}',
+        '{"choice_id":0,"play_around":1,"reason":"x"}',
+        '{"choice_id":0,"play_around":false,"reason":1}',
+        '{"choice_id":0,"play_around":false,"reason":""}',
     ],
 )
 async def test_gate3_invalid_schema_falls_back_to_best_risk_line(text):
@@ -178,6 +182,16 @@ async def test_gate3_timeout_has_timeout_fallback_reason():
     )
     assert result["gate"] == "fallback"
     assert result["fallback_reason"] == "timeout"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [None, "200", True, 503])
+async def test_gate3_malformed_status_code_falls_back(status_code):
+    result = await gate_and_rerank(
+        state(), routes(), FakeRouter(status_code=status_code), "fake", risk_by_line=anchors()
+    )
+    assert result["gate"] == "fallback"
+    assert result["fallback_reason"] == "router_error"
 
 
 @pytest.mark.asyncio
@@ -234,7 +248,7 @@ def test_router_disables_deepseek_thinking(monkeypatch):
     import httpx
 
     monkeypatch.setattr(httpx, "AsyncClient", Client)
-    router = LLMRouter()
+    router = LLMRouter(allow_remote=True)
     router.register(LLMEndpoint("deepseek", "https://example.test/v1", "deepseek-flash", supports_thinking=True))
     asyncio.run(router.complete(LLMRequest("rerank", enable_thinking=False), "deepseek"))
     assert captured["payload"]["chat_template_kwargs"] == {"enable_thinking": False}
