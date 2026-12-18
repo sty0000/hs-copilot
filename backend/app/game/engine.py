@@ -229,6 +229,31 @@ def _card_coverage(data: dict[str, Any]) -> CardCoverage:
     return CardCoverage.EXACT
 
 
+def card_from_payload(data: dict[str, Any]) -> Card:
+    """Parse an API card while preserving the compact payload contract.
+
+    ``card_from_json`` is the canonical parser and coverage classifier.  API
+    snapshots historically also supplied explicit tags/effects and omitted
+    ``can_attack``; retain those conventions without duplicating coverage logic.
+    """
+    card = card_from_json(data)
+    card.tags.update(str(tag) for tag in data.get("tags", []))
+    if data.get("taunt"):
+        card.tags.add("Taunt")
+    card.effects.update(str(effect) for effect in data.get("effects", []))
+    if "can_attack" not in data:
+        card.can_attack = True
+    for field_name in (
+        "can_attack", "attacks_remaining", "can_attack_face", "deathrattle_enemy_hero_damage",
+        "deathrattle_draw",
+    ):
+        if field_name in data:
+            setattr(card, field_name, bool(data[field_name]) if field_name in {"can_attack", "can_attack_face"} else int(data[field_name]))
+    if "is_spell" in data:
+        card.is_spell = bool(data["is_spell"])
+    return card
+
+
 def _coverage_rank(coverage: CardCoverage) -> int:
     return {CardCoverage.EXACT: 2, CardCoverage.PARTIAL_PROXY: 1, CardCoverage.OPAQUE: 0}[coverage]
 

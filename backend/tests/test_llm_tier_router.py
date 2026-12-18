@@ -57,7 +57,7 @@ def test_deepseek_flash_exposes_thinking_level_and_disabled_mode(monkeypatch):
 
     import httpx
     monkeypatch.setattr(httpx, "AsyncClient", Client)
-    router = LLMRouter()
+    router = LLMRouter(allow_remote=True)
     router.register(LLMEndpoint("flash", "https://example.test/v1", "deepseek-flash", supports_thinking=True))
     asyncio.run(router.complete(LLMRequest("x", enable_thinking=True, thinking_level="low", reasoning_budget=64), "flash"))
     assert captured["payload"]["thinking"] == {"type": "enabled"}
@@ -89,6 +89,19 @@ def test_three_tier_router_direct_local_cloud_and_reserved_tier2():
     assert reserved["fallback_reason"] == "tier2_reserved"
     upgraded = asyncio.run(tiers.route(RoutingTier.TIER1, LLMRequest("x"), candidate, coverage="partial_proxy"))
     assert upgraded["tier"] == "tier3" and router.requests[-1][1] == "cloud"
+
+
+def test_three_tier_router_remote_llm_is_disabled_by_default():
+    router = LLMRouter()
+    router.register(LLMEndpoint("remote", "https://example.test/v1", "remote-model"))
+    result = asyncio.run(
+        TierRouter(router, cloud_endpoint="remote").route(
+            RoutingTier.TIER3, LLMRequest("x"), {"chosen_line_id": 2}
+        )
+    )
+    assert result["fallback"] is True
+    assert result["fallback_reason"] == "router_error"
+    assert result["chosen_line_id"] == 2
 
 
 @pytest.mark.parametrize(

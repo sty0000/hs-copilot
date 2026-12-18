@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from app.core.contracts import CandidateLine, CardCoverage
 from app.game import GameState, Route, plan_routes, solve_lethal
 from .prompt import gate3_json_schema, render_gate3_prompt
 from .ranking import RiskAnchors, default_risk_evaluator
@@ -133,7 +134,12 @@ async def gate_and_rerank(
             "token_usage": None,
         }
 
-    no_uncompiled = not any(
+    state_coverage = min(
+        (card.coverage for card in [*state.hand, *state.board, *state.opponent_board]),
+        key=lambda coverage: {CardCoverage.OPAQUE: 0, CardCoverage.PARTIAL_PROXY: 1, CardCoverage.EXACT: 2}[coverage],
+        default=CardCoverage.EXACT,
+    )
+    no_uncompiled = state_coverage is CardCoverage.EXACT and not any(
         risk.has_uncompiled_tier3_cards or uncompiled(route)
         for _, route, risk, _ in anchored
     )
@@ -153,25 +159,41 @@ async def gate_and_rerank(
             "token_usage": None,
         }
 
-    candidates = [
-        {
-            "line_id": line_id,
-            "label": route.label,
-            "actions": [action.description for action in route.actions],
-            "card_coverage": "partial_proxy" if (bool(risk.has_uncompiled_tier3_cards) or uncompiled(route)) else "exact",
-            "unknown_card_ids": [action.card_id for action in route.actions if action.card_id and (bool(risk.has_uncompiled_tier3_cards) or uncompiled(route))],
-            "solver_anchors": {
-                "j_risk": risk.j_risk,
-                "cvar": risk.cvar,
-                "mean_value": risk.mean_value,
-                "die_next_turn_probability": risk.die_next_turn_probability,
-                "lethal_probability": risk.lethal_probability,
-                "has_uncompiled_tier3_cards": bool(risk.has_uncompiled_tier3_cards) or uncompiled(route),
-                "risk_anchor_source": source,
-            },
-        }
-        for line_id, route, risk, source in anchored
+    def candidate_coverage(route: Route, risk: RiskAnchors | SolverAnchor) -> CardCoverage:
+        if state_coverage is CardCoverage.OPAQUE:
+            return CardCoverage.OPAQUE
+        if state_coverage is CardCoverage.PARTIAL_PROXY or bool(risk.has_uncompiled_tier3_cards) or uncompiled(route):
+            return CardCoverage.PARTIAL_PROXY
+        return CardCoverage.EXACT
+
+    candidate_lines = [
+        CandidateLine(
+            line_id=line_id,
+            label=route.label,
+            actions=tuple(action.description for action in route.actions),
+            j_risk=risk.j_risk,
+            cvar=risk.cvar,
+            mean_value=risk.mean_value,
+            die_next_turn_probability=risk.die_next_turn_probability,
+            lethal_probability=risk.lethal_probability,
+            card_coverage=candidate_coverage(route, risk),
+        )
+        for line_id, route, risk, _ in anchored
     ]
+    candidates = []
+    for line, (line_id, route, risk, source) in zip(candidate_lines, anchored, strict=True):
+        candidate = line.to_dict()
+        candidate["card_coverage"] = line.card_coverage.value
+        candidate["unknown_card_ids"] = [
+            action.card_id
+            for action in route.actions
+            if action.card_id and line.card_coverage is not CardCoverage.EXACT
+        ]
+        candidate["solver_anchors"]["has_uncompiled_tier3_cards"] = (
+            bool(risk.has_uncompiled_tier3_cards) or uncompiled(route)
+        )
+        candidate["solver_anchors"]["risk_anchor_source"] = source
+        candidates.append(candidate)
     # Gate 3 receives only the live candidate set. Legacy strategy/RAG prose is
     # intentionally not rendered here; unknown card text belongs to the route
     # coverage contract and is injected by a future caller as structured data.
@@ -198,7 +220,10 @@ async def gate_and_rerank(
     except Exception:
         return _fallback(best_index, best_route, anchor_source=best_source, reason="router_error")
 
-    if not isinstance(response, dict) or not 200 <= response.get("status_code", 200) < 300:
+    if not isinstance(response, dict):
+        return _fallback(best_index, best_route, anchor_source=best_source, reason="router_error")
+    status_code = response.get("status_code", 200)
+    if isinstance(status_code, bool) or not isinstance(status_code, int) or not 200 <= status_code < 300:
         return _fallback(best_index, best_route, anchor_source=best_source, reason="router_error")
     if response.get("finish_reason") == "length":
         return _fallback(best_index, best_route, anchor_source=best_source, reason="truncated")

@@ -76,6 +76,35 @@ def test_gated_api_gate1_returns_lethal_actions_without_llm(client, monkeypatch)
     assert completion.requests == []
 
 
+def test_gated_api_preserves_unknown_card_coverage_and_avoids_lethal_shortcut(client, monkeypatch):
+    test_client, router = client
+    completion = FakeCompletion()
+    monkeypatch.setattr(router, "complete", completion)
+    response = test_client.post(
+        "/api/llm/analysis/gated",
+        json={
+            "state": {
+                "mana": 1,
+                "opponent_health": 2,
+                "hand": [{
+                    "card_id": "unresolved-bolt",
+                    "name": "未知直伤",
+                    "cost": 1,
+                    "damage": 2,
+                    "effects": ["direct_damage"],
+                    "known": False,
+                    "coverage": "opaque",
+                }],
+            },
+            "endpoint": "fake",
+        },
+    )
+    body = response.json()
+    assert response.status_code == 200
+    assert body["gate"] != "gate1"
+    assert completion.requests == []
+
+
 def test_gated_api_gate2_single_candidate_and_invalid_parameters(client, monkeypatch):
     test_client, router = client
     completion = FakeCompletion()

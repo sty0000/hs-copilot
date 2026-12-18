@@ -67,7 +67,8 @@ class LLMRequest:
 
 
 class LLMRouter:
-    def __init__(self) -> None:
+    def __init__(self, *, allow_remote: bool = False) -> None:
+        self.allow_remote = allow_remote
         self.endpoints: dict[str, LLMEndpoint] = {"local-mock": LLMEndpoint("local-mock")}
         self.active = "local-mock"
         self._sse_stubs: dict[str, DeterministicSSEStub] = {}
@@ -113,6 +114,8 @@ class LLMRouter:
                 "thinking": request.enable_thinking,
                 "reasoning_budget": request.reasoning_budget,
             }
+        if not _is_loopback_url(selected.base_url) and not self.allow_remote:
+            raise RuntimeError(f"remote LLM endpoint is disabled in offline mode: {selected.name}")
 
         import httpx
 

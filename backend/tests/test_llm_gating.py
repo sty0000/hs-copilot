@@ -17,7 +17,7 @@ class FakeRouter:
         *,
         delay: float = 0,
         finish_reason: str | None = None,
-        status_code: int = 200,
+        status_code: int | str | None = 200,
         error: Exception | None = None,
     ) -> None:
         self.text = text
@@ -185,6 +185,16 @@ async def test_gate3_timeout_has_timeout_fallback_reason():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [None, "200", True, 503])
+async def test_gate3_malformed_status_code_falls_back(status_code):
+    result = await gate_and_rerank(
+        state(), routes(), FakeRouter(status_code=status_code), "fake", risk_by_line=anchors()
+    )
+    assert result["gate"] == "fallback"
+    assert result["fallback_reason"] == "router_error"
+
+
+@pytest.mark.asyncio
 async def test_exact_risk_evaluation_can_supply_solver_anchor():
     value_model = LinearValue((0.0,) * 30)
     evaluation = evaluate_risk(
@@ -238,7 +248,7 @@ def test_router_disables_deepseek_thinking(monkeypatch):
     import httpx
 
     monkeypatch.setattr(httpx, "AsyncClient", Client)
-    router = LLMRouter()
+    router = LLMRouter(allow_remote=True)
     router.register(LLMEndpoint("deepseek", "https://example.test/v1", "deepseek-flash", supports_thinking=True))
     asyncio.run(router.complete(LLMRequest("rerank", enable_thinking=False), "deepseek"))
     assert captured["payload"]["chat_template_kwargs"] == {"enable_thinking": False}
