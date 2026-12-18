@@ -3,7 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 import math
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Mapping
 
 
 class CardCoverage(str, Enum):
@@ -159,4 +160,150 @@ class RouteDecision:
                 "llm_used": self.rerank.llm_used,
                 "fallback_reason": self.rerank.fallback_reason,
             },
+        }
+
+
+def _require_non_empty_string(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string")
+    if not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
+
+
+def _require_non_negative_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
+def _require_probability(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise ValueError(f"{name} must be finite")
+    if not 0.0 <= numeric <= 1.0:
+        raise ValueError(f"{name} must be between 0 and 1")
+    return numeric
+
+
+@dataclass(frozen=True, slots=True)
+class ThreatEstimate:
+    """Card-agnostic forecast of a named opponent threat."""
+
+    threat: str
+    probability: float
+    horizon_turns: int
+    confidence: float
+
+    def __post_init__(self) -> None:
+        _require_non_empty_string(self.threat, "threat")
+        _require_probability(self.probability, "probability")
+        _require_non_negative_int(self.horizon_turns, "horizon_turns")
+        _require_probability(self.confidence, "confidence")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "threat": self.threat,
+            "probability": self.probability,
+            "horizon_turns": self.horizon_turns,
+            "confidence": self.confidence,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class DeckPosterior:
+    """Normalized archetype probabilities without exposing individual card identities."""
+
+    probabilities: Mapping[str, float]
+    observation_count: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.probabilities, Mapping):
+            raise TypeError("probabilities must be a mapping")
+        copied: dict[str, float] = {}
+        for archetype, probability in self.probabilities.items():
+            _require_non_empty_string(archetype, "archetype")
+            if archetype in copied:
+                raise ValueError("archetype names must be unique")
+            copied[archetype] = _require_probability(probability, f"probability for {archetype}")
+        if not copied:
+            raise ValueError("probabilities must contain at least one archetype")
+        if not math.isclose(sum(copied.values()), 1.0, rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError("probabilities must sum to 1")
+        _require_non_negative_int(self.observation_count, "observation_count")
+        object.__setattr__(self, "probabilities", MappingProxyType(copied))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "probabilities": dict(self.probabilities),
+            "observation_count": self.observation_count,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class FewShotExample:
+    """Typed prompt/completion record for a reusable card-agnostic few-shot set."""
+
+    example_id: str
+    task: str
+    prompt: str
+    completion: str
+    weight: float
+    tags: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        for name in ("example_id", "task", "prompt", "completion"):
+            _require_non_empty_string(getattr(self, name), name)
+        if isinstance(self.weight, bool) or not isinstance(self.weight, (int, float)):
+            raise TypeError("weight must be a number")
+        if not math.isfinite(float(self.weight)) or self.weight <= 0:
+            raise ValueError("weight must be a positive finite number")
+        if not isinstance(self.tags, tuple):
+            raise TypeError("tags must be a tuple of strings")
+        if any(not isinstance(tag, str) or not tag.strip() for tag in self.tags):
+            raise ValueError("tags must contain non-empty strings")
+        if len(self.tags) != len(set(self.tags)):
+            raise ValueError("tags must be unique")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "example_id": self.example_id,
+            "task": self.task,
+            "prompt": self.prompt,
+            "completion": self.completion,
+            "weight": self.weight,
+            "tags": list(self.tags),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CoverageAudit:
+    """Count-based symbolic coverage summary that never identifies individual cards."""
+
+    total_items: int
+    exact_items: int
+    partial_proxy_items: int
+    opaque_items: int
+
+    def __post_init__(self) -> None:
+        for name in ("total_items", "exact_items", "partial_proxy_items", "opaque_items"):
+            _require_non_negative_int(getattr(self, name), name)
+        if self.total_items == 0:
+            raise ValueError("total_items must be positive")
+        if self.exact_items + self.partial_proxy_items + self.opaque_items != self.total_items:
+            raise ValueError("coverage counts must sum to total_items")
+
+    @property
+    def exact_ratio(self) -> float:
+        return self.exact_items / self.total_items
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_items": self.total_items,
+            "exact_items": self.exact_items,
+            "partial_proxy_items": self.partial_proxy_items,
+            "opaque_items": self.opaque_items,
+            "exact_ratio": self.exact_ratio,
         }
