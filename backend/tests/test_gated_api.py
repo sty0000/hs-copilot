@@ -192,6 +192,29 @@ def test_gated_api_uncompiled_tier3_forces_gate3_with_injected_anchors(client, m
     assert body["chosen_actions"] == body["routes"][0]["actions"]
 
 
+def test_gated_api_threat_payload_applies_gate2_penalty_and_gate3_alerts(client, monkeypatch):
+    test_client, router = client
+    completion = FakeCompletion('{"choice_id":1,"play_around":true,"reason":"threat-aware tie break"}')
+    monkeypatch.setattr(router, "complete", completion)
+    threat_payload = {
+        "posterior": {"probabilities": {"control": 1.0}, "observation_count": 2},
+        "profiles": [{"archetype": "control", "threats": {"board_clear": 0.8, "next_turn_lethal": 0.4, "wide_board": 0.3}}],
+        "weights_by_line": {"0": {"board_clear": 0.1}, "1": {"next_turn_lethal": 0.2}, "2": {"wide_board": 0.1}},
+    }
+    response = test_client.post(
+        "/api/llm/analysis/gated",
+        json={"state": contested_payload(), "endpoint": "fake", "threat_penalty_by_line": threat_payload},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["gate"] == "gate3"
+    assert body["threat_penalty"] == pytest.approx(0.08)
+    assert len(body["threat_alerts"]) == 3
+    prompt = completion.requests[0][0].prompt
+    assert "Threat alerts:" in prompt
+    assert "next_turn_lethal: 40%" in prompt
+
+
 @pytest.mark.parametrize(
     "completion, expected_reason",
     [

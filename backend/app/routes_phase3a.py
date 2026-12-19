@@ -9,9 +9,11 @@ from typing import Any
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
+from app.core.contracts import DeckPosterior
 from app.deck import DeckCodec, build_deck, decode_deckstring
 from app.arena import tiered_arena_picks
 from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_json, card_from_payload, monte_carlo_outs, plan_routes
+from app.game.bayesian_threats import ThreatProfile, build_threat_matrix
 from app.game.scenario_eval import evaluate_routes_with_cvar
 from app.knowledge import KnowledgeStore
 from app.llm import ContextAssembler, LLMEndpoint, LLMRouter, SolverAnchor, analyze_with_dag, gate_and_rerank, review_game_over
@@ -289,6 +291,37 @@ def add_phase3a_routes(
             use_kb = request.get("kb_context", False)
             if not isinstance(use_kb, bool):
                 raise ValueError("kb_context must be a boolean")
+            threat_penalties = request.get("threat_penalty_by_line")
+            threat_matrix = None
+            if threat_penalties is not None:
+                if not isinstance(threat_penalties, dict) or not isinstance(threat_penalties.get("posterior"), dict):
+                    raise ValueError("threat_penalty_by_line must include a posterior and threat profiles")
+                raw_posterior = threat_penalties["posterior"]
+                if set(raw_posterior) != {"probabilities", "observation_count"}:
+                    raise ValueError("posterior must contain probabilities and observation_count")
+                posterior = DeckPosterior(
+                    probabilities=raw_posterior["probabilities"],
+                    observation_count=raw_posterior["observation_count"],
+                )
+                raw_profiles = threat_penalties.get("profiles")
+                if not isinstance(raw_profiles, list):
+                    raise ValueError("threat profiles must be a list")
+                profiles = []
+                for profile in raw_profiles:
+                    if not isinstance(profile, dict) or set(profile) != {"archetype", "threats"} or not isinstance(profile["threats"], dict):
+                        raise ValueError("each threat profile must contain archetype and threat mapping")
+                    profiles.append(ThreatProfile(profile["archetype"], profile["threats"]))
+                threat_matrix = build_threat_matrix(posterior, profiles)
+                raw_weights = threat_penalties.get("weights_by_line")
+                if not isinstance(raw_weights, dict):
+                    raise ValueError("threat weights_by_line must be an object")
+                threat_weights_by_line = {}
+                for line_id, weights in raw_weights.items():
+                    if not isinstance(weights, dict):
+                        raise ValueError("each candidate threat weight must be a mapping")
+                    threat_weights_by_line[int(line_id)] = weights
+            else:
+                threat_weights_by_line = None
             state = state_from_payload(request.get("state", {}), live=adapter.state)
             state.game_mode = mode_adapter.state.mode
             state.ranked_deck_id = mode_adapter.state.decks.ranked_deck_id
@@ -325,6 +358,8 @@ def add_phase3a_routes(
                 delta_close=delta_close,
                 top_k=top_k,
                 timeout=timeout,
+                threat_matrix=threat_matrix,
+                threat_weights_by_line=threat_weights_by_line,
                 kb_context=context if use_kb else (),
             )
         except (TypeError, ValueError) as exc:

@@ -7,9 +7,13 @@ import pytest
 from app.core.contracts import (
     CandidateLine,
     CardCoverage,
+    CoverageAudit,
+    DeckPosterior,
+    FewShotExample,
     RerankDecision,
     RouteDecision,
     RouteTier,
+    ThreatEstimate,
 )
 
 
@@ -76,3 +80,54 @@ def test_route_decision_rejects_duplicate_candidates_and_empty_candidates():
         RouteDecision(0, RouteTier.EXACT, ())
     with pytest.raises(ValueError, match="unique"):
         RouteDecision(0, RouteTier.EXACT, (candidate(0), candidate(0)))
+
+
+def test_threat_estimate_is_frozen_and_serializes_card_agnostic_values():
+    estimate = ThreatEstimate("next-turn lethal", 0.25, 1, 0.8)
+    assert estimate.to_dict() == {
+        "threat": "next-turn lethal",
+        "probability": 0.25,
+        "horizon_turns": 1,
+        "confidence": 0.8,
+    }
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        ThreatEstimate("lethal", 1.1, 1, 0.8)
+    with pytest.raises(ValueError, match="non-negative integer"):
+        ThreatEstimate("lethal", 0.2, -1, 0.8)
+
+
+def test_deck_posterior_requires_a_normalized_immutable_distribution():
+    posterior = DeckPosterior({"aggro": 0.6, "control": 0.4}, 3)
+    assert posterior.to_dict() == {
+        "probabilities": {"aggro": 0.6, "control": 0.4},
+        "observation_count": 3,
+    }
+    with pytest.raises(TypeError):
+        posterior.probabilities["combo"] = 0.0  # type: ignore[index]
+    with pytest.raises(ValueError, match="sum to 1"):
+        DeckPosterior({"aggro": 0.8, "control": 0.4}, 3)
+    with pytest.raises(ValueError, match="finite"):
+        DeckPosterior({"aggro": math.nan}, 0)
+
+
+def test_few_shot_example_rejects_non_tuple_or_duplicate_tags():
+    example = FewShotExample(
+        "threat-1", "threat_assessment", "Assess the board.", "Use caution.", 1.5, ("offline", "safe"),
+    )
+    assert example.to_dict()["tags"] == ["offline", "safe"]
+    with pytest.raises(TypeError, match="tuple"):
+        FewShotExample("id", "task", "prompt", "answer", 1.0, ["tag"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unique"):
+        FewShotExample("id", "task", "prompt", "answer", 1.0, ("tag", "tag"))
+    with pytest.raises(ValueError, match="positive finite"):
+        FewShotExample("id", "task", "prompt", "answer", math.inf, ())
+
+
+def test_coverage_audit_validates_partition_and_derives_exact_ratio():
+    audit = CoverageAudit(total_items=5, exact_items=3, partial_proxy_items=1, opaque_items=1)
+    assert audit.exact_ratio == pytest.approx(0.6)
+    assert audit.to_dict()["opaque_items"] == 1
+    with pytest.raises(ValueError, match="sum"):
+        CoverageAudit(total_items=5, exact_items=4, partial_proxy_items=1, opaque_items=1)
+    with pytest.raises(ValueError, match="positive"):
+        CoverageAudit(total_items=0, exact_items=0, partial_proxy_items=0, opaque_items=0)

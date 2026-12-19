@@ -4,6 +4,8 @@ import json
 import pytest
 
 from app.game import Action, Card, GameState, Route
+from app.game.bayesian_threats import ThreatProfile, build_threat_matrix
+from app.core.contracts import DeckPosterior
 from app.game.risk_eval import LinearValue, evaluate_risk
 from app.llm.gating import SolverAnchor, gate_and_rerank, gated_analysis
 from app.llm.ranking import anchors_from_risk_evaluation
@@ -136,6 +138,96 @@ async def test_gate3_sends_immutable_candidates_and_solver_anchors():
     assert request.enable_thinking is False
     assert candidate_routes[0].score == original_score
     assert candidate_routes[0].actions == original_actions
+
+
+@pytest.mark.asyncio
+async def test_threat_penalty_changes_gate2_order_and_alerts_reach_gate3():
+    matrix = build_threat_matrix(
+        DeckPosterior({"control": 1.0}, observation_count=1),
+        [ThreatProfile("control", {"board_clear": 0.8, "next_turn_lethal": 0.4, "wide_board": 0.3, "extra": 0.2})],
+        horizon_turns=1,
+    )
+    router = FakeRouter()
+    result = await gate_and_rerank(
+        state(), routes(), router, "fake", risk_by_line=anchors(0.1),
+        threat_matrix=matrix,
+        threat_weights_by_line={0: {"next_turn_lethal": 2.0}, 1: {"board_clear": 2.0}, 2: {"wide_board": 2.0}},
+    )
+    assert result["gate"] == "gate3"
+    assert result["chosen_line_id"] == 1
+    assert len(result["threat_alerts"]) == 3
+    assert result["threat_penalty"] == pytest.approx(1.6)
+    prompt = router.requests[0][0].prompt
+    assert prompt.count("Threat alerts:") == 1
+    assert "next_turn_lethal: 40%" in prompt
+    assert "extra: 20%" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_threat_penalty_can_make_gate2_gap_decisive_without_llm():
+    matrix = build_threat_matrix(
+        DeckPosterior({"control": 1.0}, observation_count=1),
+        [ThreatProfile("control", {"clear": 1.0})],
+    )
+    router = FakeRouter()
+    result = await gate_and_rerank(
+        state(), routes(), router, "fake", risk_by_line=anchors(0.3),
+        threat_matrix=matrix, threat_weights_by_line={0: {"clear": 1.0}},
+    )
+    assert result["gate"] == "gate2"
+    assert result["chosen_line_id"] == 1
+    assert not router.requests
+
+
+@pytest.mark.asyncio
+async def test_threat_payload_rejects_unknown_candidates_and_invalid_weights():
+    matrix = build_threat_matrix(
+        DeckPosterior({"control": 1.0}, observation_count=1),
+        [ThreatProfile("control", {"clear": 1.0})],
+    )
+    with pytest.raises(ValueError, match="current candidates"):
+        await gate_and_rerank(
+            state(), routes(), FakeRouter(), "fake", threat_matrix=matrix,
+            threat_weights_by_line={99: {"clear": 1.0}},
+        )
+    with pytest.raises(ValueError, match="non-negative"):
+        await gate_and_rerank(
+            state(), routes(), FakeRouter(), "fake", threat_matrix=matrix,
+            threat_weights_by_line={0: {"clear": -1.0}},
+        )
+
+
+@pytest.mark.asyncio
+async def test_gate1_remains_solver_authoritative_with_threat_penalties():
+    matrix = build_threat_matrix(
+        DeckPosterior({"control": 1.0}, observation_count=1),
+        [ThreatProfile("control", {"lethal": 1.0})],
+    )
+    router = FakeRouter()
+    lethal_state = GameState(
+        mana=1, opponent_health=2,
+        hand=[Card("bolt", "Bolt", cost=1, damage=2, effects={"direct_damage"})],
+    )
+    result = await gate_and_rerank(
+        lethal_state, [Route("普通路线", [], 5.0)], router, "fake",
+        threat_matrix=matrix, threat_weights_by_line={0: {"lethal": 100.0}},
+    )
+    assert result["gate"] == "gate1"
+    assert not router.requests
+
+
+@pytest.mark.asyncio
+async def test_gated_analysis_forwards_threat_penalties():
+    matrix = build_threat_matrix(
+        DeckPosterior({"control": 1.0}, observation_count=1),
+        [ThreatProfile("control", {"clear": 0.8})],
+    )
+    result = await gated_analysis(
+        GameState(mana=0, opponent_health=30), FakeRouter(), "fake", top_k=3,
+        threat_matrix=matrix, threat_weights_by_line={0: {"clear": 2.0}},
+    )
+    assert result["gate"] == "gate2"
+    assert result["threat_alerts"] == ["clear: 80% within 1 turn(s)"]
 
 
 @pytest.mark.asyncio
