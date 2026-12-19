@@ -9,6 +9,7 @@ from typing import Any, Mapping
 
 from app.core.contracts import CandidateLine, CardCoverage
 from app.game import GameState, Route, plan_routes, solve_lethal
+from app.game.bayesian_threats import ThreatMatrix
 from .prompt import gate3_json_schema, render_gate3_prompt
 from .ranking import RiskAnchors, default_risk_evaluator
 from .router import LLMRequest
@@ -62,6 +63,8 @@ async def gate_and_rerank(
     timeout: float = 5.5,
     kb_context: KBContext = (),
     unknown_card_texts: Mapping[str, str] | None = None,
+    threat_matrix: ThreatMatrix | None = None,
+    threat_weights_by_line: Mapping[int, Mapping[str, float]] | None = None,
 ) -> dict[str, Any]:
     """Apply the solver-anchored three-gate contract to verified engine routes."""
     if not routes:
@@ -121,6 +124,20 @@ async def gate_and_rerank(
         raise ValueError("all solver anchors must have finite j_risk")
     by_risk = sorted(anchored, key=lambda item: (-float(item[2].j_risk), item[0]))
     best_index, best_route, _, best_source = by_risk[0]
+    candidate_ids = {line_id for line_id, _, _, _ in anchored}
+    if threat_weights_by_line is not None and set(threat_weights_by_line) - candidate_ids:
+        raise ValueError("threat_weights_by_line may only name current candidates")
+    penalties = {
+        line_id: threat_matrix.penalty(threat_weights_by_line.get(line_id, {})) if threat_matrix and threat_weights_by_line else 0.0
+        for line_id in candidate_ids
+    }
+    gate2_scores = {
+        line_id: float(risk.j_risk) - penalties[line_id]
+        for line_id, _, risk, _ in anchored
+    }
+    by_risk = sorted(anchored, key=lambda item: (-gate2_scores[item[0]], item[0]))
+    best_index, best_route, _, best_source = by_risk[0]
+    alerts = threat_matrix.alerts() if threat_matrix else ()
 
     if len(by_risk) == 1:
         return {
@@ -131,6 +148,8 @@ async def gate_and_rerank(
             "fallback_reason": None,
             "llm_used": False,
             "risk_anchor_source": best_source,
+            "threat_alerts": list(alerts),
+            "threat_penalty": penalties[best_index],
             "token_usage": None,
         }
 
@@ -145,8 +164,7 @@ async def gate_and_rerank(
     )
     if (
         no_uncompiled
-        and float(by_risk[0][2].j_risk) - float(by_risk[1][2].j_risk)
-        >= delta_close
+        and gate2_scores[by_risk[0][0]] - gate2_scores[by_risk[1][0]] >= delta_close
     ):
         return {
             "chosen_line_id": best_index,
@@ -156,6 +174,8 @@ async def gate_and_rerank(
             "fallback_reason": None,
             "llm_used": False,
             "risk_anchor_source": best_source,
+            "threat_alerts": list(alerts),
+            "threat_penalty": penalties[best_index],
             "token_usage": None,
         }
 
@@ -197,7 +217,11 @@ async def gate_and_rerank(
     # Gate 3 receives only the live candidate set. Legacy strategy/RAG prose is
     # intentionally not rendered here; unknown card text belongs to the route
     # coverage contract and is injected by a future caller as structured data.
-    prompt = render_gate3_prompt(candidates, unknown_card_texts=unknown_card_texts)
+    prompt = render_gate3_prompt(
+        candidates,
+        unknown_card_texts=unknown_card_texts,
+        threat_alerts=alerts,
+    )
     try:
         response = await asyncio.wait_for(
             router.complete(
@@ -259,6 +283,8 @@ async def gate_and_rerank(
         "risk_anchor_source": next(
             source for line_id, _, _, source in anchored if line_id == chosen
         ),
+        "threat_alerts": list(alerts),
+        "threat_penalty": penalties[chosen],
         "token_usage": response.get("usage"),
     }
 
@@ -277,6 +303,8 @@ async def gated_analysis(
     timeout: float = 5.5,
     kb_context: KBContext = (),
     unknown_card_texts: Mapping[str, str] | None = None,
+    threat_matrix: ThreatMatrix | None = None,
+    threat_weights_by_line: Mapping[int, Mapping[str, float]] | None = None,
 ) -> dict[str, Any]:
     """Generate up to Top-K engine routes, then apply the gate contract."""
     if not 3 <= top_k <= 5:
@@ -294,4 +322,6 @@ async def gated_analysis(
         timeout=timeout,
         kb_context=kb_context,
         unknown_card_texts=unknown_card_texts,
+        threat_matrix=threat_matrix,
+        threat_weights_by_line=threat_weights_by_line,
     )
