@@ -279,6 +279,69 @@ class FewShotExample:
 
 
 @dataclass(frozen=True, slots=True)
+class ObservableFeatureVector:
+    """Versioned card-agnostic state/CVaR features for CPU-only value models."""
+
+    schema: str
+    values: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        _require_non_empty_string(self.schema, "schema")
+        values = tuple(self.values)
+        if not 30 <= len(values) <= 50:
+            raise ValueError("values must contain between 30 and 50 features")
+        for value in values:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise ValueError("values must contain only finite numbers")
+        object.__setattr__(self, "values", tuple(float(value) for value in values))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"schema": self.schema, "values": list(self.values)}
+
+
+_ROUTER_FEATURE_NAMES = frozenset({
+    "candidate_count",
+    "coverage_exact_ratio",
+    "cvar_gap",
+    "j_risk_gap",
+    "mana_normalized",
+    "state_value",
+    "tier3_uncompiled",
+    "turn_normalized",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class RouterFeatureSnapshot:
+    """Small, interpretable routing inputs with no card identities or free text."""
+
+    values: Mapping[str, float]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.values, Mapping):
+            raise TypeError("values must be a mapping")
+        copied: dict[str, float] = {}
+        for name, value in self.values.items():
+            if name not in _ROUTER_FEATURE_NAMES:
+                raise ValueError(f"unsupported router feature: {name!r}")
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise ValueError("router feature values must be finite numbers")
+            copied[name] = float(value)
+        if set(copied) != _ROUTER_FEATURE_NAMES:
+            raise ValueError("router features must provide the complete fixed feature set")
+        if copied["candidate_count"] < 1:
+            raise ValueError("candidate_count must be positive")
+        if not 0.0 <= copied["coverage_exact_ratio"] <= 1.0:
+            raise ValueError("coverage_exact_ratio must be between 0 and 1")
+        if copied["tier3_uncompiled"] not in (0.0, 1.0):
+            raise ValueError("tier3_uncompiled must be 0 or 1")
+        object.__setattr__(self, "values", MappingProxyType(copied))
+
+    def to_dict(self) -> dict[str, float]:
+        return dict(self.values)
+
+
+@dataclass(frozen=True, slots=True)
 class CoverageAudit:
     """Count-based symbolic coverage summary that never identifies individual cards."""
 
