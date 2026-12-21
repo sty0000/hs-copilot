@@ -496,8 +496,30 @@ def _scope(cp, me, other):
         if cp.position is None and cp.pre.board(me):
             # Opponent placement is not always logged. Never infer it from the answer.
             return Reason.POSITION
-    elif cp.target == cp.pre.hero(me).eid:
-        return Reason.TARGET
+        # A supported minion play must have a complete, observed entry in play.
+        played = cp.post.entities.get(cp.source)
+        if not played or played.zone != Zone.PLAY:
+            return Reason.MISSING
+    else:
+        # Resolve targets from the pre-state only. A missing or stale target must
+        # not be interpreted as a successful targeted play from the post-state.
+        targets = {e.eid for e in cp.pre.board(other)} | {cp.pre.hero(other).eid}
+        friendly_targets = {e.eid for e in cp.pre.board(me)}
+        effects = SPELLS[actor.card_id][2]
+        if "direct_damage" in effects:
+            if cp.target not in targets or ("minion_only" in effects and cp.target == cp.pre.hero(other).eid):
+                return Reason.TARGET
+        elif "buff" in effects:
+            if cp.target not in friendly_targets:
+                return Reason.TARGET
+        elif "aoe" in effects:
+            if cp.target:
+                return Reason.TARGET
+        # A spell must leave hand within its own PLAY resolution. Do not accept
+        # truncated/early-closing blocks as a completed cast.
+        played = cp.post.entities.get(cp.source)
+        if not played or played.zone == Zone.HAND:
+            return Reason.MISSING
     drawn = {e.eid for e in cp.post.zone(me, Zone.HAND)
              if (old := cp.pre.entities.get(e.eid)) and old.zone == Zone.DECK}
     if drawn != {eid for eid, cid in cp.tape.draws if cid}:
