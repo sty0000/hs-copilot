@@ -16,7 +16,18 @@ from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_f
 from app.game.bayesian_threats import ThreatProfile, build_threat_matrix
 from app.game.scenario_eval import evaluate_routes_with_cvar
 from app.knowledge import KnowledgeStore
-from app.llm import ContextAssembler, LLMEndpoint, LLMRouter, SolverAnchor, analyze_with_dag, gate_and_rerank, review_game_over
+from app.llm import (
+    AsyncSummaryQueue,
+    ContextAssembler,
+    LLMEndpoint,
+    LLMRouter,
+    SolverAnchor,
+    analyze_with_dag,
+    gate_and_rerank,
+    mulligan_summary_request,
+    post_game_summary_request,
+    review_game_over,
+)
 from app.logs import LogModeAdapter
 
 
@@ -96,7 +107,13 @@ def add_phase3a_routes(
     adapter: StreamingStateAdapter,
     mode_adapter: LogModeAdapter,
     router: LLMRouter,
+    summary_queue: AsyncSummaryQueue | None = None,
 ) -> None:
+    async def unavailable_summary_worker(_prompt: str) -> str:
+        raise RuntimeError("long-text summary worker is not configured")
+
+    summaries = summary_queue or AsyncSummaryQueue(unavailable_summary_worker)
+
     class OverrideRequest(BaseModel):
         title: str = ""
         text: str
@@ -395,6 +412,40 @@ def add_phase3a_routes(
                 for index, route in enumerate(routes)
             ],
         }
+
+
+    @app.post("/api/summaries/mulligan/{request_id}")
+    async def submit_mulligan_summary(request_id: str, request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            prompt = mulligan_summary_request(
+                profession=str(request.get("profession", "")),
+                hand_size=request.get("hand_size"),
+                notes=str(request.get("notes", "")),
+            )
+            summaries.submit(request_id, prompt)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"request_id": request_id, **summaries.get_status(request_id)}
+
+
+    @app.post("/api/matches/{match_id}/summary")
+    async def submit_post_game_summary(match_id: str, request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            prompt = post_game_summary_request(
+                result=str(request.get("result", "")),
+                turns=request.get("turns"),
+                notes=str(request.get("notes", "")),
+            )
+            summaries.submit(f"post-game:{match_id}", prompt)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        request_id = f"post-game:{match_id}"
+        return {"request_id": request_id, **summaries.get_status(request_id)}
+
+
+    @app.get("/api/summaries/{request_id}")
+    async def get_summary_status(request_id: str) -> dict[str, Any]:
+        return {"request_id": request_id, **summaries.get_status(request_id)}
 
 
     @app.post("/api/matches/{match_id}/review")

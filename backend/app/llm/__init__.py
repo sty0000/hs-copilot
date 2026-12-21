@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from .async_summaries import (
+    AsyncSummaryQueue,
+    mulligan_summary_request,
+    post_game_summary_request,
+)
 from .analysis import (
     ContextAssembler,
     analyze_with_dag,
@@ -44,6 +49,7 @@ from .router import (
 
 __all__ = [
     "AsyncDAG",
+    "AsyncSummaryQueue",
     "CascadeRouteDecision",
     "CascadeRouterConfig",
     "CandidateLine",
@@ -80,6 +86,8 @@ __all__ = [
     "gate3_json_schema",
     "gate_and_rerank",
     "gated_analysis",
+    "mulligan_summary_request",
+    "post_game_summary_request",
     "quality_upgrade_rate_curve",
     "review_after_game_over",
     "review_game_over",

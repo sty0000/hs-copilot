@@ -33,13 +33,17 @@ class AsyncSummaryQueue:
         self._tasks[request_id] = task
         return task
 
-    async def status(self, request_id: str) -> dict[str, Any]:
+    def get_status(self, request_id: str) -> dict[str, Any]:
+        """Return current status without awaiting or starting summary work."""
         task = self._tasks.get(request_id)
         if task is None:
             return {"status": "missing", "summary": None}
         if not task.done():
             return {"status": "pending", "summary": None}
         return task.result()
+
+    async def status(self, request_id: str) -> dict[str, Any]:
+        return self.get_status(request_id)
 
     async def _run(self, prompt: str) -> dict[str, Any]:
         try:
