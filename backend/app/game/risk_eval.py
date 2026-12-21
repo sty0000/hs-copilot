@@ -4,10 +4,18 @@ import math
 from dataclasses import dataclass, field
 from typing import Mapping, Sequence
 
+from app.core.contracts import ObservableFeatureVector
+
 from .engine import GameState
 
 
 PHI_DIMENSION = 30
+PHI_SCHEMA = "observable-state-cvar-v1"
+
+
+def observable_features(state: GameState) -> ObservableFeatureVector:
+    """Return the stable, card-agnostic feature contract used by CPU value models."""
+    return ObservableFeatureVector(PHI_SCHEMA, phi(state))
 
 
 def phi(state: GameState) -> tuple[float, ...]:

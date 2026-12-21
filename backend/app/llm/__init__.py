@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from .async_summaries import (
+    AsyncSummaryQueue,
+    mulligan_summary_request,
+    post_game_summary_request,
+)
 from .analysis import (
     ContextAssembler,
     analyze_with_dag,
@@ -16,6 +21,16 @@ from .ranking import (
     RiskEvaluator,
     anchors_from_risk_evaluation,
     default_risk_evaluator,
+)
+from .learned_router import (
+    CascadeRouteDecision,
+    CascadeRouterConfig,
+    LearnedCascadeFit,
+    LearnedCascadeRouter,
+    PairedRouterTelemetry,
+    QualityUpgradeRatePoint,
+    StaticCascadeFallback,
+    quality_upgrade_rate_curve,
 )
 from .router import (
     AsyncDAG,
@@ -34,6 +49,9 @@ from .router import (
 
 __all__ = [
     "AsyncDAG",
+    "AsyncSummaryQueue",
+    "CascadeRouteDecision",
+    "CascadeRouterConfig",
     "CandidateLine",
     "CardCoverage",
     "ContextAssembler",
@@ -42,6 +60,10 @@ __all__ = [
     "LLMEndpoint",
     "LLMRequest",
     "LLMRouter",
+    "LearnedCascadeFit",
+    "LearnedCascadeRouter",
+    "PairedRouterTelemetry",
+    "QualityUpgradeRatePoint",
     "RoutingTier",
     "ThreeTierRouter",
     "TierRouter",
@@ -56,6 +78,7 @@ __all__ = [
     "RouteDecision",
     "RouteTier",
     "SolverAnchor",
+    "StaticCascadeFallback",
     "analyze_with_dag",
     "anchors_from_risk_evaluation",
     "default_risk_evaluator",
@@ -63,6 +86,9 @@ __all__ = [
     "gate3_json_schema",
     "gate_and_rerank",
     "gated_analysis",
+    "mulligan_summary_request",
+    "post_game_summary_request",
+    "quality_upgrade_rate_curve",
     "review_after_game_over",
     "review_game_over",
     "schedule_game_over_review",
