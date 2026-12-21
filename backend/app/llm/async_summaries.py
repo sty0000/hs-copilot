@@ -15,11 +15,27 @@ class AsyncSummaryQueue:
 
     worker: SummaryWorker
     timeout: float = 15.0
+    max_tasks: int = 100
     _tasks: dict[str, asyncio.Task[dict[str, Any]]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.timeout <= 0:
             raise ValueError("timeout must be positive")
+        if (
+            isinstance(self.max_tasks, bool)
+            or not isinstance(self.max_tasks, int)
+            or self.max_tasks < 1
+        ):
+            raise ValueError("max_tasks must be a positive integer")
+
+    def _evict_completed_tasks(self) -> None:
+        while len(self._tasks) >= self.max_tasks:
+            completed_id = next(
+                (key for key, task in self._tasks.items() if task.done()), None
+            )
+            if completed_id is None:
+                raise RuntimeError("summary queue is full with pending tasks")
+            del self._tasks[completed_id]
 
     def submit(self, request_id: str, prompt: str) -> asyncio.Task[dict[str, Any]]:
         if not isinstance(request_id, str) or not request_id.strip():
@@ -29,6 +45,7 @@ class AsyncSummaryQueue:
         existing = self._tasks.get(request_id)
         if existing is not None:
             return existing
+        self._evict_completed_tasks()
         task = asyncio.create_task(self._run(prompt))
         self._tasks[request_id] = task
         return task

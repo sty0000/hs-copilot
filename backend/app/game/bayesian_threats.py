@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from types import MappingProxyType
 from typing import Mapping, Sequence
 
 from app.core.contracts import CoverageAudit, DeckPosterior, ThreatEstimate
@@ -17,13 +18,15 @@ class ThreatProfile:
     def __post_init__(self) -> None:
         if not isinstance(self.archetype, str) or not self.archetype.strip():
             raise ValueError("archetype must be a non-empty string")
-        for name, probability in self.threats.items():
+        copied_threats = dict(self.threats)
+        for name, probability in copied_threats.items():
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("threat names must be non-empty strings")
             if isinstance(probability, bool) or not isinstance(probability, (int, float)):
                 raise TypeError("threat probabilities must be numbers")
             if not math.isfinite(float(probability)) or not 0.0 <= probability <= 1.0:
                 raise ValueError("threat probabilities must be finite values in [0, 1]")
+        object.__setattr__(self, "threats", MappingProxyType(copied_threats))
 
 
 @dataclass(frozen=True, slots=True)

@@ -29,6 +29,15 @@ def test_unknown_observation_has_finite_smoothed_posterior():
     assert result.probabilities == pytest.approx({"one": 0.5, "two": 0.5})
 
 
+def test_threat_profile_copies_input_and_rejects_external_mutation():
+    threats = {"clear": 0.8}
+    profile = ThreatProfile("control", threats)
+    threats["clear"] = 0.1
+    assert profile.threats["clear"] == 0.8
+    with pytest.raises(TypeError):
+        profile.threats["clear"] = 0.1
+
+
 def test_threat_matrix_marginalizes_and_formats_at_most_three_alerts():
     posterior = DeckPosterior({"control": 0.75, "aggro": 0.25}, observation_count=2)
     matrix = build_threat_matrix(

@@ -74,6 +74,51 @@ def test_queue_exposes_pending_timeout_empty_and_unavailable_boundaries():
     assert unavailable == {"status": "unavailable", "summary": None}
 
 
+def test_queue_evicts_only_completed_tasks_and_rejects_when_full_of_pending():
+    async def slow(prompt: str) -> str:
+        await asyncio.sleep(0.01)
+        return prompt
+
+    async def run():
+        queue = AsyncSummaryQueue(slow, timeout=1.0, max_tasks=2)
+        first = queue.submit("first", "one")
+        second = queue.submit("second", "two")
+        with pytest.raises(RuntimeError, match="full with pending"):
+            queue.submit("third", "three")
+        assert queue.get_status("first")["status"] == "pending"
+        await asyncio.gather(first, second)
+        third = queue.submit("third", "three")
+        assert queue.get_status("first")["status"] == "missing"
+        assert queue.get_status("second")["status"] == "ready"
+        assert len(queue._tasks) == 2
+        return third
+
+    asyncio.run(run())
+
+
+def test_queue_concurrent_submissions_respect_capacity_without_losing_pending_tasks():
+    async def slow(prompt: str) -> str:
+        await asyncio.sleep(0.01)
+        return prompt
+
+    async def submit(queue: AsyncSummaryQueue, index: int):
+        return queue.submit(str(index), str(index))
+
+    async def run():
+        queue = AsyncSummaryQueue(slow, timeout=1.0, max_tasks=3)
+        results = await asyncio.gather(*(submit(queue, index) for index in range(8)), return_exceptions=True)
+        accepted = [task for task in results if isinstance(task, asyncio.Task)]
+        errors = [result for result in results if isinstance(result, BaseException)]
+        assert len(accepted) == 3
+        assert len(errors) == 5 and all(isinstance(error, RuntimeError) for error in errors)
+        assert all(queue.get_status(str(index))["status"] == "pending" for index in range(3))
+        await asyncio.gather(*accepted)
+        return queue
+
+    queue = asyncio.run(run())
+    assert len(queue._tasks) == 3
+
+
 def test_async_summary_api_returns_pending_and_never_enters_gated_path():
     worker_calls = []
 
