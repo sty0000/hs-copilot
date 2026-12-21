@@ -94,6 +94,27 @@ def test_deaths_and_chained_trigger_resolve_only_once_after_outer_end():
     assert delta == {"deaths": {"predicted": [6, 7], "actual": [6]}}
 
 
+def test_play_requires_observed_actor_and_valid_pre_state_target():
+    spell = opening() + entity(8, "CS2_029", kind="SPELL", zone="HAND", COST=4)
+    spell += block("PLAY", 8, 0, change(8, "ZONE", "GRAVEYARD"), change(2, "RESOURCES_USED", 5))
+    report = result(spell)
+    assert report["skipped_out_of_scope"] == {"unsupported_target": 1}
+
+    unknown_target = opening() + entity(8, "CS2_029", kind="SPELL", zone="HAND", COST=4)
+    unknown_target += block("PLAY", 8, 999, change(8, "ZONE", "GRAVEYARD"), change(2, "RESOURCES_USED", 5))
+    assert result(unknown_target)["skipped_out_of_scope"] == {"unsupported_target": 1}
+
+
+def test_play_requires_card_to_leave_hand_and_minion_to_enter_play():
+    spell = opening() + entity(8, "CS2_029", kind="SPELL", zone="HAND", COST=4)
+    spell += block("PLAY", 8, 5, change(2, "RESOURCES_USED", 5))
+    assert result(spell)["skipped_out_of_scope"] == {"incomplete_state": 1}
+
+    minion = opening() + entity(8, "MINION", zone="HAND", ATK=2, HEALTH=2, COST=2)
+    minion += block("PLAY", 8, 0, change(8, "ZONE", "GRAVEYARD"), change(2, "RESOURCES_USED", 2))
+    assert result(minion)["skipped_out_of_scope"] == {"incomplete_state": 1}
+
+
 def test_opponent_play_lookahead_only_recovers_block_local_card():
     lines = opening() + entity(8, "", 2, "SPELL", "HAND", COST=4)
     lines += block("PLAY", 8, 4, record("SHOW_ENTITY - Updating Entity=8 CardID=CS2_029"),
