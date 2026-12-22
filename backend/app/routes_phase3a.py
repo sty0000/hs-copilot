@@ -34,6 +34,17 @@ from app.logs import LogModeAdapter
 
 def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter) -> dict[str, Any]:
     state = adapter.state
+    own_played = list(getattr(state, "own_played_cards", state.played_cards))
+    own_drawn = list(getattr(state, "own_drawn_cards", []))
+    opponent_played = list(getattr(state, "opponent_played_cards", []))
+    loaded_deck = [card_id for card_id in mode_adapter.state.decks.card_ids if card_id]
+    known_remaining = None
+    if loaded_deck:
+        removed_counts = _count_card_ids([*own_played, *own_drawn])
+        known_remaining = max(
+            0,
+            sum(max(0, loaded_deck.count(card_id) - removed_counts.get(card_id, 0)) for card_id in set(loaded_deck)),
+        )
     return {
         "turn": state.turn, "mana": state.mana, "hero_health": state.hero_health,
         "opponent_health": state.opponent_health, "deck_size": state.deck_size,
@@ -48,8 +59,27 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
         "hand": [card.card_id for card in state.hand],
         "board": [card.card_id for card in state.board],
         "opponent_board": [card.card_id for card in state.opponent_board],
-        "played_cards": list(state.played_cards), "completed_steps": adapter.completed_steps[-20:],
+        "played_cards": own_played, "completed_steps": adapter.completed_steps[-20:],
+        "live_tracker": {
+            "deck_size": state.deck_size,
+            "own_played_count": len(own_played),
+            "own_played_counts": _count_card_ids(own_played),
+            "known_remaining_in_loaded_deck": known_remaining,
+            "opponent_played_count": len(opponent_played),
+            "opponent_played_counts": _count_card_ids(opponent_played),
+            "threat_alerts": [],
+            "candidate_coverage": None,
+            "gate3": {"status": "not_run", "reranked": False},
+        },
     }
+
+
+def _count_card_ids(card_ids: list[str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for card_id in card_ids:
+        if card_id and card_id.lower() != "unknown":
+            counts[card_id] = counts.get(card_id, 0) + 1
+    return counts
 
 
 def retrieve_kb_context(store: KnowledgeStore, state: GameState) -> tuple[str, ...]:

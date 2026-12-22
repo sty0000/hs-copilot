@@ -1,4 +1,5 @@
 import React from 'react'
+import fs from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { GATED_MODE, GateSummary, requestOverlayAnalysis } from '../src/main'
@@ -21,6 +22,16 @@ function serve(data, ok = true) {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('Overlay gated analysis', () => {
+  it('renders only public tracker counts and the Gate 3 status', () => {
+    const source = fs.readFileSync(new URL('../src/main.tsx', import.meta.url), 'utf8')
+    expect(source).toContain('aria-label="对局追踪"')
+    expect(source).toContain('tracker.own_played_count')
+    expect(source).toContain('tracker.opponent_played_count')
+    expect(source).toContain('tracker.gate3?.reranked')
+    expect(source).not.toContain('tracker.opponent_hand')
+    expect(source).not.toContain('tracker.opponent_deck')
+  })
+
   it('posts only the snapshot and options, promotes the actual choice and preserves CVaR and risk', async () => {
     const fetch = serve(response)
     const result = await requestOverlayAnalysis(GATED_MODE, state, true)

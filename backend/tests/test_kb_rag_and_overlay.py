@@ -51,6 +51,40 @@ def overlay(store):
         yield client, router, adapter, mode
 
 
+def test_state_snapshot_live_tracker_exposes_counts_without_opponent_hidden_zones():
+    adapter, mode = StreamingStateAdapter(), LogModeAdapter()
+    adapter.apply({"type": "PLAY_CARD", "card_id": "OWN_A", "player": "me"})
+    adapter.apply({"type": "PLAY_CARD", "card_id": "OWN_A", "player": "me"})
+    adapter.apply({"type": "PLAY_CARD", "card_id": "OWN_B", "player": "me"})
+    adapter.apply({"type": "PLAY_CARD", "card_id": "OPP_A", "player": "opponent"})
+    adapter.apply({"type": "DRAW", "card_id": "OWN_C", "player": "me"})
+    adapter.state.deck_size = 17
+    mode.state.decks.card_ids = ["OWN_A", "OWN_A", "OWN_B", "OWN_C", "OWN_D"]
+
+    snapshot = state_snapshot(adapter, mode)
+
+    tracker = snapshot["live_tracker"]
+    assert tracker["deck_size"] == 17
+    assert tracker["own_played_count"] == 3
+    assert tracker["own_played_counts"] == {"OWN_A": 2, "OWN_B": 1}
+    assert tracker["known_remaining_in_loaded_deck"] == 1
+    assert tracker["opponent_played_count"] == 1
+    assert tracker["opponent_played_counts"] == {"OPP_A": 1}
+    assert tracker["gate3"] == {"status": "not_run", "reranked": False}
+    assert "hand" not in tracker and "deck" not in tracker
+    assert not any("opponent_hand" in key or "opponent_deck" in key for key in tracker)
+
+
+def test_state_snapshot_counts_duplicate_known_draws_after_one_copy_is_played():
+    adapter, mode = StreamingStateAdapter(), LogModeAdapter()
+    mode.state.decks.card_ids = ["A", "A", "B"]
+    adapter.apply({"type": "DRAW", "card_id": "A", "player": "me"})
+    adapter.apply({"type": "DRAW", "card_id": "A", "player": "me"})
+    adapter.apply({"type": "PLAY_CARD", "card_id": "A", "player": "me"})
+
+    assert state_snapshot(adapter, mode)["live_tracker"]["known_remaining_in_loaded_deck"] == 1
+
+
 def test_only_explicit_sync_imports_verified_tier1_decks_and_arena_scores(tmp_path, store):
     decks, tiers = tmp_path / "report.json", tmp_path / "arena.json"
     source = JsonDeckKnowledgeSource(decks, tiers)
