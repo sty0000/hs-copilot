@@ -13,6 +13,20 @@ def test_streaming_state_adapter_marks_steps():
     assert "play:CS2_001" in adapter.completed_steps
 
 
+def test_streaming_state_adapter_separates_public_plays_and_removes_one_own_copy():
+    adapter = StreamingStateAdapter()
+    adapter.state.hand = [Card("A", "己方 A"), Card("A", "己方 A")]
+    adapter.apply({"type": "PLAY_CARD", "card_id": "A", "player": "opponent"})
+    assert [card.card_id for card in adapter.state.hand] == ["A", "A"]
+    assert adapter.state.opponent_played_cards == ["A"]
+
+    adapter.state.own_drawn_cards = ["A", "A"]
+    adapter.apply({"type": "PLAY_CARD", "card_id": "A", "player": "me"})
+    assert [card.card_id for card in adapter.state.hand] == ["A"]
+    assert adapter.state.own_drawn_cards == ["A"]
+    assert adapter.state.own_played_cards == ["A"]
+
+
 def test_planner_returns_diverse_routes_quickly():
     state = GameState(mana=3, hand=[Card("a", "直伤", 1, effects={"direct_damage"}), Card("b", "随从", 2, 2, 2)])
     routes = plan_routes(state)

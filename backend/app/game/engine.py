@@ -110,6 +110,9 @@ class GameState:
     game_mode: str = "unknown"
     ranked_deck_id: str | None = None
     played_cards: list[str] = field(default_factory=list)
+    own_played_cards: list[str] = field(default_factory=list)
+    opponent_played_cards: list[str] = field(default_factory=list)
+    own_drawn_cards: list[str] = field(default_factory=list)
     deck: list[Card] = field(default_factory=list)
     hero_power_cost: int = 2
     hero_power_damage: int = 0
@@ -145,7 +148,10 @@ class GameState:
 
         return replace(self, hand=clone_cards(self.hand), board=clone_cards(self.board),
                        opponent_board=clone_cards(self.opponent_board), deck=clone_cards(self.deck),
-                       secrets=list(self.secrets), played_cards=list(self.played_cards))
+                       secrets=list(self.secrets), played_cards=list(self.played_cards),
+                       own_played_cards=list(self.own_played_cards),
+                       opponent_played_cards=list(self.opponent_played_cards),
+                       own_drawn_cards=list(self.own_drawn_cards))
 
 
 @dataclass(slots=True)
@@ -302,6 +308,20 @@ def _number_before_damage(text: str) -> int:
     return int(match.group(1)) if match else 0
 
 
+def _remove_one_value(items: list[str], value: str) -> None:
+    try:
+        items.remove(value)
+    except ValueError:
+        pass
+
+
+def _remove_one_card(cards: list[Card], card_id: str) -> None:
+    for index, card in enumerate(cards):
+        if card.card_id == card_id:
+            cards.pop(index)
+            return
+
+
 class StreamingStateAdapter:
     """把 hslog Power.log、结构化事件与简化回放收敛为 GameState。"""
 
@@ -313,6 +333,7 @@ class StreamingStateAdapter:
         self._hslog_parser: Any = None
         self._entity_cards: dict[int, str] = {}
         self._entity_controllers: dict[int, int] = {}
+        self._entity_zones: dict[int, str] = {}
         self._player_entities: dict[int, int] = {}
         self._my_player_id: int | None = None
         self._processed_packets: set[tuple[int, int]] = set()
@@ -335,13 +356,24 @@ class StreamingStateAdapter:
             self.state.current_player = str(event.get("player", "me"))
         elif kind in {"PLAY_CARD", "CARD_PLAYED"}:
             card_id = str(event.get("card_id", event.get("cardId", "")))
+            card_owner = event.get("player")
+            is_own_play = card_owner in {None, "me", "self", 1, "1"}
+            if card_id:
+                (self.state.own_played_cards if is_own_play else self.state.opponent_played_cards).append(card_id)
+                self.state.played_cards.append(card_id)
             self.completed_steps.append(f"play:{card_id}")
-            self.state.played_cards.append(card_id)
-            self.state.hand = [card for card in self.state.hand if card.card_id != card_id]
+            if is_own_play:
+                _remove_one_card(self.state.hand, card_id)
+                _remove_one_value(self.state.own_drawn_cards, card_id)
         elif kind in {"ATTACK", "ATTACKED"}:
             self.completed_steps.append(f"attack:{event.get('attacker', '')}")
         elif kind in {"DRAW", "CARD_DRAWN"}:
-            self.state.deck_size = max(0, self.state.deck_size - 1)
+            draw_player = event.get("player")
+            if draw_player in {None, "me", "self", 1, "1"}:
+                self.state.deck_size = max(0, self.state.deck_size - 1)
+                drawn_card = event.get("card_id", event.get("cardId"))
+                if drawn_card:
+                    self.state.own_drawn_cards.append(str(drawn_card))
         elif kind in {"DAMAGE", "HERO_DAMAGE"}:
             amount = int(event.get("amount", event.get("damage", 0)))
             player = event.get("player", "me")
@@ -386,6 +418,7 @@ class StreamingStateAdapter:
                     self.state = GameState(match_id=self.match_id, game_mode=self.state.game_mode)
                     self._entity_cards.clear()
                     self._entity_controllers.clear()
+                    self._entity_zones.clear()
                     self._my_player_id = None
                 self.state.match_id = self.match_id
                 self.state.game_over = False
@@ -401,30 +434,37 @@ class StreamingStateAdapter:
                 if "PLAY" in block_type and packet.entity is not None:
                     card_id = self._entity_cards.get(int(packet.entity), "")
                     if card_id:
-                        self._apply_event({"type": "PLAY_CARD", "card_id": card_id})
+                        controller = self._entity_controllers.get(int(packet.entity))
+                        player = "me" if self._my_player_id is None or controller == self._my_player_id else "opponent"
+                        self._apply_event({"type": "PLAY_CARD", "card_id": card_id, "player": player})
                 elif "ATTACK" in block_type:
                     self.completed_steps.append(f"attack:{packet.entity}")
 
     def _update_card_from_packet(self, packet: Any) -> None:
         entity_id = int(packet.entity)
         card_id = self._entity_cards.get(entity_id, "")
+        controller = self._entity_controllers.get(entity_id)
+        own = controller == self._my_player_id if self._my_player_id is not None else True
         for tag in getattr(packet, "tags", []):
             name = str(tag.tag).upper()
             if name == "CONTROLLER":
                 self._entity_controllers[entity_id] = int(tag.value)
-            elif name == "ZONE" and str(tag.value).upper().endswith("HAND") and card_id:
-                self.state.hand = [card for card in self.state.hand if card.card_id != card_id]
-                self.state.hand.append(Card(card_id, card_id))
-            elif name == "ZONE" and str(tag.value).upper().endswith("DECK"):
-                controller = self._entity_controllers.get(entity_id)
-                own = controller == self._my_player_id if self._my_player_id is not None else True
-                if own:
+                own = self._my_player_id is None or int(tag.value) == self._my_player_id
+            elif name == "ZONE":
+                next_zone = str(tag.value).upper()
+                previous_zone = self._entity_zones.get(entity_id, "")
+                self._entity_zones[entity_id] = next_zone
+                if next_zone.endswith("HAND") and card_id and own:
+                    _remove_one_card(self.state.hand, card_id)
+                    self.state.hand.append(Card(card_id, card_id))
+                    if previous_zone.endswith("DECK"):
+                        self.state.own_drawn_cards.append(card_id)
+                elif next_zone.endswith("DECK") and own:
                     self.state.deck_size = min(self.state.deck_size, 30)
-            elif "ZONE" in name:
-                zone = str(tag.value).upper()
-                target = self._find_card(entity_id)
-                if target and zone.endswith("PLAY"):
-                    target.can_attack = "Charge" in target.tags
+                elif next_zone.endswith("PLAY"):
+                    target = self._find_card(entity_id)
+                    if target:
+                        target.can_attack = "Charge" in target.tags
             elif name in {"ATK", "HEALTH"}:
                 target = self._find_card(entity_id)
                 if target:
@@ -469,16 +509,21 @@ class StreamingStateAdapter:
             card_id = self._entity_cards.get(entity_id)
             if not card_id:
                 return
+            previous_zone = self._entity_zones.get(entity_id, "")
+            next_zone = value.upper()
+            self._entity_zones[entity_id] = next_zone
             card = next((item for item in (*self.state.hand, *self.state.board, *self.state.opponent_board) if item.card_id == card_id), None)
-            target = "HAND" if value.upper().endswith("HAND") else ("BOARD" if value.upper().endswith("PLAY") else "OTHER")
+            target = "HAND" if next_zone.endswith("HAND") else ("BOARD" if next_zone.endswith("PLAY") else "OTHER")
             if card:
-                self.state.hand = [item for item in self.state.hand if item.card_id != card_id]
-                self.state.board = [item for item in self.state.board if item.card_id != card_id]
-                self.state.opponent_board = [item for item in self.state.opponent_board if item.card_id != card_id]
+                _remove_one_card(self.state.hand, card_id)
+                _remove_one_card(self.state.board, card_id)
+                _remove_one_card(self.state.opponent_board, card_id)
             else:
                 card = Card(card_id, card_id)
             if target == "HAND" and own:
                 self.state.hand.append(card)
+                if previous_zone.endswith("DECK"):
+                    self.state.own_drawn_cards.append(card_id)
             elif target == "BOARD":
                 (self.state.board if own else self.state.opponent_board).append(card)
         elif tag in {"ATK", "HEALTH"}:
@@ -515,6 +560,7 @@ class StreamingStateAdapter:
         self._hslog_parser = None
         self._entity_cards.clear()
         self._entity_controllers.clear()
+        self._entity_zones.clear()
         self._player_entities.clear()
         self._my_player_id = None
         self._processed_packets.clear()
