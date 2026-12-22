@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from app.game import Action, Card, GameState, Route
+from app.game import Action, Card, CardCoverage, GameState, Route, card_from_json
 from app.game.bayesian_threats import ThreatProfile, build_threat_matrix
 from app.core.contracts import DeckPosterior
 from app.game.risk_eval import LinearValue, evaluate_risk
@@ -91,6 +91,24 @@ async def test_gate2_decisive_risk_gap_chooses_highest_risk_anchor_without_llm()
     assert result["gate"] == "gate2"
     assert result["chosen_line_id"] == 1
     assert not router.requests
+
+
+@pytest.mark.asyncio
+async def test_gate2_proxy_single_candidate_flows_to_gate3():
+    proxy = card_from_json({
+        "card_id": "MODERN_MINION", "name": "Unmodeled Minion", "cost": 1,
+        "attack": 2, "health": 2, "type": "MINION", "text": "Unmodeled effect.",
+    })
+    router = FakeRouter(text='{"choice_id":0,"play_around":false,"reason":"proxy route"}')
+    result = await gate_and_rerank(
+        GameState(mana=1, hand=[proxy]),
+        [Route("节奏施压", [Action("play", card_id=proxy.card_id, description="play proxy")], 1.0)],
+        router, "fake", risk_by_line={0: anchors()[0]},
+    )
+    assert result["gate"] == "gate3"
+    assert router.requests
+    payload = json.loads(router.requests[0][0].prompt.split("Candidates:", 1)[1])
+    assert payload[0]["solver_anchors"]["card_coverage"] == CardCoverage.PARTIAL_PROXY.value
 
 
 @pytest.mark.asyncio
