@@ -20,6 +20,7 @@ from app.llm import (
     AsyncSummaryQueue,
     ContextAssembler,
     LLMEndpoint,
+    LLMRequest,
     LLMRouter,
     SolverAnchor,
     analyze_with_dag,
@@ -109,10 +110,16 @@ def add_phase3a_routes(
     router: LLMRouter,
     summary_queue: AsyncSummaryQueue | None = None,
 ) -> None:
-    async def unavailable_summary_worker(_prompt: str) -> str:
-        raise RuntimeError("long-text summary worker is not configured")
+    async def summary_worker(prompt: str) -> str:
+        db = get_store()
+        endpoint_name = db.llm_bindings().get("local_endpoint") or "local-mock"
+        endpoint = router.endpoints.get(endpoint_name)
+        if endpoint is None or not endpoint.enabled or not endpoint.base_url.startswith("mock://"):
+            raise RuntimeError("local summary endpoint is unavailable")
+        response = await router.complete(LLMRequest(prompt, enable_thinking=False, max_tokens=512), endpoint_name)
+        return str(response.get("text", ""))
 
-    summaries = summary_queue or AsyncSummaryQueue(unavailable_summary_worker)
+    summaries = summary_queue or AsyncSummaryQueue(summary_worker)
 
     class OverrideRequest(BaseModel):
         title: str = ""
@@ -352,6 +359,39 @@ def add_phase3a_routes(
                     # A stale or unavailable optional KB must not block engine candidates.
                     return ()
 
+            def public_card(card: Card) -> dict[str, Any]:
+                return {
+                    "name": card.name, "cost": card.cost, "attack": card.attack,
+                    "health": card.health, "tags": sorted(card.tags),
+                }
+
+            scene_summary = {
+                "turn": state.turn,
+                "mana": state.mana,
+                "hero_health": state.hero_health,
+                "hero_armor": state.hero_armor,
+                "opponent_health": state.opponent_health,
+                "opponent_armor": state.opponent_armor,
+                "hand_count": len(state.hand),
+                "deck_remaining": state.deck_size,
+                "board": [public_card(card) for card in state.board],
+                "opponent_board": [public_card(card) for card in state.opponent_board],
+            }
+            unknown_ids = {
+                card.card_id for card in (*state.hand, *state.board, *state.opponent_board)
+                if card.coverage.value != "exact"
+                and card.card_id.strip().upper() not in {"", "UNKNOWN", "?", "UNKNOWN_CARD"}
+            }
+            try:
+                card_rows = db.get_public_cards_by_ids(unknown_ids)
+                unknown_card_texts = {
+                    card_id: " | ".join(str(card_rows[card_id].get(key) or "") for key in ("name", "text", "cost", "card_type", "attack", "health")).strip(" |")
+                    for card_id in sorted(unknown_ids)
+                    if card_id in card_rows
+                }
+            except (sqlite3.Error, ValueError, TypeError, AttributeError):
+                unknown_card_texts = {}
+
             endpoint = str(request.get("endpoint") or bindings.get("local_endpoint") or "llama-local")
             routes = plan_routes(state, str(request.get("strategy", "节奏")), max_routes=top_k)
             if risk_by_line is None:
@@ -378,6 +418,8 @@ def add_phase3a_routes(
                 threat_matrix=threat_matrix,
                 threat_weights_by_line=threat_weights_by_line,
                 kb_context=context if use_kb else (),
+                unknown_card_texts=unknown_card_texts,
+                scene_summary=scene_summary,
             )
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

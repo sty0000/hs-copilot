@@ -61,6 +61,45 @@ def contested_payload(*, tier3: bool = False) -> dict:
     }
 
 
+def test_gated_api_injects_public_card_text_and_safe_scene_summary(client, monkeypatch):
+    test_client, router = client
+    from app import main
+
+    main.store.import_cards([{"id": "public-unknown", "name": "Known Name", "text": "Deal 3 damage.", "cost": 1}])
+    completion = FakeCompletion()
+    monkeypatch.setattr(router, "complete", completion)
+    state = contested_payload()
+    state["hand"][0].update({"card_id": "public-unknown", "coverage": "opaque"})
+    state["opponent_hand"] = [{"card_id": "SECRET_OPPONENT_HAND", "name": "secret hand"}]
+    state["opponent_deck"] = [{"card_id": "SECRET_OPPONENT_DECK"}]
+    state["deck"] = [{"card_id": "SECRET_OWN_DECK"}]
+    response = test_client.post(
+        "/api/llm/analysis/gated", json={"state": state, "endpoint": "fake"}
+    )
+    assert response.status_code == 200
+    prompt = completion.requests[0][0].prompt
+    assert "Deal 3 damage." in prompt
+    assert '"hand_count":3' in prompt
+    assert "SECRET_OPPONENT_HAND" not in prompt
+    assert "SECRET_OPPONENT_DECK" not in prompt
+    assert "SECRET_OWN_DECK" not in prompt
+    assert '"opponent_board"' in prompt
+
+
+def test_gated_api_missing_public_card_is_safe(client, monkeypatch):
+    test_client, router = client
+    completion = FakeCompletion()
+    monkeypatch.setattr(router, "complete", completion)
+    state = contested_payload()
+    state["hand"][0].update({"card_id": "not-in-store", "coverage": "partial_proxy"})
+    response = test_client.post(
+        "/api/llm/analysis/gated", json={"state": state, "endpoint": "fake"}
+    )
+    assert response.status_code == 200
+    assert response.json()["gate"] == "gate3"
+    assert "not-in-store" not in completion.requests[0][0].prompt
+
+
 def test_gated_api_gate1_returns_lethal_actions_without_llm(client, monkeypatch):
     test_client, router = client
     completion = FakeCompletion()
