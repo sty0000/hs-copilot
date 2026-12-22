@@ -154,6 +154,52 @@ def test_same_card_copies_have_distinct_targets_and_order():
     assert set(result(lines)["divergences"][0]["fields"]) == {"actor.board", "opponent.board", "actor.mana"}
 
 
+def test_play_ignores_static_enchantment_on_unrelated_minion():
+    minion = opening() + entity(6, "BOARD", ATK=1, HEALTH=3, ZONE_POSITION=1)
+    minion += entity(7, "BUFF", kind="ENCHANTMENT", ATTACHED=6)
+    minion += entity(8, "MINION", zone="HAND", ATK=2, HEALTH=2, COST=2)
+    minion += [record("selectedOption=1 selectedSubOption=-1 selectedTarget=0 selectedPosition=1", "SendOption")]
+    minion += block("PLAY", 8, 0, change(2, "RESOURCES_USED", 3),
+                    change(8, "ZONE", "PLAY"), change(8, "ZONE_POSITION", 1),
+                    change(6, "ZONE_POSITION", 2))
+    assert result(minion)["matched"] == 1
+
+    spell = opening() + entity(6, "BOARD", ATK=1, HEALTH=3, ZONE_POSITION=1)
+    spell += entity(7, "BUFF", kind="ENCHANTMENT", ATTACHED=6)
+    spell += entity(8, "CS2_029", kind="SPELL", zone="HAND", COST=4)
+    spell += entity(9, "ENEMY", 2, ATK=1, HEALTH=3, ZONE_POSITION=1)
+    spell += block("PLAY", 8, 9, change(2, "RESOURCES_USED", 5),
+                   change(9, "DAMAGE", 6), change(9, "ZONE", "GRAVEYARD"),
+                   change(8, "ZONE", "GRAVEYARD"))
+    assert result(spell)["matched"] == 1
+
+
+@pytest.mark.parametrize("attached", [8, 9, 0])
+def test_play_fails_closed_for_enchantment_attached_to_participants(attached):
+    lines = opening() + entity(8, "CS2_029", kind="SPELL", zone="HAND", COST=4)
+    lines += entity(9, "ENEMY", 2, ATK=1, HEALTH=3, ZONE_POSITION=1)
+    lines += entity(10, "BUFF", kind="ENCHANTMENT", ATTACHED=attached)
+    lines += block("PLAY", 8, 9, change(2, "RESOURCES_USED", 4),
+                   change(9, "DAMAGE", 6), change(8, "ZONE", "GRAVEYARD"))
+    assert result(lines)["skipped_out_of_scope"] == {"aura_or_enchantment": 1}
+
+
+def test_play_fails_closed_for_aura_and_aoe_hit_enchantment():
+    aura = opening() + entity(8, "CS2_029", kind="SPELL", zone="HAND", COST=4)
+    aura += entity(9, "ENEMY", 2, ATK=1, HEALTH=3, ZONE_POSITION=1)
+    aura += entity(10, "AURA", kind="ENCHANTMENT", ATTACHED=7, AURA=1)
+    aura += block("PLAY", 8, 9, change(2, "RESOURCES_USED", 4),
+                  change(9, "DAMAGE", 6), change(8, "ZONE", "GRAVEYARD"))
+    assert result(aura)["skipped_out_of_scope"] == {"aura_or_enchantment": 1}
+
+    aoe = opening() + entity(8, "CS2_093", kind="SPELL", zone="HAND", COST=3)
+    aoe += entity(9, "ENEMY", 2, ATK=1, HEALTH=3, ZONE_POSITION=1)
+    aoe += entity(10, "BUFF", kind="ENCHANTMENT", ATTACHED=9)
+    aoe += block("PLAY", 8, 0, change(2, "RESOURCES_USED", 3),
+                 change(9, "DAMAGE", 2), change(8, "ZONE", "GRAVEYARD"))
+    assert result(aoe)["skipped_out_of_scope"] == {"aura_or_enchantment": 1}
+
+
 @pytest.mark.parametrize(("kind", "values", "reason"), [
     ("SPELL", {"SECRET": 1}, "secret"), ("WEAPON", {}, "weapon"), ("LOCATION", {}, "location"),
     ("MINION", {"TITAN": 1}, "titan"), ("MINION", {"STARSHIP": 1}, "starship"),

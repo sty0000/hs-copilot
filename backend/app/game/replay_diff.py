@@ -424,6 +424,11 @@ def _scope(cp, me, other):
         return Reason.MISSING
     actor = cp.pre.entities.get(cp.source)
     combat = cp.kind == "ATTACK"
+    participants = {0, cp.source, cp.target}
+    if cp.kind == "TURN":
+        participants = {0}
+    elif cp.kind == "PLAY" and actor and actor.card_id in SPELLS and "aoe" in SPELLS[actor.card_id][2]:
+        participants.update(unit.eid for unit in cp.pre.board(other))
     for owner in (me, other):
         for snap in (cp.pre, cp.post):
             hero = snap.hero(owner)
@@ -436,10 +441,9 @@ def _scope(cp, me, other):
                 ):
                     return Reason.WEAPON
                 continue
-            if (combat or cp.kind == "TURN") and entity.zone == Zone.PLAY and not entity.tag(T.AURA):
-                # Static attachments away from combat do not fire. New effects
+            if cp.kind in {"ATTACK", "PLAY", "TURN"} and entity.zone == Zone.PLAY and not entity.tag(T.AURA):
+                # Static attachments away from participants do not fire. New effects
                 # during resolution are gated separately by the exporter.
-                participants = (0,) if cp.kind == "TURN" else (0, cp.source, cp.target)
                 if entity.kind == CardType.ENCHANTMENT and entity.tag(T.ATTACHED) not in participants:
                     continue
             if reason := _mechanic(entity):
