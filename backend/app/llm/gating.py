@@ -140,7 +140,12 @@ async def gate_and_rerank(
     best_index, best_route, _, best_source = by_risk[0]
     alerts = threat_matrix.alerts() if threat_matrix else ()
 
-    if len(by_risk) == 1:
+    state_coverage = min(
+        (card.coverage for card in [*state.hand, *state.board, *state.opponent_board]),
+        key=lambda coverage: {CardCoverage.OPAQUE: 0, CardCoverage.PARTIAL_PROXY: 1, CardCoverage.EXACT: 2}[coverage],
+        default=CardCoverage.EXACT,
+    )
+    if len(by_risk) == 1 and state_coverage is CardCoverage.EXACT:
         return {
             "chosen_line_id": best_index,
             "reason": "Gate2: single engine candidate",
@@ -154,11 +159,6 @@ async def gate_and_rerank(
             "token_usage": None,
         }
 
-    state_coverage = min(
-        (card.coverage for card in [*state.hand, *state.board, *state.opponent_board]),
-        key=lambda coverage: {CardCoverage.OPAQUE: 0, CardCoverage.PARTIAL_PROXY: 1, CardCoverage.EXACT: 2}[coverage],
-        default=CardCoverage.EXACT,
-    )
     no_uncompiled = state_coverage is CardCoverage.EXACT and not any(
         risk.has_uncompiled_tier3_cards or uncompiled(route)
         for _, route, risk, _ in anchored

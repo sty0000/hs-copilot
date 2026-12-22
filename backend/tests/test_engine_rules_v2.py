@@ -46,6 +46,31 @@ def test_consecration_boar_and_recruit_have_two_legal_lethal_solutions():
     assert len(solution.all_solutions) >= 2
 
 
+def test_text_bearing_minion_is_playable_proxy_but_cannot_certify_lethal():
+    card = card_from_json({
+        "card_id": "MODERN_MINION", "name": "Unmodeled Minion", "cost": 2,
+        "attack": 3, "health": 2, "type": "MINION",
+        "text": "Battlecry: deal damage to a character.",
+    })
+    state = GameState(mana=2, opponent_health=3, hand=[card])
+
+    assert card.coverage is CardCoverage.PARTIAL_PROXY
+    assert any(action.kind == "play" and action.card_id == card.card_id for action in legal_actions(state))
+    assert not solve_lethal(state).feasible
+
+
+def test_text_bearing_minion_proxy_still_obeys_mana_and_board_capacity():
+    card = card_from_json({
+        "card_id": "MODERN_MINION", "name": "Unmodeled Minion", "cost": 2,
+        "attack": 3, "health": 2, "type": "MINION", "text": "Has a card effect.",
+    })
+    low_mana = GameState(mana=1, hand=[card])
+    full_board = GameState(mana=2, hand=[card], board=[Card(str(i), str(i)) for i in range(7)])
+
+    assert not any(action.kind == "play" and action.card_id == card.card_id for action in legal_actions(low_mana))
+    assert not any(action.kind == "play" and action.card_id == card.card_id for action in legal_actions(full_board))
+
+
 def test_known_whiteboard_minion_is_exact_and_does_not_preprune_lethal():
     recruit = card_from_json({"card_id": "CS2_101t", "name": "白银之手新兵", "cost": 1, "attack": 1, "health": 1, "type": "MINION"})
     assert recruit.coverage is CardCoverage.EXACT

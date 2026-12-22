@@ -226,6 +226,10 @@ def _card_coverage(data: dict[str, Any]) -> CardCoverage:
         return CardCoverage.OPAQUE
     card_type = str(data.get("card_type", data.get("type", ""))).upper()
     has_description = bool(data.get("text") or data.get("cardText"))
+    if card_type == "MINION" and has_description:
+        # Preserve the playable body, but do not treat text-bearing minions as
+        # exact when their complete effect semantics are not compiled here.
+        return CardCoverage.PARTIAL_PROXY
     if not has_description and card_type != "SPELL":
         # A known whiteboard minion (or another known non-spell with no rules
         # text) has no hidden effect to proxy. Treating it as partial coverage
