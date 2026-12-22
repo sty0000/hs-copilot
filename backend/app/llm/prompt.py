@@ -28,6 +28,7 @@ def render_gate3_prompt(
     candidates: Sequence[Mapping[str, Any]],
     *,
     unknown_card_texts: Mapping[str, str] | None = None,
+    scene_summary: Mapping[str, Any] | None = None,
     threat_alerts: Sequence[str] = (),
     max_chars: int = 4800,
 ) -> str:
@@ -65,10 +66,18 @@ def render_gate3_prompt(
             raise ValueError("threat alerts must contain non-empty strings")
         alerts.append(item.strip())
     alert_section = "\nThreat alerts:" + json.dumps(alerts, ensure_ascii=False, separators=(",", ":")) if alerts else ""
+    safe_scene_keys = (
+        "turn", "mana", "hero_health", "hero_armor", "opponent_health", "opponent_armor",
+        "hand_count", "deck_remaining", "board", "opponent_board",
+    )
+    scene = {key: scene_summary[key] for key in safe_scene_keys if scene_summary and key in scene_summary}
+    scene_section = "\nScene:" + json.dumps(scene, ensure_ascii=False, separators=(",", ":"), sort_keys=True) if scene else ""
     prompt = (
         "Gate3: choose one candidate by solver risk. Do not invent actions or alter numbers. "
-        "Return only JSON matching this schema: " + schema + "\nCandidates:" + payload + alert_section
+        "Return only JSON matching this schema: " + schema + "\nCandidates:" + payload + scene_section + alert_section
     )
+    if len(prompt) > max_chars and scene_section:
+        prompt = prompt.replace(scene_section, "")
     if len(prompt) > max_chars:
         raise ValueError("Gate3 prompt exceeds the configured real-time limit")
     return prompt

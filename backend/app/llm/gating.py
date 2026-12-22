@@ -63,6 +63,7 @@ async def gate_and_rerank(
     timeout: float = 5.5,
     kb_context: KBContext = (),
     unknown_card_texts: Mapping[str, str] | None = None,
+    scene_summary: Mapping[str, Any] | None = None,
     threat_matrix: ThreatMatrix | None = None,
     threat_weights_by_line: Mapping[int, Mapping[str, float]] | None = None,
 ) -> dict[str, Any]:
@@ -214,12 +215,10 @@ async def gate_and_rerank(
         )
         candidate["solver_anchors"]["risk_anchor_source"] = source
         candidates.append(candidate)
-    # Gate 3 receives only the live candidate set. Legacy strategy/RAG prose is
-    # intentionally not rendered here; unknown card text belongs to the route
-    # coverage contract and is injected by a future caller as structured data.
     prompt = render_gate3_prompt(
         candidates,
         unknown_card_texts=unknown_card_texts,
+        scene_summary=scene_summary,
         threat_alerts=alerts,
     )
     try:
@@ -303,6 +302,7 @@ async def gated_analysis(
     timeout: float = 5.5,
     kb_context: KBContext = (),
     unknown_card_texts: Mapping[str, str] | None = None,
+    scene_summary: Mapping[str, Any] | None = None,
     threat_matrix: ThreatMatrix | None = None,
     threat_weights_by_line: Mapping[int, Mapping[str, float]] | None = None,
 ) -> dict[str, Any]:
@@ -322,6 +322,7 @@ async def gated_analysis(
         timeout=timeout,
         kb_context=kb_context,
         unknown_card_texts=unknown_card_texts,
+        scene_summary=scene_summary,
         threat_matrix=threat_matrix,
         threat_weights_by_line=threat_weights_by_line,
     )

@@ -174,6 +174,23 @@ class KnowledgeStore:
             )
         self.connection.commit()
 
+    def get_public_cards_by_ids(self, card_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """Read compact public card-face fields for a batch of card IDs."""
+        ids = sorted({str(card_id).strip() for card_id in card_ids if str(card_id).strip()})
+        if not ids:
+            return {}
+        rows: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(ids), 900):
+            batch = ids[start:start + 900]
+            placeholders = ",".join("?" for _ in batch)
+            for row in self.connection.execute(
+                f"SELECT card_id, name, text, cost, card_type, attack, health "
+                f"FROM cards WHERE card_id IN ({placeholders}) ORDER BY card_id",
+                batch,
+            ):
+                rows[row["card_id"]] = dict(row)
+        return rows
+
     def search_cards(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
         bounded_limit = max(1, min(limit, 100))
         if not query.strip():
