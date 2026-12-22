@@ -62,7 +62,7 @@ SPELLS = {
 DRAW_MINION = "CS2_147"
 DRAW_ON_DEATH = {"EX1_012", "EX1_096"}
 DEATHRATTLES = DRAW_ON_DEATH | {"EX1_029"}
-BASE_TAGS = {*KEYWORDS, T.CARDTYPE, T.COST, T.ATK, T.HEALTH, T.CONTROLLER,
+BASE_TAGS = {*KEYWORDS, T.COMBO, T.CARDTYPE, T.COST, T.ATK, T.HEALTH, T.CONTROLLER,
              T.SECRET, T.TITAN, T.STARSHIP, T.STARSHIP_PIECE, T.AURA}
 # Unbound player references occur in reconnect logs. Never guess a player for
 # mana, fatigue, hero or turn changes. Count non-projected counters and
@@ -493,6 +493,8 @@ def _scope(cp, me, other):
     elif actor.card_id not in SPELLS:
         if actor.kind != CardType.MINION or actor.hp <= 0:
             return Reason.CARD
+        if actor.tag(T.COMBO):
+            return Reason.TRIGGER
         if actor.tag(T.BATTLECRY) and actor.card_id != DRAW_MINION:
             return Reason.TRIGGER
         if actor.tag(T.DEATHRATTLE) and actor.card_id not in DEATHRATTLES:
@@ -616,6 +618,10 @@ def _differences(cp, me, other):
         if predicted != actual:
             diffs[key] = {"predicted": predicted, "actual": actual}
 
+    def check_hero_hp(side, predicted, actual):
+        if not (predicted == 0 and actual < 0):
+            check(f"{side}.hp", predicted, actual)
+
     check("legal_action", legal, True)
     if cp.kind == "TURN":
         check("turn", after.turn, cp.post.turn)
@@ -635,7 +641,7 @@ def _differences(cp, me, other):
         ("actor", me, after.hero_health, after.board, after.mana),
         ("opponent", other, after.opponent_health, after.opponent_board, cp.pre.player(other).mana),
     ):
-        check(f"{side}.hp", hp, cp.post.hero(owner).hp)
+        check_hero_hp(side, hp, cp.post.hero(owner).hp)
         check(f"{side}.mana", mana, cp.post.player(owner).mana)
         prefix = "hero" if owner == me else "opponent"
         check(f"{side}.armor", getattr(after, prefix + "_armor"), cp.post.hero(owner).tag(T.ARMOR))

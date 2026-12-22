@@ -2,6 +2,7 @@
 import json
 
 import pytest
+from hearthstone.enums import GameTag as T
 from hslog.export import EntityTreeExporter
 
 from app.game.replay_diff import ShadowExporter, parse_powerlog, verify_powerlog, verify_replay
@@ -128,6 +129,19 @@ def test_opponent_play_lookahead_only_recovers_block_local_card():
     assert result(hidden)["skipped_out_of_scope"] == {"unrevealed_card": 1}
 
 
+def test_combo_minion_play_is_out_of_scope():
+    minion = opening() + entity(8, "", zone="HAND", ATK=2, HEALTH=2, COST=2)
+    minion += [record("selectedOption=1 selectedSubOption=-1 selectedTarget=0 selectedPosition=1", "SendOption")]
+    minion += block("PLAY", 8, 0,
+                    record("SHOW_ENTITY - Updating Entity=8 CardID=COMBO_MINION"),
+                    *tags(CARDTYPE="MINION", ATK=2, HEALTH=2, COST=2, CONTROLLER=1, COMBO=1),
+                    change(8, "ZONE", "PLAY"), change(8, "ZONE_POSITION", 1),
+                    change(2, "RESOURCES_USED", 3))
+    cp, = parse_powerlog(minion).checkpoints
+    assert cp.pre.entities[8].tag(T.COMBO) == 1
+    assert result(minion)["skipped_out_of_scope"] == {"unsupported_trigger": 1}
+
+
 def test_outcome_tape_draw_from_nested_battlecry_and_missing_reveal():
     lines = opening() + entity(8, "CS2_147", zone="HAND", ATK=2, HEALTH=4, COST=4, BATTLECRY=1)
     lines += entity(9, "", zone="DECK") + entity(10, "", zone="DECK")
@@ -233,6 +247,24 @@ def test_turn_tags_options_and_fatigue_have_separate_boundaries():
     report = result(lines)
     assert report["by_kind"] == {"TURN": 1, "FATIGUE": 2}
     assert report["skipped_out_of_scope"] == {"turn_transition": 1} and report["matched"] == 2
+
+
+def test_fatigue_lethal_overkill_matches_clamped_prediction():
+    lines = opening() + [change(5, "DAMAGE", 30)]
+    lines += block("FATIGUE", 3, 5, change(3, "FATIGUE", 1), change(5, "DAMAGE", 31))
+    report = result(lines)
+    assert report["matched"] == 1 and report["divergence_count"] == 0
+
+
+@pytest.mark.parametrize(("pre_damage", "post_damage", "predicted", "actual"), [
+    (24, 26, 5, 4), (29, 29, 0, 1),
+])
+def test_fatigue_nonlethal_hp_differences_still_diverge(pre_damage, post_damage, predicted, actual):
+    lines = opening() + [change(5, "DAMAGE", pre_damage)]
+    lines += block("FATIGUE", 3, 5, change(3, "FATIGUE", 1), change(5, "DAMAGE", post_damage))
+    report = result(lines)
+    assert report["divergence_count"] == 1
+    assert report["divergences"][0]["fields"]["actor.hp"] == {"predicted": predicted, "actual": actual}
 
 
 def test_truncated_block_does_not_count_and_next_game_is_independent():
