@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Activity, AlertTriangle, BrainCircuit, Check, Copy, Gauge, Library, PackageOpen, Plus, Radio, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Swords, Trash2, Upload } from 'lucide-react'
 import { motion } from 'framer-motion'
-import { canAnalyze, LogHealth } from './logHealth'
+import { TrackerPanel, type PublicTracker } from './TrackerPanel'
+import { canAnalyze, LogHealth, logState } from './logHealth'
 import './styles.css'
 
 declare global { interface Window { hsCopilot?: { openDashboard: () => void; toggleOverlay: () => void; minimizeOverlay: () => void; closeOverlay: () => void; onAnalyze: (callback: () => void) => () => void; setIgnoreMouseEvents: (ignore: boolean) => void } } }
@@ -17,7 +18,7 @@ type GateDecision = {
   fallback_reason?: string | null
   lethal_actions?: string[]
 }
-type OverlayTracker = { deck_size?: number; own_played_count?: number; opponent_played_count?: number; candidate_coverage?: string | null; threat_alerts?: string[]; gate3?: { status?: string; reranked?: boolean } }
+type OverlayTracker = PublicTracker & { deck_size?: number; own_played_count?: number; opponent_played_count?: number; candidate_coverage?: string | null; threat_alerts?: string[]; gate3?: { status?: string; reranked?: boolean } }
 type Analysis = { routes: Route[]; anti_lethal: { level: string; risk: number; threat?: number }; decision?: GateDecision; play_to_outs?: { win_probability: number }; analysis?: string | { recommended?: string; tempo?: string; defense?: string }; degraded?: boolean; sources?: string[] }
 type Pity = { pity_count: number; pity_limit: number; packs_until_guaranteed: number; next_pack_probability: number; prob_within_5: number; prob_within_10: number; estimate?: string }
 type Pack = { id: string; name: string; golden_pack_policy?: string; probabilities: { normal: { epic: Pity; legendary: Pity }; golden?: { epic: Pity; legendary: Pity } }; observed?: { dust: number; rates: Record<string, number> }; luck?: { legendary_delta: number }; openings?: number }
@@ -78,6 +79,7 @@ function gatedResult(result: GatedResponse): Analysis {
 }
 
 export async function requestOverlayAnalysis(mode: number, state: Record<string, unknown>, kbContext = false): Promise<Analysis> {
+  if (state.tracker_only) throw new Error("纯记牌模式已停用分析")
   if (mode === GATED_MODE) {
     // Let the backend finish its 5.5 s Gate 3 timeout and return the engine fallback.
     const result = await post('/api/llm/analysis/gated', { state, strategy: '节奏', kb_context: kbContext }, 10000)
@@ -122,11 +124,37 @@ function Overlay() {
   const stateRef = useRef(state)
   const modeRef = useRef(mode)
   const lastRequest = useRef(0)
+  const switchingRef = useRef(false)
+  const [switching, setSwitching] = useState(false)
+  const [switchError, setSwitchError] = useState(false)
+  const pure = !!state.tracker_only || switching
+  const switchTracker = async (enabled: boolean) => {
+    if (switchingRef.current) return
+    switchingRef.current = true
+    setSwitching(true)
+    setSwitchError(false)
+    lastRequest.current++
+    setAnalysis(fallback)
+    setArenaPicks([])
+    setMessage('点击重新分析或按 Alt+A')
+    try {
+      const result = await post('/api/tracker/mode', { enabled })
+      if (result.tracker_only !== enabled) throw new Error()
+      const updated = { ...stateRef.current, tracker_only: enabled }
+      stateRef.current = updated
+      setState(updated)
+    } catch {
+      setSwitchError(true)
+    } finally {
+      switchingRef.current = false
+      setSwitching(false)
+    }
+  }
   const [kbContext, setKbContext] = useState(false)
   const kbRef = useRef(false)
   const loadPack = useCallback(async () => { try { const response = await safeFetch(`/api/packs/stats?pack_type_id=${encodeURIComponent(packType)}`); setPack(response.packs?.[0] || null) } catch { setPack(null) } }, [packType])
   const runAnalysis = useCallback(async () => {
-    if (!canAnalyze(stateRef.current)) return
+    if (switchingRef.current || !canAnalyze(stateRef.current)) return
     const requestId = ++lastRequest.current
     try {
       const result = await requestOverlayAnalysis(modeRef.current, stateRef.current, kbRef.current)
@@ -219,7 +247,7 @@ function Overlay() {
   const recordScan = () => recordPack(Array.from({ length: 5 }, (_, index) => ({ rarity: scanCandidates[index]?.rarity || 'common', golden: !!scanCandidates[index]?.golden })))
   const renderAnalysis = () => { if (!analysis.analysis) return null; if (typeof analysis.analysis === 'string') return <p>{analysis.analysis}</p>; return <div><p><strong>裁判解读：</strong>{analysis.analysis.recommended}</p><p><strong>节奏：</strong>{analysis.analysis.tempo}</p><p><strong>防守：</strong>{analysis.analysis.defense}</p></div> }
   const risk = analysis.anti_lethal || fallback.anti_lethal
-  const ready = online && canAnalyze(state)
+  const ready = online && !pure && canAnalyze(state)
   const tracker: OverlayTracker = ready ? state.live_tracker || {} :
     { ...state.live_tracker, gate3: undefined, candidate_coverage: null }
   const packVisible = packOpen || state.game_mode === 'pack_opening', probabilities = pack?.golden_pack_policy === 'all_golden' ? pack?.probabilities?.golden : pack?.probabilities?.normal
@@ -236,17 +264,25 @@ function Overlay() {
   </div>
   const overlayAnalysis = <>{state.completed_steps?.length > 0 && <section className="completed-steps"><span className="eyebrow">真机步序进度</span>{state.completed_steps.map((step: string, index: number) => <div key={`${step}-${index}`}><Check size={12} /> {step}</div>)}</section>}{analysis.decision && <GateSummary decision={analysis.decision} />}{mode > 0 && analysis.analysis && <section className="llm-analysis">{renderAnalysis()}{analysis.degraded && <Badge tone="gold">已降级为本地/纯算法</Badge>}</section>}</>
   return <main className="overlay" onMouseEnter={() => window.hsCopilot?.setIgnoreMouseEvents(false)} onMouseLeave={() => window.hsCopilot?.setIgnoreMouseEvents(true)}><header className="overlay-titlebar"><div className="brand"><Swords size={18} /><span>HS//COPILOT</span></div><div className="header-icons"><Radio size={15} /><span className={`live-dot ${online ? '' : 'offline'}`} /><button onClick={() => setPackOpen(value => !value)} title="开包保底"><PackageOpen size={15} /></button><button onClick={() => window.hsCopilot?.openDashboard()} aria-label="打开控制台"><Settings2 size={15} /></button><div className="window-controls" aria-label="悬浮窗控制"><button onClick={() => window.hsCopilot?.minimizeOverlay()} title="最小化悬浮窗" aria-label="最小化悬浮窗">−</button><button onClick={() => window.hsCopilot?.toggleOverlay()} title="隐藏悬浮窗" aria-label="隐藏悬浮窗">—</button><button className="close-overlay" onClick={() => window.hsCopilot?.closeOverlay()} title="关闭悬浮窗" aria-label="关闭悬浮窗">×</button></div></div></header>
-    <LogHealth online={online} logs={state.log_status} />
+    <LogHealth online={online} logs={state.log_status} pure={pure} />
+    <label className="tracker-switch"><input type="checkbox" checked={!!state.tracker_only}
+      disabled={switching || !online} onChange={e => void switchTracker(e.target.checked)} />
+      纯记牌模式 <small>{switching ? '切换中' : state.tracker_only ? '模型与战术建议已关闭' : '仅本次服务有效'}</small>
+    </label>
+    {switchError && <div role="alert" className="notice">切换失败，请确认服务状态</div>}
     {ready && <div className="notice">{message}</div>}
     {ready && overlayAnalysis}
-    <section className={`risk ${risk.level}`}><div><span className="eyebrow">NEXT TURN THREAT</span><b>{!ready || analysis === fallback ? '—' : percent(risk.risk)}</b></div><AlertTriangle size={20} /><div className="risk-bar"><i style={{ width: `${(risk.risk || 0) * 100}%` }} /></div></section>
+    {ready && analysis !== fallback && <section className={`risk ${risk.level}`}><div><span className="eyebrow">NEXT TURN THREAT</span><b>{percent(risk.risk)}</b></div><AlertTriangle size={20} /><div className="risk-bar"><i style={{ width: `${(risk.risk || 0) * 100}%` }} /></div></section>}
     <section className="tracker-row" aria-label="对局追踪"><div><span className="eyebrow">己方牌库</span><strong>{tracker.deck_size ?? state.deck_size ?? '—'}</strong></div><div><span className="eyebrow">己方已打出</span><strong>{tracker.own_played_count ?? 0}</strong></div><div><span className="eyebrow">对手已打出</span><strong>{tracker.opponent_played_count ?? 0}</strong></div>{tracker.candidate_coverage && <div><span className="eyebrow">候选覆盖</span><strong>{tracker.candidate_coverage}</strong></div>}{tracker.gate3?.status && tracker.gate3.status !== 'not_run' && <div><span className="eyebrow">Gate 3</span><strong>{tracker.gate3?.reranked ? '已重排' : tracker.gate3?.status}</strong></div>}</section>
-    <section className="state-row"><div><span className="eyebrow">剩余牌库</span><strong>{state.deck_size ?? 30} <small>张</small></strong></div><div className="mana"><span className="eyebrow">手牌 / 法力</span><strong>{state.hand?.length ?? 0} / {state.mana ?? 1}</strong></div><div><span className="eyebrow">启发式翻盘估计</span><strong>{ready && analysis.play_to_outs ? percent(analysis.play_to_outs.win_probability) : '—'}</strong></div></section>
+    {!pure && modeSelector}
+    <TrackerPanel tracker={tracker} turn={state.turn} live={online && !state.game_over && logState(state.log_status) === 'live'} />
+    {!pure && <section className="state-row"><div><span className="eyebrow">剩余牌库</span><strong>{state.deck_size ?? 30} <small>张</small></strong></div><div className="mana"><span className="eyebrow">手牌 / 法力</span><strong>{state.hand?.length ?? 0} / {state.mana ?? 1}</strong></div><div><span className="eyebrow">启发式翻盘估计</span><strong>{ready && analysis.play_to_outs ? percent(analysis.play_to_outs.win_probability) : '—'}</strong></div></section>}
     {packVisible && <section className="pack-panel"><div className="card-title"><PackageOpen /> 开包保底 <select value={packType} onChange={event => setPackType(event.target.value)}><option value="standard">标准卡包</option><option value="golden">金色卡包</option></select><button onClick={() => void loadPack()}><RefreshCw size={13} /></button></div><PityLine title="下一包史诗" value={probabilities?.epic} /><PityLine title="下一包传说" value={probabilities?.legendary} /><input ref={fileInput} className="file-input" type="file" accept="image/png,image/jpeg,image/webp" onChange={event => void scanFile(event.target.files?.[0])} /><div className="button-row"><button onClick={() => fileInput.current?.click()}><Upload size={13} /> ROI 扫一包</button><button onClick={() => void recordPack([{ rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'rare' }])}>4白1蓝</button><button onClick={() => void recordPack([{ rarity: 'epic' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1紫4白</button><button onClick={() => void recordPack([{ rarity: 'legendary' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1橙4白</button></div>{scanCandidates.length > 0 && <div className="scan-results">{scanCandidates.map((candidate, index) => <label key={index}>槽位 {index + 1}：<select value={candidate.rarity} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, rarity: event.target.value } : item))}><option value="common">普通</option><option value="rare">稀有</option><option value="epic">史诗</option><option value="legendary">传说</option></select><label><input type="checkbox" checked={!!candidate.golden} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, golden: event.target.checked } : item))} /> 金色</label></label>)}<button onClick={() => void recordScan()}>确认并记包</button></div>}</section>}
-    {modeSelector}
+    {!pure && <>
     <section className="section-title"><div><span className="eyebrow">TACTICAL ROUTES · {analysis.sources?.join(', ') || '暂无结果'}</span><h2>本回合决策</h2></div><Badge tone={ready ? 'green' : 'gold'}><Activity size={12} /> {ready ? '同步中' : state.game_over ? '已结束' : '已暂停'}</Badge></section>
     <section className="routes">{ready && analysis.routes.map((route, index) => <RouteCard route={route} routeIndex={index} primary={index === 0} key={index} onToggle={toggleStep} />)}</section>
-    <details className="arena"><summary>竞技场三选一 · 支持模糊名称</summary><div className="arena-form"><textarea value={arenaText} onChange={event => setArenaText(event.target.value)} placeholder="输入三张卡牌名称，以逗号或换行分隔" /><button onClick={() => void suggestArena()}>评分</button></div>{arenaPicks.map((pick, index) => <p key={index}>{index + 1}. {pick.name} · {Number(pick.score).toFixed(2)} <small>{pick.reasons?.join('、')}</small></p>)}</details><footer><div className="shortcut"><kbd>Alt</kbd>+<kbd>A</kbd> 分析</div><span className="bug-hint">只读日志与局部图片；未执行客户端操作</span></footer></main>
+    <details className="arena"><summary>竞技场三选一 · 支持模糊名称</summary><div className="arena-form"><textarea value={arenaText} onChange={event => setArenaText(event.target.value)} placeholder="输入三张卡牌名称，以逗号或换行分隔" /><button onClick={() => void suggestArena()}>评分</button></div>{arenaPicks.map((pick, index) => <p key={index}>{index + 1}. {pick.name} · {Number(pick.score).toFixed(2)} <small>{pick.reasons?.join('、')}</small></p>)}</details></>}
+    <footer>{!pure && <div className="shortcut"><kbd>Alt</kbd>+<kbd>A</kbd> 分析</div>}<span className="bug-hint">只读日志与局部图片；未执行客户端操作</span></footer></main>
 }
 
 function Dashboard() {

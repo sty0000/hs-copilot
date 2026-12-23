@@ -19,7 +19,7 @@ from app.llm import AsyncDAG, DAGNode, LLMEndpoint, LLMRequest, LLMRouter, sched
 from app.llm.llama_manager import LlamaServerManager
 from app.logs import HearthstoneLogWatcher, LogModeAdapter
 from app.logs.live import LiveLogs
-from app.routes_phase3a import add_phase3a_routes, state_snapshot
+from app.routes_phase3a import add_phase3a_routes, coach_guard, state_snapshot
 from app.training import qlora_config
 
 
@@ -45,6 +45,8 @@ async def lifespan(app: FastAPI):
     if bindings.get("local_endpoint") in router.endpoints:
         router.active = bindings["local_endpoint"]
     adapter.reset()
+    adapter.tracker_only = False
+    router.inference_enabled = True
     mode_adapter.reset()
     app.state.logs = LiveLogs(HearthstoneLogWatcher(), adapter, mode_adapter)
     consumer = asyncio.create_task(app.state.logs.run(), name="hearthstone-log-consumer")
@@ -71,6 +73,9 @@ def _require_store() -> KnowledgeStore:
 
 
 add_phase3a_routes(app, get_store=_require_store, adapter=adapter, mode_adapter=mode_adapter, router=router)
+
+
+coach = coach_guard(adapter)
 
 
 class AnalyzeRequest(BaseModel):
@@ -106,7 +111,18 @@ async def health() -> dict[str, Any]:
 
 @app.get("/api/state")
 async def current_state() -> dict[str, Any]:
-    return {**state_snapshot(adapter, mode_adapter), "log_status": app.state.logs.status()}
+    snapshot = state_snapshot(adapter, mode_adapter)
+    snapshot["log_status"] = app.state.logs.status()
+    tracker = snapshot["live_tracker"]
+    remaining = tracker["remaining_deck"]["cards"]
+    ids = {row["card_id"] for row in remaining}
+    ids.update(tracker["own_played_counts"])
+    ids.update(tracker["opponent_played_counts"])
+    faces = _require_store().get_public_cards_by_ids(ids) if ids else {}
+    tracker["faces"] = {
+        cid: {"name": row["name"], "cost": row["cost"]} for cid, row in faces.items()
+    }
+    return snapshot
 
 
 @app.get("/api/logs/status")
@@ -137,13 +153,13 @@ async def apply_log_event(request: LogEventRequest) -> dict[str, Any]:
         state = adapter.apply(request.event)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail="Invalid log event") from exc
-    if state.game_over and store is not None:
+    if state.game_over and store is not None and not adapter.tracker_only:
         result = str(request.event.get("result", "unknown")) if isinstance(request.event, dict) else "unknown"
         schedule_game_over_review(store, adapter, float(request.event.get("expected_win_probability", 0.5)) if isinstance(request.event, dict) else 0.5, result)
     return {"turn": state.turn, "mana": state.mana, "completed_steps": adapter.completed_steps[-20:]}
 
 
-@app.post("/api/analyze")
+@app.post("/api/analyze", dependencies=[coach])
 async def analyze(request: AnalyzeRequest) -> dict[str, Any]:
     state = state_from_payload(request.state)
     routes = plan_routes(state, request.strategy)
@@ -198,7 +214,7 @@ async def bind_endpoints(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
     return {"bindings": db.llm_bindings()}
 
 
-@app.post("/api/llm/endpoints/test")
+@app.post("/api/llm/endpoints/test", dependencies=[coach])
 async def test_endpoint(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
     name = str(request.get("name", ""))
     try:
@@ -221,7 +237,7 @@ async def llama_status() -> dict[str, Any]:
     return llama_manager.status()
 
 
-@app.post("/api/llm/llama/start")
+@app.post("/api/llm/llama/start", dependencies=[coach])
 async def start_llama() -> dict[str, Any]:
     try:
         status = await llama_manager.start()
@@ -256,12 +272,12 @@ async def llm_analysis() -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@app.post("/api/llm/analysis")
+@app.post("/api/llm/analysis", dependencies=[coach])
 async def analysis() -> dict[str, Any]:
     return await llm_analysis()
 
 
-@app.post("/api/llm/mock-analysis")
+@app.post("/api/llm/mock-analysis", dependencies=[coach])
 async def mock_analysis() -> dict[str, Any]:
     return await llm_analysis()
 

@@ -60,6 +60,13 @@ def test_real_hslog_stream_projects_only_confirmed_public_entities():
     assert not adapter.parse_error
 
 
+def test_hidden_hand_age_survives_late_perspective_confirmation():
+    adapter = StreamingStateAdapter()
+    for line in [*opening(), record("TAG_CHANGE Entity=1 tag=TURN value=5"), *local_action()]:
+        adapter.apply(line)
+    assert adapter.counters.snapshot(adapter)["held_cards"] == [{"turns": 2, "source": "unknown"}]
+
+
 def test_real_hslog_tracks_deck_transitions_and_late_creator_tags():
     adapter, modes = StreamingStateAdapter(), LogModeAdapter()
     modes.state.decks.card_ids = ["OWN", "A", "A", "B"]
@@ -93,6 +100,33 @@ def test_play_reveal_is_counted_once_and_agrees_with_replay():
     assert adapter.state.opponent_played_cards == [checkpoint.post.entities[8].card_id] == ["REVEALED"]
     assert adapter.state.opponent_board[0].health == 5
     assert not adapter.state.own_played_cards
+
+
+@pytest.mark.parametrize("slots,locked,nested,excluded", [
+    (1, 0, False, ["spell"]), (1, 1, False, []), (2, 0, False, []), (1, 0, True, []),
+])
+def test_only_unambiguous_play_can_eliminate_a_secret_trigger(slots, locked, nested, excluded):
+    adapter = StreamingStateAdapter()
+    lines = [*opening(), *local_action(), record("TAG_CHANGE Entity=3 tag=CURRENT_PLAYER value=1"),
+             record("TAG_CHANGE Entity=2 tag=FATIGUE value=3"),
+             *entity(8, "NEVER_REVEAL", CONTROLLER=1, ZONE="SECRET", SECRET_LOCKED=locked),
+             *entity(9, "OWN_SPELL", CONTROLLER=2, ZONE="HAND", CARDTYPE="SPELL")]
+    if slots > 1:
+        lines += entity(10, "", CONTROLLER=1, ZONE="SECRET")
+    lines += [record("BLOCK_START BlockType=PLAY Entity=9 EffectCardId= EffectIndex=-1 Target=0 SubOption=-1"),
+              record("TAG_CHANGE Entity=9 tag=ZONE value=GRAVEYARD"), record("BLOCK_END")]
+    if nested:
+        lines[-1:-1] = [record("BLOCK_START BlockType=TRIGGER Entity=6 EffectCardId= EffectIndex=-1 Target=0 SubOption=-1"),
+                        record("BLOCK_END")]
+    for line in lines:
+        adapter.apply(line)
+    assert not adapter.parse_error
+    data = state_snapshot(adapter, LogModeAdapter())["live_tracker"]
+    assert data["fatigue"] == [0, 3] and len(data["secret_slots"]) == slots
+    assert data["secret_slots"][0]["excluded"] == excluded
+    assert "NEVER_REVEAL" not in json.dumps(data)
+    adapter.apply(record("TAG_CHANGE Entity=8 tag=ZONE value=GRAVEYARD"))
+    assert len(adapter.counters.secrets) == slots - 1
 
 
 def test_spectator_and_conflicting_action_sources_do_not_expose_a_hand():

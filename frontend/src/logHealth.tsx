@@ -20,15 +20,15 @@ export function logState(logs?: LogStatus, now = Date.now()): keyof typeof label
   return now < (logs.last_event_at + logs.stale_after_seconds) * 1000 ? 'live' : 'stale'
 }
 
-export function canAnalyze(state: { log_status?: LogStatus; game_over?: boolean }) {
-  return !state.game_over && logState(state.log_status) === 'live'
+export function canAnalyze(state: { log_status?: LogStatus; game_over?: boolean; tracker_only?: boolean }) {
+  return !state.tracker_only && !state.game_over && logState(state.log_status) === 'live'
 }
 
-export function LogHealth({ online, logs }: { online: boolean; logs?: LogStatus }) {
+export function LogHealth({ online, logs, pure }: { online: boolean; logs?: LogStatus; pure?: boolean }) {
   const status = online ? logState(logs) : 'disconnected'
   const time = logs?.last_event_at ? new Date(logs.last_event_at * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—'
   return <div className="notice" role="status">
     服务{online ? '已连接' : '离线'} · 日志{labels[status]} · 最近事件 {time}
-    {status !== 'live' && <div>战术建议已暂停，等待有效对局日志</div>}
+    {!pure && status !== 'live' && <div>战术建议已暂停，等待有效对局日志</div>}
   </div>
 }

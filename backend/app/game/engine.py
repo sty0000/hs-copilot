@@ -14,6 +14,7 @@ from hslog.parser import LogParser
 from hslog.player import coerce_to_entity_id
 
 from .instances import CardInstances
+from .tracker import TrackerCounters
 from .powerlog import KEYWORDS as POWER_KEYWORDS, LOG_RECORD, PARSE_ERRORS, initial_tags
 
 try:
@@ -335,6 +336,8 @@ class StreamingStateAdapter:
 
     def __init__(self) -> None:
         self._game_number = 0
+        self.tracker_only = False
+        self.mode_epoch = 0
         self.reset()
 
     def reset(self, match_id: str | None = None) -> None:
@@ -348,7 +351,10 @@ class StreamingStateAdapter:
         self._spectating = False
         self.parse_error = False
         self.instances = CardInstances()
+        self.counters = TrackerCounters()
+        self._probe: tuple[packets.Block, set[str]] | None = None
         self._starting_size = 30
+        self._entered_turn: dict[int, int] = {}
         self._entity_cards: dict[int, str] = {}
         self._entity_tags: dict[int, dict] = {}
         self._visible_cards: dict[int, Card] = {}
@@ -439,6 +445,7 @@ class StreamingStateAdapter:
         kind = str(event.get("type", event.get("event", ""))).upper()
         if kind in {"TURN_START", "BEGIN_TURN", "TURN_BEGIN"}:
             self.state.turn = int(event.get("turn", self.state.turn + 1))
+            self.counters.start_turn(self.state.turn)
             self.state.mana = min(self.state.turn, 10)
             self.state.current_player = str(event.get("player", "me"))
         elif kind in {"PLAY_CARD", "CARD_PLAYED"}:
@@ -453,6 +460,12 @@ class StreamingStateAdapter:
             self._move_event(event, "DECK", "HAND")
         elif kind == "GENERATE":
             self._move_event({**event, "generated": True}, "HAND")
+        elif kind == "FATIGUE":
+            value = max(0, int(event.get("value", "")))
+            if event.get("player", "me") in {"me", "self", 1, "1"}:
+                self.state.fatigue = value
+            else:
+                self.counters.enemy_fatigue = value
         elif kind in {"DAMAGE", "HERO_DAMAGE"}:
             amount = int(event.get("amount", event.get("damage", 0)))
             player = event.get("player", "me")
@@ -511,6 +524,19 @@ class StreamingStateAdapter:
                 self._bind_player(tags.get(T.CONTROLLER))
         elif isinstance(previous_block, packets.Block) and body in {"BLOCK_END", "ACTION_END"}:
             self._finish_block(previous_block)
+        elif (ps.current_block is not previous_block and isinstance(ps.current_block, packets.Block)
+              and ps.current_block.type == BlockType.PLAY):
+            # hslog 1.20.0 updates current_block and returns None for BLOCK_START.
+            packet = ps.current_block
+            # Only a confirmed local play from hand can test an existing slot.
+            self._probe = None
+            if (self._my_player_id is not None and not isinstance(previous_block, packets.Block)
+                    and isinstance(packet.entity, int) and len(self.counters.secrets) == 1
+                    and self._entity_tags.get(packet.entity, {}).get(T.ZONE) == Zone.HAND
+                    and self._entity_tags.get(packet.entity, {}).get(T.CONTROLLER) == self._my_player_id
+                    and any(pid == self._my_player_id and self._entity_tags.get(eid, {}).get(T.CURRENT_PLAYER)
+                            for eid, pid in self._player_entities.items())):
+                self._probe = packet, next(iter(self.counters.secrets.values()))
         else:
             return body == "CREATE_GAME"
         return True
@@ -532,8 +558,11 @@ class StreamingStateAdapter:
         tags = self._entity_tags.setdefault(eid, {})
         previous_zone = tags.get(T.ZONE)
         tags[tag] = value
+        if tag == T.ZONE and previous_zone != value:
+            self._entered_turn[eid] = self.state.turn
         if tag == T.TURN:
             self.state.turn = max(1, int(value))
+            self.counters.start_turn(self.state.turn)
             self.state.mana = min(self.state.turn, 10)
         elif tag == T.STATE and value == State.COMPLETE:
             self._apply_event({"type": "GAME_OVER"})
@@ -551,23 +580,34 @@ class StreamingStateAdapter:
             own = self._player_entities[eid] == self._my_player_id
             if tags.get(T.CURRENT_PLAYER):
                 self.state.current_player = "me" if own else "opponent"
+            if T.FATIGUE in tags:
+                if own:
+                    self.state.fatigue = max(0, tags[T.FATIGUE])
+                else:
+                    self.counters.enemy_fatigue = max(0, tags[T.FATIGUE])
             if own and T.RESOURCES in tags:
                 self.state.mana = max(0, tags[T.RESOURCES] - tags.get(T.RESOURCES_USED, 0))
             return
         controller, zone, kind = tags.get(T.CONTROLLER), tags.get(T.ZONE), tags.get(T.CARDTYPE)
         card_id = self._entity_cards.get(eid)
         own = controller == self._my_player_id
+        self.counters.secret(eid, bool(
+            not own and controller in self._player_entities.values() and zone == Zone.SECRET
+            and not any(tags.get(tag) for tag in (T.QUEST, T.SIDE_QUEST, T.QUESTLINE))
+        ))
         if controller in self._player_entities.values() and zone is not None and (
             zone in {Zone.HAND, Zone.DECK} or eid in self.instances.cards
             or (zone == Zone.PLAY and kind == CardType.MINION)
         ):
             existing = self.instances.cards.get(eid)
-            origin = "generated" if tags.get(T.CREATOR) or card_id == "GAME_005" else "deck"
+            origin = "generated" if tags.get(T.CREATOR) or (own and card_id == "GAME_005") else "deck"
             if not existing and zone == Zone.PLAY:
                 origin = "generated"
             before = (existing.zone, existing.controller, existing.origin) if existing else None
             item = self.instances.move(eid, card_id, "me" if own else "opponent",
-                                       Zone(zone).name, self.state.turn, origin=origin)
+                                       Zone(zone).name, self._entered_turn.get(eid, self.state.turn), origin=origin)
+            if not existing and not own and zone == Zone.HAND and origin == "deck":
+                item.source = "unknown"
             if before != (item.zone, item.controller, item.origin):
                 self.sync_deck_size()
         destination = None
@@ -619,8 +659,27 @@ class StreamingStateAdapter:
             own = controller == self._my_player_id
             if not own and tags.get(T.ZONE) not in {Zone.PLAY, Zone.GRAVEYARD}:
                 return
+            if own and self._probe and self._probe[0] is block:
+                self._check_secret(block, tags)
+                self._probe = None
             instance = self.instances.cards.get(eid)
             self._record_play(card_id, own, instance is None or instance.origin == "deck")
+
+    def _check_secret(self, block: packets.Block, tags: dict) -> None:
+        slots = self.counters.secrets
+        if len(slots) != 1 or self._probe is None or self._probe[1] is not next(iter(slots.values())):
+            return
+        # Do not eliminate on an intervening trigger, a counter, a full enemy
+        # board, a locked slot, or a missing resolution of the played card.
+        if (any(isinstance(p, packets.Block) for p in block.packets)
+                or any(t.get(T.SECRET_LOCKED) for t in self._entity_tags.values())
+                or tags.get(T.COUNTER) or self.state.current_player != "me"):
+            return
+        if tags.get(T.CARDTYPE) == CardType.SPELL and tags.get(T.ZONE) == Zone.GRAVEYARD:
+            self.counters.exclude("spell")
+        if (tags.get(T.CARDTYPE) == CardType.MINION and tags.get(T.ZONE) == Zone.PLAY
+                and len(self.state.opponent_board) < 7):
+            self.counters.exclude("minion")
 
     def _record_play(self, card_id: str, own: bool, original: bool) -> None:
         if not card_id:

@@ -1,0 +1,58 @@
+"""Public counters. Hidden zones contribute only anonymous timing and source."""
+from __future__ import annotations
+
+import time
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .engine import StreamingStateAdapter
+
+
+# Trigger families, not identities or a claim about the active format's card pool.
+TRIGGERS = ("spell", "minion", "attack", "other")
+
+
+class TrackerCounters:
+    def __init__(self) -> None:
+        self.turn_started: float | None = None
+        self.turn: int | None = None
+        self.enemy_fatigue = 0
+        self.secrets: dict[int, set[str]] = {}
+
+    def start_turn(self, turn: int) -> None:
+        if self.turn != turn:
+            self.turn = turn
+            self.turn_started = time.monotonic()
+
+    def secret(self, eid: int, active: bool) -> None:
+        if active:
+            self.secrets.setdefault(eid, set())
+        else:
+            self.secrets.pop(eid, None)
+
+    def exclude(self, trigger: str) -> None:
+        # With multiple slots we cannot attribute an interaction to one of them.
+        if len(self.secrets) == 1 and trigger in {"spell", "minion"}:
+            next(iter(self.secrets.values())).add(trigger)
+
+    def snapshot(self, adapter: StreamingStateAdapter) -> dict:
+        state = adapter.state
+        elapsed = None
+        if self.turn_started is not None and not state.game_over:
+            elapsed = max(0, int(time.monotonic() - self.turn_started))
+        return {
+            "elapsed_seconds": elapsed,
+            "board_attack": [sum(max(0, card.attack) for card in side)
+                             for side in (state.board, state.opponent_board)],
+            "fatigue": [state.fatigue, self.enemy_fatigue],
+            "held_cards": [
+                {"turns": max(0, state.turn - card.entered_turn), "source": card.source}
+                for card in adapter.instances.cards.values()
+                if card.zone == "HAND" and card.controller == "opponent"
+            ],
+            "secret_slots": [
+                {"candidates": [key for key in TRIGGERS if key not in excluded],
+                 "excluded": sorted(excluded)}
+                for excluded in self.secrets.values()
+            ],
+        }
