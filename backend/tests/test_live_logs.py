@@ -8,7 +8,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import main
+from app.deck import DeckCodec
 from app.game import StreamingStateAdapter
+from app.knowledge import KnowledgeStore
 from app.game.replay_diff import parse_powerlog
 from app.logs import HearthstoneLogWatcher, LogModeAdapter
 from app.logs.live import LiveLogs, STALE_AFTER_SECONDS
@@ -65,6 +67,55 @@ def test_hidden_hand_age_survives_late_perspective_confirmation():
     for line in [*opening(), record("TAG_CHANGE Entity=1 tag=TURN value=5"), *local_action()]:
         adapter.apply(line)
     assert adapter.counters.snapshot(adapter)["held_cards"] == [{"turns": 2, "source": "unknown"}]
+
+
+def test_disabled_hero_power_never_binds_or_invalidates_the_player():
+    adapter = StreamingStateAdapter()
+    for line in [*opening(), *entity(12, "POWER", CONTROLLER=1, CARDTYPE="HERO_POWER", ZONE="PLAY"),
+                 record("id=1", "DebugPrintOptions")]:
+        adapter.apply(line)
+    disabled = record("option 1 type=POWER mainEntity=12 error=REQ_YOUR_TURN errorParam=", "DebugPrintOptions")
+    adapter.apply(disabled)
+    assert adapter.awaiting_player and not adapter.state.hand
+    adapter.apply(record("option 2 type=POWER mainEntity=6 error=NONE errorParam=", "DebugPrintOptions"))
+    adapter.apply(disabled)
+    assert not adapter.awaiting_player and not adapter.parse_error
+    assert [card.card_id for card in adapter.state.hand] == ["OWN"]
+    adapter.apply(record("BLOCK_START BlockType=PLAY Entity=12 EffectCardId= EffectIndex=-1 Target=0 SubOption=-1"))
+    adapter.apply(record("BLOCK_END"))
+    assert not adapter.state.played_cards
+
+
+def test_player_reference_updates_resources_and_only_game_turn_sets_clock():
+    adapter = StreamingStateAdapter()
+    for line in [*opening(), *local_action()]:
+        adapter.apply(line)
+    manager = adapter._hslog_parser._parsing_state.manager
+    manager.create_or_update_player(name="FixturePlayer", entity_id=3, player_id=2)
+    for key, value in [("TURN", 1), ("TEMP_RESOURCES", 2), ("OVERLOAD_LOCKED", 1), ("RESOURCES_USED", 3)]:
+        adapter.apply(record(f"TAG_CHANGE Entity=FixturePlayer tag={key} value={value}"))
+    assert not adapter.parse_error
+    assert adapter.state.turn == 3 and adapter.state.mana == 3
+    adapter.apply(record("TAG_CHANGE Entity=FixturePlayer tag=RESOURCES_USED value=4"))
+    assert adapter.state.mana == 2
+    adapter.apply(record("TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1"))
+    assert adapter.state.current_player == "opponent"
+    adapter.apply(record("TAG_CHANGE Entity=FixturePlayer tag=CURRENT_PLAYER value=1"))
+    assert adapter.state.current_player == "me"
+
+
+def test_reconnect_counts_actual_slots_even_when_earlier_draws_are_missing():
+    adapter = StreamingStateAdapter()
+    for line in [*opening(), *entity(15, "", CONTROLLER=2, ZONE="DECK"),
+                 *entity(16, "", CONTROLLER=2, ZONE="DECK"), *local_action()]:
+        adapter.apply(line)
+    adapter.sync_deck_size(["OWN"] * 30)
+    assert adapter.state.deck_size == 2
+    adapter.apply(record("TAG_CHANGE Entity=15 tag=ZONE value=HAND"))
+    assert adapter.state.deck_size == 1
+    modes = LogModeAdapter()
+    modes.state.decks.card_ids = ["OWN"] * 30
+    assert not state_snapshot(adapter, modes)["live_tracker"]["remaining_deck"]["exact"]
 
 
 def test_real_hslog_tracks_deck_transitions_and_late_creator_tags():
@@ -164,6 +215,35 @@ def power(tmp_path, monkeypatch):
     session = root / "Hearthstone_2026_01_01_01_00_00"
     session.mkdir(parents=True)
     return session / "Power.log"
+
+
+@pytest.mark.asyncio
+async def test_only_queued_deck_code_is_resolved_against_isolated_public_catalog(power):
+    code = DeckCodec.encode(list(range(1, 31)), [42])
+    listing = ["### demo", "# Deck ID: 17", code]
+    queue = ["Finding Game With Deck:", *listing]
+    unrelated = ["Finished Editing Deck:", "### other", "# Deck ID: 21", "AAEinvalid"]
+    decks = power.with_name("Decks.log")
+    decks.write_text("".join(f"D 01:02:03.0000000 {s}\n" for s in [*listing, *queue, *unrelated]), encoding="utf-8")
+    power.write_bytes(b"GAME_START match_id=deck\nDRAW entity_id=10 card_id=OWN_1\n")
+    db = KnowledgeStore(":memory:")
+    try:
+        db.import_cards([{"id": f"OWN_{i}", "dbfId": i} for i in range(1, 31)])
+        logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter(), db.resolve_deck_ids)
+        await logs.poll()
+        assert logs.modes.state.decks.ranked_deck_id == "17"
+        report = state_snapshot(logs.adapter, logs.modes)["live_tracker"]["remaining_deck"]
+        assert report["exact"] and report["deck_size"] == len(report["cards"]) == 29
+        assert all(c["card_id"] != "OWN_1" for c in report["cards"])
+        assert db.resolve_deck_ids([1, 9999]) == []
+        db.import_cards([{"id": "SECOND", "dbfId": 1}])
+        assert db.resolve_deck_ids([1]) == []
+        with decks.open("a", encoding="utf-8") as handle:
+            handle.write("Finding Game With Deck:\n### new\n# Deck ID: 19\nAAEbad\n")
+        await logs.poll()
+        assert not logs.modes.state.decks.card_ids and not logs.modes.state.decks.complete
+    finally:
+        db.connection.close()
 
 
 @pytest.mark.asyncio

@@ -58,7 +58,9 @@ $env:HS_LOGS_DIR = 'D:\ProgramFIles\Hearthstone\Logs'
 
 `GET /api/deck/remaining?draws=3` 按己方卡牌 ID 返回剩余张数、下一抽和未来 N 抽至少命中一张的概率。N 默认为 3，可设为 1 至 100。`/api/state` 的 `live_tracker.remaining_deck` 包含默认结果。
 
-牌表来自 Decks.log 的活动牌组列表或逐行 CardID 记录。实例按区域变化计数，生成、回手和洗回分别处理。完整牌表与已知实例相符时，`exact=true` 表示按均匀、不放回抽样计算，不包含定向检索或已知牌序。牌表不完整、来源不明或计数冲突时，概率为 `null`。战术分析中的 `play_to_outs` 仅为启发式翻盘估计。
+Decks.log 中的 Finding Game With Deck 记录提供本局套牌代码，收藏和编辑记录不参与选择。程序使用本地公开卡表将数字 ID 转换为卡牌 ID，缺失或冲突时停用逐牌概率。也支持活动牌组列表或逐行 CardID 记录。
+
+实例按区域变化计数，生成、回手和洗回分别处理。完整牌表与已知实例相符时，`exact=true` 表示按均匀、不放回抽样计算，不包含定向检索或已知牌序。牌表不完整、来源不明或计数冲突时，概率为 `null`。战术分析中的 `play_to_outs` 仅为启发式翻盘估计。
 
 ## 悬浮窗与纯记牌模式
 

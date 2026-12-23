@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from app.game import StreamingStateAdapter
@@ -14,7 +15,9 @@ STALE_AFTER_SECONDS = 30
 
 
 class LiveLogs:
-    def __init__(self, watcher: HearthstoneLogWatcher, adapter: StreamingStateAdapter, modes: LogModeAdapter):
+    def __init__(self, watcher: HearthstoneLogWatcher, adapter: StreamingStateAdapter, modes: LogModeAdapter,
+                 resolve_deck: Callable[[list[int]], list[str]] | None = None):
+        self._resolve_deck = resolve_deck
         self.watcher, self.adapter, self.modes = watcher, adapter, modes
         self._lock = asyncio.Lock()
         self._session: Path | None = None
@@ -67,6 +70,10 @@ class LiveLogs:
                     self._error = True
             if events:
                 decks = self.modes.state.decks
+                if (decks.dbf_ids and not decks.complete and self._resolve_deck
+                        and any(name == "Decks.log" for name, _, _ in events)):
+                    decks.card_ids = self._resolve_deck(decks.dbf_ids)
+                    decks.complete = len(decks.card_ids) == len(decks.dbf_ids)
                 self.adapter.sync_deck_size(decks.card_ids if decks.complete else [])
             self.adapter.log_health = self.status()["status"]
             self.adapter.sync_revision()

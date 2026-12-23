@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from hearthstone.deckstrings import parse_deckstring
+
 
 MODE_RANKED = "ranked"
 MODE_ARENA = "arena"
@@ -19,6 +21,7 @@ class DeckLogState:
     deck_name: str | None = None
     card_ids: list[str] = field(default_factory=list)
     complete: bool = True
+    dbf_ids: list[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -37,10 +40,34 @@ class DecksLogParser:
 
     def __init__(self) -> None:
         self.state = DeckLogState()
+        self._deck_line = 0
 
     def parse(self, line: str) -> DeckLogState:
         text = line.strip()
         if not text:
+            return self.state
+        # Only the queue-selection block belongs to the active player. Ignore
+        # collection listings, editor previews, and their neighbouring codes.
+        body = re.sub(r"^[DIEW] [\d:.]+\s+", "", text)
+        if body == "Finding Game With Deck:":
+            self.state = DeckLogState(complete=False)
+            self._deck_line = 1
+            return self.state
+        if self._deck_line:
+            step, self._deck_line = self._deck_line, 0
+            if step == 1:
+                self._deck_line = 2  # skip the user-supplied deck name
+            elif step == 2 and (deck_id := re.fullmatch(r"(?:#\s*)?Deck ID:\s*(\d+)", body)):
+                self.state.ranked_deck_id = deck_id[1]
+                self._deck_line = 3
+            elif step == 3 and re.fullmatch(r"AA[A-Za-z0-9+/]{4,1024}={0,2}", body):
+                try:
+                    cards, heroes, _, _ = parse_deckstring(body)
+                except (TypeError, ValueError, EOFError, OverflowError):
+                    return self.state
+                if (len(heroes) == 1 and sum(n for _, n in cards) in {30, 40}
+                        and all(0 < dbf < 2**31 and n > 0 for dbf, n in cards)):
+                    self.state.dbf_ids = [dbf for dbf, n in cards for _ in range(n)]
             return self.state
         try:
             data = json.loads(text)
@@ -63,6 +90,7 @@ class DecksLogParser:
                         ids.clear()
                         break
                     ids.extend([str(cid)] * count)
+                self.state.dbf_ids = []
                 self.state.card_ids = ids
                 self.state.complete = bool(ids)
             return self.state
@@ -70,7 +98,7 @@ class DecksLogParser:
         if match:
             self.state = DeckLogState(ranked_deck_id=match.group(1))
         deck_card = re.search(r"CardID=([A-Za-z0-9_]+)", text)
-        if deck_card and self.state.ranked_deck_id:
+        if deck_card and self.state.ranked_deck_id and not self.state.dbf_ids:
             self.state.card_ids.append(deck_card.group(1))
             # A partial text listing cannot certify a draw probability.
             self.state.complete = len(self.state.card_ids) in {30, 40}

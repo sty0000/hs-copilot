@@ -49,7 +49,7 @@ async def lifespan(app: FastAPI):
     adapter.tracker_only = False
     router.inference_enabled = True
     mode_adapter.reset()
-    app.state.logs = LiveLogs(HearthstoneLogWatcher(), adapter, mode_adapter)
+    app.state.logs = LiveLogs(HearthstoneLogWatcher(), adapter, mode_adapter, store.resolve_deck_ids)
     consumer = asyncio.create_task(app.state.logs.run(), name="hearthstone-log-consumer")
     try:
         yield
