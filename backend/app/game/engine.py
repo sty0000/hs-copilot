@@ -231,28 +231,40 @@ def card_from_json(data: dict[str, Any]) -> Card:
 
 
 def _card_coverage(data: dict[str, Any]) -> CardCoverage:
+    cid = str(data.get("card_id", data.get("id", data.get("cardId"))) or "").strip().upper()
+    if data.get("known") is False or cid in {"", "UNKNOWN", "?", "UNKNOWN_CARD"}:
+        return CardCoverage.OPAQUE
     raw = data.get("coverage", data.get("card_coverage"))
     if raw is not None:
         try:
-            return CardCoverage(raw)
+            bound = CardCoverage(raw)
         except ValueError:
-            pass
-    if data.get("known") is False or str(data.get("card_id", data.get("id", ""))).upper() in {"", "UNKNOWN", "?"}:
-        return CardCoverage.OPAQUE
+            return CardCoverage.OPAQUE
+        if bound is not CardCoverage.EXACT:
+            return bound
+    # A client cannot promote an ID or a text heuristic into verified rules.
     card_type = str(data.get("card_type", data.get("type", ""))).upper()
-    has_description = bool(data.get("text") or data.get("cardText"))
-    if card_type == "MINION" and has_description:
-        # Preserve the playable body, but do not treat text-bearing minions as
-        # exact when their complete effect semantics are not compiled here.
+    text = str(data.get("text") or data.get("cardText") or "").strip()
+    if type(data.get("cost")) is not int or data["cost"] < 0:
         return CardCoverage.PARTIAL_PROXY
-    if not has_description and card_type != "SPELL":
-        # A known whiteboard minion (or another known non-spell with no rules
-        # text) has no hidden effect to proxy. Treating it as partial coverage
-        # would incorrectly disable deterministic lethal verification.
+    if card_type == "MINION" and text:
+        return CardCoverage.PARTIAL_PROXY
+    effects = data.get("effects") or []
+    if effects:
+        if (not isinstance(effects, list) or not all(isinstance(v, str) for v in effects)
+                or not set(effects) <= EFFECTS | {"aoe_enemies", "minion_only"}):
+            return CardCoverage.PARTIAL_PROXY
+        # Only explicit single-effect damage is sufficient to certify a spell.
+        if (not text and card_type in {"", "SPELL"} and set(effects) == {"direct_damage"}
+                and type(data.get("damage")) is int and data["damage"] > 0):
+            return CardCoverage.EXACT
+        return CardCoverage.PARTIAL_PROXY
+    body = (type(data.get("attack")) is int and data["attack"] >= 0
+            and type(data.get("health")) is int and data["health"] > 0)
+    if (card_type in {"", "MINION"} and body and not data.get("mechanics")
+            and not data.get("tags") and text in {"", "冲锋", "Charge"}):
         return CardCoverage.EXACT
-    if not has_description and not data.get("effects"):
-        return CardCoverage.PARTIAL_PROXY
-    return CardCoverage.EXACT
+    return CardCoverage.PARTIAL_PROXY
 
 
 def card_from_payload(data: dict[str, Any]) -> Card:
@@ -338,10 +350,16 @@ class StreamingStateAdapter:
         self._game_number = 0
         self.tracker_only = False
         self.mode_epoch = 0
+        self.state_revision = 0
+        self.log_health: str | None = None
         self.reset()
 
     def reset(self, match_id: str | None = None) -> None:
         self.state = GameState(match_id=match_id)
+        self._observed_state: GameState | None = None
+        self._observed_extra: tuple = ()
+        self._loaded_ids: tuple[str, ...] = ()
+        self.active_analysis = None
         self.completed_steps: list[str] = []
         self.events: list[dict[str, Any]] = []
         self.match_id = match_id
@@ -361,6 +379,22 @@ class StreamingStateAdapter:
         self._player_entities: dict[int, int] = {}
         self._my_player_id: int | None = None
 
+    def sync_revision(self) -> int:
+        """Observe a batch atomically. Wall time and analysis output are not game changes."""
+        extra = (
+            self.mode_epoch, self.parse_error, self.awaiting_player, self.log_health, self._loaded_ids,
+            self.counters.enemy_fatigue, tuple(self.completed_steps[-20:]),
+            tuple((slot, tuple(sorted(excluded))) for slot, excluded in self.counters.secrets.items()),
+            tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn)
+                  for c in self.instances.cards.values() if c.zone in {"HAND", "DECK", "PLAY"}),
+        )
+        if self._observed_state != self.state or self._observed_extra != extra:
+            self.state_revision += 1
+            self._observed_state, self._observed_extra = self.state.copy(), extra
+            self.active_analysis = None
+            self.last_gated_summary = None
+        return self.state_revision
+
     @property
     def awaiting_player(self) -> bool:
         return self._spectating or (self._hslog_parser is not None and self._my_player_id is None)
@@ -370,6 +404,7 @@ class StreamingStateAdapter:
             self.consume_power_line(event)
         else:
             self._apply_event(self._parse_line(event) if isinstance(event, str) else event)
+        self.sync_revision()
         return self.state
 
     def consume_power_line(self, line: str) -> bool:
@@ -402,6 +437,7 @@ class StreamingStateAdapter:
 
     def sync_deck_size(self, initial: list[str] | None = None) -> None:
         if initial is not None:
+            self._loaded_ids = tuple(initial)
             self._starting_size = len(initial) or 30
         self.state.deck_size = max(0, self._starting_size + self.instances.deck_delta("me"))
         self.state.opponent_deck_size = max(0, 30 + self.instances.deck_delta("opponent"))
@@ -853,14 +889,14 @@ def legal_actions(state: GameState) -> list[Action]:
         if "direct_damage" in card.effects:
             minion_only = "minion_only" in card.effects
             if not minion_only:
-                actions.append(Action("play", card.card_id, "enemy_hero", description=f"使用 {card.name}"))
-            actions.extend(Action("play", card.card_id, target.card_id, description=f"使用 {card.name}")
+                actions.append(Action("play", card.card_id, "enemy_hero", description=f"使用 {card.name} → 敌方英雄"))
+            actions.extend(Action("play", card.card_id, target.card_id, description=f"使用 {card.name} → {target.name}")
                            for target in _damage_targets(state, minion_only=minion_only))
         elif "single_removal" in card.effects or "aoe" in card.effects:
             actions.append(Action("play", card.card_id, "enemy_board", description=f"使用 {card.name}"))
         elif "buff" in card.effects:
             for target in state.board:
-                actions.append(Action("play", card.card_id, target.card_id, description=f"使用 {card.name}"))
+                actions.append(Action("play", card.card_id, target.card_id, description=f"使用 {card.name} → {target.name}"))
         else:
             actions.append(Action("play", card.card_id, description=f"使用 {card.name}"))
     if (
@@ -868,15 +904,15 @@ def legal_actions(state: GameState) -> list[Action]:
         and state.hero_power_damage > 0
         and state.mana >= state.hero_power_cost
     ):
-        actions.append(Action("hero_power", target="enemy_hero", attack=state.hero_power_damage, description="使用英雄技能"))
+        actions.append(Action("hero_power", target="enemy_hero", attack=state.hero_power_damage, description="使用英雄技能 → 敌方英雄"))
         actions.extend(
-            Action("hero_power", target=target.card_id, attack=state.hero_power_damage, description="使用英雄技能")
+            Action("hero_power", target=target.card_id, attack=state.hero_power_damage, description=f"使用英雄技能 → {target.name}")
             for target in _damage_targets(state)
         )
     if _armed(state):
         for target in taunts or [*state.opponent_board, None]:
             actions.append(Action("hero_attack", target=target.card_id if target else "enemy_hero",
-                                  attack=state.hero_weapon_attack, description="英雄攻击"))
+                                  attack=state.hero_weapon_attack, description=f"英雄攻击 → {target.name if target else '敌方英雄'}"))
     for card in state.board:
         if card.attack > 0 and card.can_attack and card.attacks_remaining > 0:
             targets = taunts or state.opponent_board
@@ -1139,7 +1175,7 @@ def solve_lethal(
     initial_health = state.opponent_health
     coverage = _state_card_coverage(state)
     upper_bound = _damage_upper_bound(state)
-    if coverage is not CardCoverage.EXACT:
+    if coverage is not CardCoverage.EXACT or state.secrets or state.game_over or state.current_player != "me":
         # Proxies can estimate damage but cannot certify lethal.
         return PuzzleSolution(False, max_damage=min(upper_bound, max(0, initial_health - 1)),
                               damage=min(upper_bound, max(0, initial_health - 1)),
@@ -1156,6 +1192,8 @@ def solve_lethal(
     def visit(current: GameState, actions: list[Action]) -> None:
         nonlocal nodes, deduplicated, max_damage
         if nodes >= max_nodes or len(solutions) >= max_solutions:
+            return
+        if current.hero_health <= 0 or _state_card_coverage(current) is not CardCoverage.EXACT:
             return
         max_damage = max(max_damage, initial_health - current.opponent_health)
         if current.opponent_health <= 0:
@@ -1250,6 +1288,8 @@ def plan_routes(
     start = time.perf_counter()
     deadline = start + 0.22
     lethal_damage, lethal_actions = _lethal_first(state, strategy, deadline)
+    exact = (_state_card_coverage(state) is CardCoverage.EXACT and not state.secrets
+             and not state.game_over and state.current_player == "me")
     candidates: list[tuple[GameState, list[Action]]] = [(state, [])]
     for _ in range(depth):
         expanded: list[tuple[GameState, list[Action]]] = []
@@ -1276,10 +1316,12 @@ def plan_routes(
         if signature in seen:
             continue
         seen.add(signature)
-        lethal = 1.0 if final.opponent_health <= 0 else min(0.99, max(0.0, lethal_damage / max(final.opponent_health, 1) / 3))
+        won = (exact and final.opponent_health <= 0 < final.hero_health
+               and _state_card_coverage(final) is CardCoverage.EXACT)
+        lethal = 1.0 if won else min(0.99, max(0.0, lethal_damage / max(final.opponent_health, 1) / 3))
         threat = sum(card.attack for card in final.opponent_board)
         die_next = min(0.99, max(0.0, (threat + 4 - final.hero_health) / max(final.hero_health, 1)))
-        label = "极限斩杀" if final.opponent_health <= 0 else ("稳健防斩杀" if die_next > 0.65 else "节奏施压")
+        label = "极限斩杀" if won else ("稳健防斩杀" if die_next > 0.65 else "节奏施压")
         routes.append(Route(label, actions, evaluate_state(final, strategy), lethal, die_next,
                             [f"评估分 {evaluate_state(final, strategy):.2f}",
                              f"coverage_ratio={final.coverage_ratio:.3f}"], ["effect_simulator", "lethal_dfs", "beam_search"]))

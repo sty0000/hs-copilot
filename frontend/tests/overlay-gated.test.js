@@ -60,7 +60,8 @@ describe('Overlay gated analysis', () => {
 
   it.each(['gate1', 'gate2', 'fallback'])('shows %s including zero ID and engine fallback without a second request', async gate => {
     const fetch = serve({ ...response, gate, chosen_line_id: 0, fallback_reason: gate === 'fallback' ? 'timeout' : null,
-      lethal_actions: gate === 'gate1' ? ['破盾', '打脸'] : [] })
+      routes: [{ ...response.routes[0], actions: ['破盾', '打脸'] }, response.routes[1]],
+      chosen_actions: ['破盾', '打脸'], lethal_actions: gate === 'gate1' ? ['破盾', '打脸'] : [] })
     const result = await requestOverlayAnalysis(GATED_MODE, state)
     expect(fetch).toHaveBeenCalledOnce()
     expect(JSON.parse(fetch.mock.calls[0][1].body).kb_context).toBe(false)
@@ -77,6 +78,25 @@ describe('Overlay gated analysis', () => {
     const fetch = serve({ ...response, ...bad })
     await expect(requestOverlayAnalysis(GATED_MODE, state)).rejects.toThrow()
     expect(fetch).toHaveBeenCalledOnce()
+  })
+
+  it('rejects mismatched, absent or partial lethal certificates', async () => {
+    for (const lethal_actions of [undefined, [], ['攻击'], ['攻击', '出牌'], ['保留法力', '补刀']]) {
+      serve({ ...response, gate: 'gate1', chosen_line_id: 0, chosen_actions: ['保留法力'], lethal_actions })
+      await expect(requestOverlayAnalysis(GATED_MODE, state)).rejects.toThrow('Unverified lethal')
+    }
+  })
+
+  it.each([0, 1, GATED_MODE])('requires both freshness stamps in live mode %i', async mode => {
+    const current = { ...state, state_revision: 22 }
+    const valid = { ...response, state_revision: 22, analysis_request_id: 'r1' }
+    const fetch = serve(valid)
+    await requestOverlayAnalysis(mode, current, false, 'r1')
+    expect(JSON.parse(fetch.mock.calls[0][1].body).analysis_request_id).toBe('r1')
+    for (const bad of [{ state_revision: 20 }, { analysis_request_id: 'r0' }, { state_revision: undefined }]) {
+      serve({ ...valid, ...bad })
+      await expect(requestOverlayAnalysis(mode, current, false, 'r1')).rejects.toThrow('Stale analysis')
+    }
   })
 
   it('does not retry unavailable gated analysis through another endpoint', async () => {

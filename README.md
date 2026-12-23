@@ -68,6 +68,12 @@ $env:HS_LOGS_DIR = 'D:\ProgramFIles\Hearthstone\Logs'
 
 打开「纯记牌模式」后，仅保留记牌和工具入口，禁用分析快捷键、路线、风险、模型推理和赛后分析。开关对应 POST /api/tracker/mode，正文使用 JSON 布尔字段 enabled，在本次服务内跨局生效。服务重启后恢复常规模式。切换前已经发出的请求可能仍会完成，旧建议不再显示。
 
+## 战术建议有效期
+
+局面快照携带 state_revision。实时请求带回该版本和 analysis_request_id，服务端使用对应的局面副本。换局、局面变化、日志断开或更新的请求会作废旧分析，过期结果返回 HTTP 409。无版本的离线样例不会写入实时摘要。
+
+仅凭 ID 或推测文本无法认证斩杀。Gate 1 要求所选路线的动作、目标和顺序与求解器验真的解相同。Gate 3 的知识库选项默认关闭，启用后才从本地检索最多三条提示。提示受长度预算约束，不能替换候选或风险数值。
+
 ## 本地 llama.cpp
 
 已部署的运行时文件位于忽略的 `runtime/`：`runtime/llama-cpp/` 存放 `llama-server.exe`，`runtime/models/` 存放 GGUF。后端仅接受 loopback `127.0.0.1:8080` 的受管服务，且只会停止自身启动的进程。

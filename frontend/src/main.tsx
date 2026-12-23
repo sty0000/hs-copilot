@@ -36,6 +36,7 @@ export const GATED_MODE = 4
 const gateLabels = { gate1: '斩杀已验真', gate2: '引擎选路', gate3: '模型复核', fallback: '引擎接管' }
 
 type GatedResponse = GateDecision & {
+  chosen_actions?: string[]
   routes: (Omit<Route, 'actions'> & { line_id: number; actions: string[]; risk?: { cvar: number } })[]
 }
 
@@ -49,6 +50,12 @@ function gatedResult(result: GatedResponse): Analysis {
   const selected = result.routes.find(route => route.line_id === chosen_line_id)
   if (!selected || new Set(result.routes.map(route => route.line_id)).size !== result.routes.length) {
     throw new Error('Invalid route selection')
+  }
+  if (gate === 'gate1') {
+    const same = (steps: unknown) => Array.isArray(steps) && steps.length > 0
+      && steps.length === selected.actions.length
+      && steps.every((step, i) => typeof step === 'string' && step.trim() && step === selected.actions[i])
+    if (!same(result.lethal_actions) || !same(result.chosen_actions)) throw new Error('Unverified lethal sequence')
   }
   const routes = [selected, ...result.routes.filter(route => route !== selected)].map(route => {
     if (!Number.isInteger(route.line_id) || route.line_id < 0 || typeof route.label !== 'string'
@@ -78,11 +85,20 @@ function gatedResult(result: GatedResponse): Analysis {
   }
 }
 
-export async function requestOverlayAnalysis(mode: number, state: Record<string, unknown>, kbContext = false): Promise<Analysis> {
+export async function requestOverlayAnalysis(mode: number, state: Record<string, unknown>, kbContext = false,
+    requestId: string = crypto.randomUUID()): Promise<Analysis> {
   if (state.tracker_only) throw new Error("纯记牌模式已停用分析")
+  const live = Number.isSafeInteger(state.state_revision)
+  const stamp = live ? { analysis_request_id: requestId } : {}
+  const validate = (result: any) => {
+    if (live && (result?.state_revision !== state.state_revision || result?.analysis_request_id !== requestId)) {
+      throw new Error('Stale analysis')
+    }
+  }
   if (mode === GATED_MODE) {
     // Let the backend finish its 5.5 s Gate 3 timeout and return the engine fallback.
-    const result = await post('/api/llm/analysis/gated', { state, strategy: '节奏', kb_context: kbContext }, 10000)
+    const result = await post('/api/llm/analysis/gated', { ...stamp, state, strategy: '节奏', kb_context: kbContext }, 10000)
+    validate(result)
     return gatedResult(result)
   }
   // The state stream sends card IDs while the legacy endpoints require card objects.
@@ -91,7 +107,8 @@ export async function requestOverlayAnalysis(mode: number, state: Record<string,
     const items = state[field]
     if (Array.isArray(items)) cards[field] = items.map(item => typeof item === 'string' ? { card_id: item } : item)
   }
-  const result = await post(mode === 0 ? '/api/analyze' : '/api/llm/analysis/mode', { state: cards, mode, notes: '', strategy: '节奏' })
+  const result = await post(mode === 0 ? '/api/analyze' : '/api/llm/analysis/mode', { ...stamp, state: cards, mode, notes: '', strategy: '节奏' })
+  validate(result)
   if (mode === 0) return result
   const numeric = result.context?.numeric_results
   return {
@@ -124,6 +141,7 @@ function Overlay() {
   const stateRef = useRef(state)
   const modeRef = useRef(mode)
   const lastRequest = useRef(0)
+  const displayedRequest = useRef<string | null>(null)
   const switchingRef = useRef(false)
   const [switching, setSwitching] = useState(false)
   const [switchError, setSwitchError] = useState(false)
@@ -134,13 +152,16 @@ function Overlay() {
     setSwitching(true)
     setSwitchError(false)
     lastRequest.current++
+    displayedRequest.current = null
     setAnalysis(fallback)
     setArenaPicks([])
     setMessage('点击重新分析或按 Alt+A')
     try {
       const result = await post('/api/tracker/mode', { enabled })
       if (result.tracker_only !== enabled) throw new Error()
-      const updated = { ...stateRef.current, tracker_only: enabled }
+      if (result.state_revision < stateRef.current.state_revision) return
+      const updated = { ...stateRef.current, tracker_only: enabled, state_revision: result.state_revision,
+        analysis_request_id: null }
       stateRef.current = updated
       setState(updated)
     } catch {
@@ -156,9 +177,15 @@ function Overlay() {
   const runAnalysis = useCallback(async () => {
     if (switchingRef.current || !canAnalyze(stateRef.current)) return
     const requestId = ++lastRequest.current
+    const token = crypto.randomUUID()
+    const snapshot = stateRef.current
+    displayedRequest.current = null
+    setAnalysis(fallback)
     try {
-      const result = await requestOverlayAnalysis(modeRef.current, stateRef.current, kbRef.current)
-      if (requestId !== lastRequest.current || !canAnalyze(stateRef.current)) return
+      const result = await requestOverlayAnalysis(modeRef.current, snapshot, kbRef.current, token)
+      if (requestId !== lastRequest.current || !canAnalyze(stateRef.current)
+          || snapshot.state_revision !== stateRef.current.state_revision) return
+      displayedRequest.current = token
       setAnalysis(result)
       setMessage(result.decision?.gate === 'fallback' ? '模型复核不可用，已保留引擎推荐' : '已连接本机分析服务')
     } catch {
@@ -169,6 +196,7 @@ function Overlay() {
   }, [])
   const selectMode = (next: number, withKb = kbRef.current) => {
     lastRequest.current++
+    displayedRequest.current = null
     modeRef.current = next
     kbRef.current = withKb
     setMode(next)
@@ -184,7 +212,10 @@ function Overlay() {
     let firstLive = true
     const accept = (next: typeof state, connected: boolean) => {
       if (disposed) return
-      if (!connected || !canAnalyze(next) || next.match_id !== stateRef.current.match_id) {
+      if (!connected || !canAnalyze(next) || next.match_id !== stateRef.current.match_id
+          || next.state_revision !== stateRef.current.state_revision
+          || (displayedRequest.current && next.analysis_request_id !== displayedRequest.current)) {
+        displayedRequest.current = null
         lastRequest.current++
         setAnalysis(fallback)
         setMessage('点击重新分析或按 Alt+A')
@@ -192,9 +223,9 @@ function Overlay() {
       stateRef.current = next
       setState(next)
       setOnline(connected)
-      if (firstLive && connected && canAnalyze(next)) {
+      if (firstLive && connected && logState(next.log_status) === 'live') {
         firstLive = false
-        if (modeRef.current === 0) void runAnalysis()
+        if (modeRef.current === 0 && canAnalyze(next)) void runAnalysis()
       }
     }
     const connect = () => {

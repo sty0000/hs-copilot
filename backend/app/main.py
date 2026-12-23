@@ -11,6 +11,7 @@ from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from app.analysis_state import AnalysisTicket
 from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_payload, monte_carlo_outs, plan_routes
 from app.knowledge import DATABASE_PATH, KnowledgeStore, ensure_data_dir, get_database_path
 from app.knowledge.secrets import SecretEncryptionError
@@ -79,6 +80,7 @@ coach = coach_guard(adapter)
 
 
 class AnalyzeRequest(BaseModel):
+    analysis_request_id: str | None = None
     state: dict[str, Any] = Field(default_factory=dict)
     strategy: str = "节奏"
     mode: int = 0
@@ -161,11 +163,12 @@ async def apply_log_event(request: LogEventRequest) -> dict[str, Any]:
 
 @app.post("/api/analyze", dependencies=[coach])
 async def analyze(request: AnalyzeRequest) -> dict[str, Any]:
-    state = state_from_payload(request.state)
+    ticket = AnalysisTicket.begin(adapter, request.state, request.analysis_request_id)
+    state = ticket.live_copy(adapter) if ticket.live else state_from_payload(request.state)
     routes = plan_routes(state, request.strategy)
     risk = anti_lethal(state)
     outs = monte_carlo_outs(state)
-    return {"mode": request.mode, "routes": [route_to_dict(route) for route in routes], "anti_lethal": risk, "play_to_outs": {"win_probability": outs, "trials": 500, "method": "heuristic"}, "sources": ["effect_simulator", "beam_search", "anti_lethal"]}
+    return {**ticket.finish(adapter), "mode": request.mode, "routes": [route_to_dict(route) for route in routes], "anti_lethal": risk, "play_to_outs": {"win_probability": outs, "trials": 500, "method": "heuristic"}, "sources": ["effect_simulator", "beam_search", "anti_lethal"]}
 
 
 def route_to_dict(route: Any) -> dict[str, Any]:

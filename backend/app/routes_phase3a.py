@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
+from app.analysis_state import AnalysisTicket
 from app.core.contracts import CardCoverage, DeckPosterior
 from app.deck import DeckCodec, build_deck, decode_deckstring
 from app.arena import tiered_arena_picks
@@ -29,6 +30,7 @@ from app.llm import (
     post_game_summary_request,
     review_game_over,
 )
+from app.llm.router import _is_loopback_url
 from app.logs import LogModeAdapter
 
 
@@ -51,15 +53,18 @@ def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter,
 
 
 def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter) -> dict[str, Any]:
+    revision = adapter.sync_revision()
     state = adapter.state
     own_played = list(getattr(state, "own_played_cards", state.played_cards))
     opponent_played = list(getattr(state, "opponent_played_cards", []))
     remaining = remaining_deck(adapter, mode_adapter)
     gated_summary = None if adapter.tracker_only else adapter.last_gated_summary
-    if gated_summary is not None and gated_summary.get("match_id") != state.match_id:
+    if gated_summary is not None and (gated_summary.get("match_id") != state.match_id
+                                      or gated_summary.get("state_revision") != revision):
         gated_summary = None
     tracker_summary = {
-        "threat_alerts": list(gated_summary.get("threat_alerts", [])) if gated_summary else [],
+        "analysis_request_id": gated_summary.get("analysis_request_id") if gated_summary else None,
+        "threat_alerts": list(gated_summary.get("threat_alerts") or []) if gated_summary else [],
         "candidate_coverage": gated_summary.get("candidate_coverage") if gated_summary else None,
         "gate3": gated_summary.get("gate3", {"status": "not_run", "reranked": False}) if gated_summary else {"status": "not_run", "reranked": False},
     }
@@ -78,6 +83,8 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
         "board": [card.card_id for card in state.board],
         "opponent_board": [card.card_id for card in state.opponent_board],
         "match_id": state.match_id, "tracker_only": adapter.tracker_only,
+        "state_revision": revision,
+        "analysis_request_id": adapter.active_analysis.analysis_request_id if adapter.active_analysis else None,
         "played_cards": own_played, "completed_steps": adapter.completed_steps[-20:],
         "live_tracker": {
             "deck_size": state.deck_size,
@@ -116,7 +123,7 @@ def _candidate_coverage(
     )
     if state_coverage is CardCoverage.OPAQUE:
         return CardCoverage.OPAQUE
-    if state_coverage is CardCoverage.PARTIAL_PROXY:
+    if state.secrets or state_coverage is CardCoverage.PARTIAL_PROXY:
         return CardCoverage.PARTIAL_PROXY
     if risk is not None and bool(getattr(risk, "has_uncompiled_tier3_cards", False)):
         return CardCoverage.PARTIAL_PROXY
@@ -199,7 +206,7 @@ def add_phase3a_routes(
             adapter.last_gated_summary = None
         adapter.tracker_only = enabled
         router.inference_enabled = not enabled
-        return {"tracker_only": enabled}
+        return {"tracker_only": enabled, "state_revision": adapter.sync_revision()}
 
     async def summary_worker(prompt: str) -> str:
         if adapter.tracker_only:
@@ -361,7 +368,12 @@ def add_phase3a_routes(
 
     @app.post("/api/llm/analysis/mode", dependencies=[coach])
     async def analysis_mode(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        state = state_from_payload(request.get("state", {}))
+        payload = request.get("state", {})
+        try:
+            ticket = AnalysisTicket.begin(adapter, payload, request.get("analysis_request_id"))
+            state = ticket.live_copy(adapter) if ticket.live else state_from_payload(payload)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         state.game_mode = mode_adapter.state.mode
         state.ranked_deck_id = mode_adapter.state.decks.ranked_deck_id
         context = ContextAssembler(get_store()).assemble(state, strategy=str(request.get("strategy", "节奏")), deck_ids=request.get("deck_ids", []), notes=str(request.get("notes", "")))
@@ -370,7 +382,9 @@ def add_phase3a_routes(
         local_endpoint = request.get("local_endpoint") or bindings.get("local_endpoint") or "llama-local"
         cloud_endpoint = request.get("cloud_endpoint") or bindings.get("cloud_endpoint") or ""
         try:
-            return await analyze_with_dag(int(request.get("mode", 0)), context, router, local_endpoint=local_endpoint, cloud_endpoint=cloud_endpoint)
+            result = await analyze_with_dag(int(request.get("mode", 0)), context, router,
+                                            local_endpoint=local_endpoint, cloud_endpoint=cloud_endpoint)
+            return {**result, **ticket.finish(adapter)}
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -443,15 +457,18 @@ def add_phase3a_routes(
                     threat_weights_by_line[int(line_id)] = weights
             else:
                 threat_weights_by_line = None
-            live_game = adapter.state
-            mode_epoch = adapter.mode_epoch
-            state = state_from_payload(request.get("state", {}), live=live_game)
+            payload = request.get("state", {})
+            ticket = AnalysisTicket.begin(adapter, payload, request.get("analysis_request_id"))
+            state = ticket.live_copy(adapter) if ticket.live else state_from_payload(payload, live=adapter.state)
             state.game_mode = mode_adapter.state.mode
             state.ranked_deck_id = mode_adapter.state.decks.ranked_deck_id
             db = get_store()
             bindings = db.llm_bindings()
 
             def context() -> tuple[str, ...]:
+                target = router.endpoints.get(endpoint)
+                if target and not (target.base_url.startswith("mock://") or _is_loopback_url(target.base_url)):
+                    return ()
                 try:
                     return retrieve_kb_context(db, state)
                 except (sqlite3.Error, ValueError, TypeError, AttributeError):
@@ -547,18 +564,17 @@ def add_phase3a_routes(
             compiled_card_ids,
         ).value
         result["candidate_coverage"] = candidate_coverage
-        # A new game replaces the state object, even if its external ID was reused.
-        if mode_epoch != adapter.mode_epoch:
-            raise HTTPException(status_code=409, detail="记牌模式已切换")
-        if live_game is adapter.state and state.match_id in (None, live_game.match_id):
+        stamp = ticket.finish(adapter)
+        alerts = list(result.get("threat_alerts") or [])
+        if ticket.live:
             adapter.last_gated_summary = {
-                "match_id": live_game.match_id,
+                **stamp, "match_id": state.match_id,
                 "candidate_coverage": candidate_coverage,
                 "gate3": {"status": result.get("gate", "not_run"), "reranked": result.get("gate") == "gate3"},
-                "threat_alerts": list(result.get("threat_alerts", [])),
+                "threat_alerts": alerts,
             }
         return {
-            **result,
+            **result, **stamp, "threat_alerts": alerts,
             "risk_anchor_source": "injected" if raw_risk_by_line is not None else "cvar",
             "chosen_actions": chosen_actions,
             "lethal_actions": result.get("lethal_actions", []),

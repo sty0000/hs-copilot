@@ -21,7 +21,8 @@ def test_tracker_only_is_independent_of_algorithm_mode_and_resets_on_service_sta
         assert client.post("/api/tracker/mode", json={"enabled": "false"}).status_code == 422
         main.adapter.last_gated_summary = {"gate3": {"status": "gate3"}}
         switched = client.post("/api/tracker/mode", json={"enabled": True})
-        assert switched.json() == {"tracker_only": True}
+        assert switched.json()["tracker_only"] is True
+        assert switched.json()["state_revision"] == client.get("/api/state").json()["state_revision"]
         assert main.adapter.last_gated_summary is None
         for path in ("analyze", "llm/analysis", "llm/mock-analysis", "llm/analysis/mode", "llm/analysis/gated",
                      "arena/score", "llm/llama/start", "llm/endpoints/test", "matches/1/review",
@@ -33,7 +34,7 @@ def test_tracker_only_is_independent_of_algorithm_mode_and_resets_on_service_sta
         body = client.get("/api/state").json()
         assert body["tracker_only"] and body["live_tracker"]["own_played_count"] == 1
         assert body["live_tracker"]["gate3"]["status"] == "not_run"
-        assert client.post("/api/tracker/mode", json={"enabled": False}).json() == {"tracker_only": False}
+        assert client.post("/api/tracker/mode", json={"enabled": False}).json()["tracker_only"] is False
         assert client.post("/api/analyze", json={}).status_code == 200
         client.post("/api/tracker/mode", json={"enabled": True})
     with TestClient(main.app) as client:

@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from app.game import Action, Card, CardCoverage, GameState, Route, card_from_json
+from app.game import Action, Card, CardCoverage, GameState, Route, card_from_json, solve_lethal
 from app.game.bayesian_threats import ThreatProfile, build_threat_matrix
 from app.core.contracts import DeckPosterior
 from app.game.risk_eval import LinearValue, evaluate_risk
@@ -72,7 +72,8 @@ async def test_gate1_lethal_avoids_router_and_returns_solver_actions():
     )
     result = await gate_and_rerank(
         lethal_state,
-        [Route("普通路线", [], 5.0), Route("极限斩杀", [], 4.0)],
+        [Route("极限斩杀", [Action("play", "bolt", "wrong", description="使用 Bolt → 敌方英雄")], 5.0, 1.0),
+         Route("普通路线", solve_lethal(lethal_state).actions, 4.0)],
         FakeRouter(),
         "fake",
     )
@@ -80,6 +81,19 @@ async def test_gate1_lethal_avoids_router_and_returns_solver_actions():
     assert result["chosen_line_id"] == 1
     assert result["lethal_actions"]
     assert result["llm_used"] is False
+
+
+@pytest.mark.asyncio
+async def test_label_or_uncompiled_action_cannot_certify_a_different_lethal():
+    lethal = GameState(mana=1, opponent_health=2, hand=[
+        Card("bolt", "Bolt", cost=1, damage=2, effects={"direct_damage"}),
+    ])
+    actual = solve_lethal(lethal).actions
+    mismatch = [Action("play", "bolt", "different", description=actual[0].description)]
+    for actions, tier3 in [(mismatch, frozenset()), (actual, frozenset({"bolt"}))]:
+        choice = await gate_and_rerank(lethal, [Route("极限斩杀", actions, 9.0, 1.0)], FakeRouter(), "fake",
+                                      tier3_card_ids=tier3)
+        assert choice["gate"] != "gate1" and not choice.get("lethal_actions")
 
 
 @pytest.mark.asyncio
@@ -227,7 +241,7 @@ async def test_gate1_remains_solver_authoritative_with_threat_penalties():
         hand=[Card("bolt", "Bolt", cost=1, damage=2, effects={"direct_damage"})],
     )
     result = await gate_and_rerank(
-        lethal_state, [Route("普通路线", [], 5.0)], router, "fake",
+        lethal_state, [Route("普通路线", solve_lethal(lethal_state).actions, 5.0)], router, "fake",
         threat_matrix=matrix, threat_weights_by_line={0: {"lethal": 100.0}},
     )
     assert result["gate"] == "gate1"

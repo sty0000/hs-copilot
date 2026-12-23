@@ -96,19 +96,21 @@ async def gate_and_rerank(
     engine_top_index = 0
     engine_top = routes[engine_top_index]
     lethal = solve_lethal(state)
-    if lethal.feasible:
-        chosen = next(
-            (
-                index
-                for index, route in enumerate(routes)
-                if route.lethal_probability >= 1.0 or route.label == "极限斩杀"
-            ),
-            engine_top_index,
-        )
+    # An action description can omit its target. Compare complete ordered
+    # Action values, never a route label, an estimated probability or a prefix.
+    chosen = None
+    if lethal.feasible and lethal.actions:
+        chosen = next((
+            index for solution in lethal.all_solutions
+            for index, route in enumerate(routes[:top_k])
+            if solution and route.actions == solution and not uncompiled(route)
+            and not anchor(index, route)[0].has_uncompiled_tier3_cards
+        ), None)
+    if chosen is not None:
         return {
             "chosen_line_id": chosen,
             "reason": "Gate1: solver found feasible lethal",
-            "lethal_actions": [action.description for action in lethal.actions],
+            "lethal_actions": [action.description for action in routes[chosen].actions],
             "gate": "gate1",
             "gate_reason": "verified_lethal",
             "fallback_reason": None,
@@ -145,7 +147,11 @@ async def gate_and_rerank(
         key=lambda coverage: {CardCoverage.OPAQUE: 0, CardCoverage.PARTIAL_PROXY: 1, CardCoverage.EXACT: 2}[coverage],
         default=CardCoverage.EXACT,
     )
-    if len(by_risk) == 1 and state_coverage is CardCoverage.EXACT:
+    no_uncompiled = state_coverage is CardCoverage.EXACT and not state.secrets and not any(
+        risk.has_uncompiled_tier3_cards or uncompiled(route)
+        for _, route, risk, _ in anchored
+    )
+    if len(by_risk) == 1 and no_uncompiled:
         return {
             "chosen_line_id": best_index,
             "reason": "Gate2: single engine candidate",
@@ -159,12 +165,8 @@ async def gate_and_rerank(
             "token_usage": None,
         }
 
-    no_uncompiled = state_coverage is CardCoverage.EXACT and not any(
-        risk.has_uncompiled_tier3_cards or uncompiled(route)
-        for _, route, risk, _ in anchored
-    )
     if (
-        no_uncompiled
+        no_uncompiled and len(by_risk) > 1
         and gate2_scores[by_risk[0][0]] - gate2_scores[by_risk[1][0]] >= delta_close
     ):
         return {
@@ -183,7 +185,7 @@ async def gate_and_rerank(
     def candidate_coverage(route: Route, risk: RiskAnchors | SolverAnchor) -> CardCoverage:
         if state_coverage is CardCoverage.OPAQUE:
             return CardCoverage.OPAQUE
-        if state_coverage is CardCoverage.PARTIAL_PROXY or bool(risk.has_uncompiled_tier3_cards) or uncompiled(route):
+        if state.secrets or state_coverage is CardCoverage.PARTIAL_PROXY or bool(risk.has_uncompiled_tier3_cards) or uncompiled(route):
             return CardCoverage.PARTIAL_PROXY
         return CardCoverage.EXACT
 
@@ -220,6 +222,7 @@ async def gate_and_rerank(
         unknown_card_texts=unknown_card_texts,
         scene_summary=scene_summary,
         threat_alerts=alerts,
+        kb_context=kb_context() if callable(kb_context) else kb_context,
     )
     try:
         response = await asyncio.wait_for(
