@@ -1,0 +1,83 @@
+"""One consumer per app lifespan. Manual polls share its cursor and lock."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from pathlib import Path
+
+from app.game import StreamingStateAdapter
+from .parsers import LogModeAdapter
+from .watcher import HearthstoneLogWatcher
+
+STALE_AFTER_SECONDS = 30
+
+
+class LiveLogs:
+    def __init__(self, watcher: HearthstoneLogWatcher, adapter: StreamingStateAdapter, modes: LogModeAdapter):
+        self.watcher, self.adapter, self.modes = watcher, adapter, modes
+        self._lock = asyncio.Lock()
+        self._session: Path | None = None
+        self.last_event_at: float | None = None
+        self._connected = False
+        self._error = False
+
+    def status(self) -> dict:
+        if self._error or self.adapter.parse_error:
+            status = "error"
+        elif not self._connected:
+            status = "disconnected"
+        elif self.last_event_at is None:
+            status = "waiting"
+        elif time.time() - self.last_event_at >= STALE_AFTER_SECONDS:
+            status = "stale"
+        elif self.adapter.awaiting_player:
+            status = "waiting"
+        else:
+            status = "live"
+        return {"connected": self._connected, "status": status,
+                "last_event_at": self.last_event_at, "stale_after_seconds": STALE_AFTER_SECONDS}
+
+    async def poll(self) -> int:
+        async with self._lock:
+            events = await self.watcher.poll_once()
+            if self._session != self.watcher.active_session or self.watcher.power_reset:
+                self.adapter.reset()
+                if self._session != self.watcher.active_session:
+                    self.modes.reset()
+                self._session = self.watcher.active_session
+                self.last_event_at = None
+            mtime = self.watcher.power_mtime
+            self._connected = mtime is not None
+            self._error = False
+            event_time = min(time.time(), mtime) if mtime is not None else None
+            for name, line, _ in events:
+                try:
+                    if name == "Power.log":
+                        if self.adapter.consume_power_line(line):
+                            # Reading an old session at startup must not make it fresh.
+                            self.last_event_at = event_time
+                    else:
+                        mode = self.modes.apply(name, line)
+                        self.adapter.state.game_mode = mode.mode
+                        self.adapter.state.ranked_deck_id = mode.decks.ranked_deck_id
+                        if name == "Decks.log" and mode.decks.card_ids and not self.adapter.state.own_drawn_cards:
+                            self.adapter.state.deck_size = len(mode.decks.card_ids)
+                except (ValueError, TypeError, LookupError, AttributeError):
+                    if name == "Power.log":
+                        self.adapter.parse_error = True
+                    self._error = True
+            if self.status()["status"] != "live" or self.adapter.state.game_over:
+                self.adapter.last_gated_summary = None
+            return len(events)
+
+    async def run(self) -> None:
+        while True:
+            try:
+                await self.poll()
+            except Exception as exc:
+                # A transient file/session failure must not kill the polling task.
+                self._error = True
+                self.adapter.last_gated_summary = None
+                logging.warning("Log poll failed (%s)", type(exc).__name__)
+            await asyncio.sleep(self.watcher.interval)

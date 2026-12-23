@@ -138,6 +138,9 @@ class LogModeState:
 
 class LogModeAdapter:
     def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
         self.decks = DecksLogParser()
         self.arena = ArenaLogParser()
         self.state = LogModeState()

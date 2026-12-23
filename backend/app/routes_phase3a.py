@@ -407,7 +407,8 @@ def add_phase3a_routes(
                     threat_weights_by_line[int(line_id)] = weights
             else:
                 threat_weights_by_line = None
-            state = state_from_payload(request.get("state", {}), live=adapter.state)
+            live_game = adapter.state
+            state = state_from_payload(request.get("state", {}), live=live_game)
             state.game_mode = mode_adapter.state.mode
             state.ranked_deck_id = mode_adapter.state.decks.ranked_deck_id
             db = get_store()
@@ -509,12 +510,14 @@ def add_phase3a_routes(
             compiled_card_ids,
         ).value
         result["candidate_coverage"] = candidate_coverage
-        adapter.last_gated_summary = {
-            "match_id": state.match_id or adapter.state.match_id,
-            "candidate_coverage": candidate_coverage,
-            "gate3": {"status": result.get("gate", "not_run"), "reranked": result.get("gate") == "gate3"},
-            "threat_alerts": list(result.get("threat_alerts", [])),
-        }
+        # A new game replaces the state object, even if its external ID was reused.
+        if live_game is adapter.state and state.match_id in (None, live_game.match_id):
+            adapter.last_gated_summary = {
+                "match_id": live_game.match_id,
+                "candidate_coverage": candidate_coverage,
+                "gate3": {"status": result.get("gate", "not_run"), "reranked": result.get("gate") == "gate3"},
+                "threat_alerts": list(result.get("threat_alerts", [])),
+            }
         return {
             **result,
             "risk_anchor_source": "injected" if raw_risk_by_line is not None else "cvar",
