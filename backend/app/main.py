@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +18,7 @@ from app.knowledge.paths import TEMPLATE_DATABASE_PATH
 from app.llm import AsyncDAG, DAGNode, LLMEndpoint, LLMRequest, LLMRouter, schedule_game_over_review
 from app.llm.llama_manager import LlamaServerManager
 from app.logs import HearthstoneLogWatcher, LogModeAdapter
+from app.logs.live import LiveLogs
 from app.routes_phase3a import add_phase3a_routes, state_snapshot
 from app.training import qlora_config
 
@@ -25,13 +26,12 @@ from app.training import qlora_config
 store: KnowledgeStore | None = None
 router = LLMRouter()
 adapter = StreamingStateAdapter()
-log_watcher = HearthstoneLogWatcher()
 mode_adapter = LogModeAdapter()
 llama_manager = LlamaServerManager()
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(app: FastAPI):
     global store
     database_path = get_database_path() if os.environ.get("HS_COPILOT_DATA_DIR") else DATABASE_PATH
     ensure_data_dir(database_path.parent)
@@ -44,9 +44,16 @@ async def lifespan(_: FastAPI):
     bindings = store.llm_bindings()
     if bindings.get("local_endpoint") in router.endpoints:
         router.active = bindings["local_endpoint"]
+    adapter.reset()
+    mode_adapter.reset()
+    app.state.logs = LiveLogs(HearthstoneLogWatcher(), adapter, mode_adapter)
+    consumer = asyncio.create_task(app.state.logs.run(), name="hearthstone-log-consumer")
     try:
         yield
     finally:
+        consumer.cancel()
+        with suppress(asyncio.CancelledError):
+            await consumer
         await llama_manager.stop()
         if store is not None:
             store.connection.close()
@@ -99,12 +106,14 @@ async def health() -> dict[str, Any]:
 
 @app.get("/api/state")
 async def current_state() -> dict[str, Any]:
-    return state_snapshot(adapter, mode_adapter)
+    return {**state_snapshot(adapter, mode_adapter), "log_status": app.state.logs.status()}
 
 
 @app.get("/api/logs/status")
 async def logs_status() -> dict[str, Any]:
+    log_watcher = app.state.logs.watcher
     return {
+        **app.state.logs.status(),
         "roots": [str(root) for root in log_watcher.discovered_roots],
         "active_root": str(log_watcher.active_root) if log_watcher.active_root else None,
         "active_session": str(log_watcher.active_session) if log_watcher.active_session else None,
@@ -117,17 +126,9 @@ async def logs_status() -> dict[str, Any]:
 
 @app.post("/api/logs/poll")
 async def poll_logs() -> dict[str, Any]:
-    events = await log_watcher.poll_once()
-    for name, line, _path in events:
-        if name == "Power.log":
-            adapter.apply(line)
-        else:
-            mode_adapter.apply(name, line)
-            adapter.state.game_mode = mode_adapter.state.mode
-            adapter.state.ranked_deck_id = mode_adapter.state.decks.ranked_deck_id
-            if mode_adapter.state.decks.card_ids:
-                adapter.state.deck_size = len(mode_adapter.state.decks.card_ids)
-    return {"read": len(events), "state": await current_state(), "active_session": str(log_watcher.active_session) if log_watcher.active_session else None}
+    read = await app.state.logs.poll()
+    session = app.state.logs.watcher.active_session
+    return {"read": read, "state": await current_state(), "active_session": str(session) if session else None}
 
 
 @app.post("/api/log/event")

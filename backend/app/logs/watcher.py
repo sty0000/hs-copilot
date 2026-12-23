@@ -74,7 +74,7 @@ def newest_session(logs_root: str | Path) -> Path | None:
     root = Path(logs_root)
     sessions: list[tuple[str, Path]] = []
     try:
-        children = root.iterdir()
+        children = list(root.iterdir())
     except OSError:
         return None
     for child in children:
@@ -103,6 +103,9 @@ class HearthstoneLogWatcher:
         self.active_root: Path | None = None
         self.active_session: Path | None = None
         self._offsets: dict[Path, int] = {}
+        self.power_mtime: float | None = None
+        self.power_reset = False
+        self._power_identity: tuple[int, int] | None = None
         self._stop = asyncio.Event()
 
     @property
@@ -113,6 +116,17 @@ class HearthstoneLogWatcher:
         self._stop.set()
 
     async def poll_once(self) -> list[tuple[str, str, Path]]:
+        events = await asyncio.to_thread(self._read_events)
+        if self.callback:
+            for event in events:
+                result = self.callback(*event)
+                if asyncio.iscoroutine(result):
+                    await result
+        return events
+
+    def _read_events(self) -> list[tuple[str, str, Path]]:
+        self.power_mtime = None
+        self.power_reset = False
         roots = self.discovered_roots
         events: list[tuple[str, str, Path]] = []
         sessions = [(session, root) for root in roots if (session := newest_session(root))]
@@ -128,23 +142,28 @@ class HearthstoneLogWatcher:
         for name in LOG_NAMES:
             path = session / name
             try:
-                size = path.stat().st_size
-                offset = self._offsets.get(path, 0)
-                if size < offset:
-                    offset = 0
-                with path.open("r", encoding="utf-8", errors="replace") as handle:
+                with path.open("rb") as handle:
+                    stat = os.fstat(handle.fileno())
+                    offset = self._offsets.get(path, 0)
+                    if name == "Power.log":
+                        identity = (stat.st_dev, stat.st_ino)
+                        self.power_reset = stat.st_size < offset or identity != self._power_identity
+                        if self.power_reset:
+                            offset = 0
+                    elif stat.st_size < offset:
+                        offset = 0
                     handle.seek(offset)
                     lines = handle.readlines()
-                    self._offsets[path] = handle.tell()
+                    # A writer can be halfway through a tag or UTF-8 code point.
+                    partial = lines.pop() if lines and not lines[-1].endswith(b"\n") else b""
+                    self._offsets[path] = handle.tell() - len(partial)
+                if name == "Power.log":
+                    self._power_identity = identity
+                    self.power_mtime = stat.st_mtime
             except OSError:
                 continue
             for line in lines:
-                event = (name, line.rstrip("\r\n"), path)
-                events.append(event)
-                if self.callback:
-                    result = self.callback(*event)
-                    if asyncio.iscoroutine(result):
-                        await result
+                events.append((name, line.rstrip(b"\r\n").decode("utf-8", errors="replace"), path))
         return events
 
     async def run(self) -> None:

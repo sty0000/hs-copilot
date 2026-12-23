@@ -1,0 +1,44 @@
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { canAnalyze, LogHealth, logState } from '../src/logHealth'
+
+const logs = { connected: true, status: 'live', last_event_at: 1000, stale_after_seconds: 30 }
+const render = (online, status) => renderToStaticMarkup(React.createElement(LogHealth, { online, logs: status }))
+
+describe('Power.log freshness', () => {
+  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(1000_000) })
+  afterEach(() => vi.useRealTimers())
+
+  it('shows service, log health and last event separately', () => {
+    const html = render(true, logs)
+    expect(html).toContain('服务已连接')
+    expect(html).toContain('日志同步中')
+    expect(html).toMatch(/最近事件 \d+:\d+:\d+/)
+    expect(render(false, logs)).toContain('服务离线')
+    expect(render(true, undefined)).toContain('日志未连接')
+    expect(render(true, { ...logs, last_event_at: null })).toContain('最近事件 —')
+  })
+
+  it('disables analysis at the deadline even when snapshots keep arriving', () => {
+    expect(canAnalyze({ log_status: logs })).toBe(true)
+    vi.advanceTimersByTime(30_000)
+    expect(logState(logs)).toBe('stale')
+    expect(canAnalyze({ log_status: logs })).toBe(false)
+    expect(render(true, logs)).toContain('日志已停滞')
+    expect(canAnalyze({ log_status: { ...logs, last_event_at: 1030 } })).toBe(true)
+  })
+
+  it.each(['waiting', 'disconnected', 'error', 'stale'])('blocks shortcuts and suggestions when %s', status => {
+    const log_status = { ...logs, status }
+    expect(canAnalyze({ log_status })).toBe(false)
+    expect(render(true, log_status)).toContain('战术建议已暂停')
+  })
+
+  it('fails closed without a live game or a timestamp', () => {
+    expect(canAnalyze({})).toBe(false)
+    expect(canAnalyze({ log_status: { ...logs, last_event_at: null } })).toBe(false)
+    expect(canAnalyze({ log_status: logs, game_over: true })).toBe(false)
+    expect(canAnalyze({ log_status: { ...logs, connected: false } })).toBe(false)
+  })
+})

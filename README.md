@@ -50,7 +50,9 @@ $env:PYTHONPATH = "backend"
 $env:HS_LOGS_DIR = 'D:\ProgramFIles\Hearthstone\Logs'
 ```
 
-通过 `GET /api/logs/status` 可查看当前发现结果；`POST /api/logs/poll` 只做增量读取。
+服务启动后，每 0.5 秒自动增量读取日志。`POST /api/logs/poll` 与后台任务共用同一读取位置，手动轮询不会重复消费事件。
+
+`GET /api/logs/status` 可查看日志发现结果。`/api/state` 和 WebSocket 快照中的 `log_status` 分别报告 Power.log 可读性、同步状态和最近有效事件所在批次的文件修改时间（Unix 秒）。观战、己方身份未确认、解析异常或连续 30 秒无有效对局事件时，悬浮窗暂停战术建议。服务连接状态单独显示。
 
 ## 本地 llama.cpp
 

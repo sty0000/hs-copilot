@@ -8,6 +8,13 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Iterable
 
+from hearthstone.enums import BlockType, CardType, GameTag as T, OptionType, State, Zone
+from hslog import packets, tokens
+from hslog.parser import LogParser
+from hslog.player import coerce_to_entity_id
+
+from .powerlog import KEYWORDS as POWER_KEYWORDS, LOG_RECORD, PARSE_ERRORS, initial_tags
+
 try:
     from app.core.contracts import CandidateLine, CardCoverage
 except ImportError:  # Keep the engine usable on the pre-contract baseline.
@@ -326,30 +333,65 @@ class StreamingStateAdapter:
     """把 hslog Power.log、结构化事件与简化回放收敛为 GameState。"""
 
     def __init__(self) -> None:
-        self.state = GameState()
+        self._game_number = 0
+        self.reset()
+
+    def reset(self, match_id: str | None = None) -> None:
+        self.state = GameState(match_id=match_id)
         self.completed_steps: list[str] = []
         self.events: list[dict[str, Any]] = []
-        self.match_id: str | None = None
+        self.match_id = match_id
         self.last_gated_summary: dict[str, Any] | None = None
-        self._hslog_parser: Any = None
+        self._last_reviewed_match = None
+        self._hslog_parser: LogParser | None = None
+        self._spectating = False
+        self.parse_error = False
         self._entity_cards: dict[int, str] = {}
-        self._entity_controllers: dict[int, int] = {}
-        self._entity_zones: dict[int, str] = {}
+        self._entity_tags: dict[int, dict] = {}
+        self._visible_cards: dict[int, Card] = {}
         self._player_entities: dict[int, int] = {}
         self._my_player_id: int | None = None
-        self._processed_packets: set[tuple[int, int]] = set()
+
+    @property
+    def awaiting_player(self) -> bool:
+        return self._spectating or (self._hslog_parser is not None and self._my_player_id is None)
 
     def apply(self, event: dict[str, Any] | str, log_name: str = "Power.log") -> GameState:
-        if isinstance(event, str):
-            if _looks_like_power_log(event) and log_name.lower() == "power.log":
-                self._apply_power_line(event)
-                return self.state
-            event = self._parse_line(event)
-        self.events.append(event)
-        self._apply_event(event)
+        if isinstance(event, str) and log_name.lower() == "power.log":
+            self.consume_power_line(event)
+        else:
+            self._apply_event(self._parse_line(event) if isinstance(event, str) else event)
         return self.state
 
-    def _apply_event(self, event: dict[str, Any]) -> None:
+    def consume_power_line(self, line: str) -> bool:
+        """Return whether a game event was consumed, excluding duplicated task-list records."""
+        line = line.lstrip("\ufeff").rstrip("\r\n")
+        if tokens.SPECTATOR_MODE_TOKEN in line[:48]:
+            self.reset()
+            self._spectating = not line.endswith((tokens.SPECTATOR_MODE_END_MODE, tokens.SPECTATOR_MODE_END_GAME))
+            return False
+        if self._spectating:
+            return False
+        record = LOG_RECORD.match(line)
+        if not record:
+            return self._apply_event(self._parse_line(line))
+        if record["stream"] != "GameState":
+            return False
+        if record["method"] == "DebugPrintPower" and record["body"].strip() == "CREATE_GAME":
+            self._game_number += 1
+            self.reset(str(self._game_number))
+            self._hslog_parser = LogParser()
+        if self._hslog_parser is None or self.parse_error:
+            return False
+        try:
+            return self._apply_power_line(line, record["body"])
+        except PARSE_ERRORS:
+            # A damaged game cannot provide reliable recommendations. Never log the raw line.
+            self.parse_error = True
+            self.last_gated_summary = None
+            return False
+
+    def _apply_event(self, event: dict[str, Any]) -> bool:
         kind = str(event.get("type", event.get("event", ""))).upper()
         if kind in {"TURN_START", "BEGIN_TURN", "TURN_BEGIN"}:
             self.state.turn = int(event.get("turn", self.state.turn + 1))
@@ -359,13 +401,9 @@ class StreamingStateAdapter:
             card_id = str(event.get("card_id", event.get("cardId", "")))
             card_owner = event.get("player")
             is_own_play = card_owner in {None, "me", "self", 1, "1"}
-            if card_id:
-                (self.state.own_played_cards if is_own_play else self.state.opponent_played_cards).append(card_id)
-                self.state.played_cards.append(card_id)
-            self.completed_steps.append(f"play:{card_id}")
+            self._record_play(card_id, is_own_play)
             if is_own_play:
                 _remove_one_card(self.state.hand, card_id)
-                _remove_one_value(self.state.own_drawn_cards, card_id)
         elif kind in {"ATTACK", "ATTACKED"}:
             self.completed_steps.append(f"attack:{event.get('attacker', '')}")
         elif kind in {"DRAW", "CARD_DRAWN"}:
@@ -380,161 +418,161 @@ class StreamingStateAdapter:
             player = event.get("player", "me")
             _deal_hero_damage(self.state, amount, friendly=player in {"me", "self", 1, "1"})
         elif kind in {"GAME_START", "MATCH_START", "CREATE_GAME"}:
-            self.match_id = str(event.get("match_id", event.get("matchId", ""))) or self.match_id
-            self.state.match_id = self.match_id
-            self.state.game_over = False
+            match_id = event.get("match_id", event.get("matchId"))
+            self.reset(str(match_id) if match_id is not None else None)
         elif kind in {"GAME_OVER", "MATCH_END", "GAME_END"}:
             self.completed_steps.append("game_over")
             self.state.game_over = True
+        else:
+            return False
+        self.events.append(event)
+        return True
 
-    def _apply_power_line(self, line: str) -> None:
-        try:
-            from hslog import parser as hslog_parser
-            from hslog.exceptions import ParsingError, RegexParsingError
-            from hslog.packets import Block, CreateGame, FullEntity, MetaData, ShowEntity, TagChange
-        except ImportError:
-            self._apply_event(self._parse_line(line))
-            return
-        if self._hslog_parser is None:
-            self._hslog_parser = hslog_parser.LogParser()
-        try:
-            self._hslog_parser.read_line(line)
-        except (ValueError, RuntimeError, IndexError, KeyError, ParsingError, RegexParsingError):
-            return
-        game_meta = getattr(self._hslog_parser, "game_meta", {})
-        if game_meta:
-            self.state.game_mode = str(game_meta.get("GameType", self.state.game_mode))
-        packet_tree = self._hslog_parser.games[-1] if self._hslog_parser.games else None
-        if packet_tree is None:
-            return
-        packets = list(packet_tree.recursive_iter())
-        for packet in packets:
-            packet_key = (id(packet_tree), int(getattr(packet, "packet_id", -1)))
-            if packet_key in self._processed_packets:
-                continue
-            self._processed_packets.add(packet_key)
-            if isinstance(packet, CreateGame):
-                if packet.packet_id == 1 and self.match_id != str(len(self._hslog_parser.games)):
-                    self.match_id = str(len(self._hslog_parser.games))
-                    self.state = GameState(match_id=self.match_id, game_mode=self.state.game_mode)
-                    self.last_gated_summary = None
-                    self._entity_cards.clear()
-                    self._entity_controllers.clear()
-                    self._entity_zones.clear()
-                    self._my_player_id = None
-                self.state.match_id = self.match_id
-                self.state.game_over = False
-            elif isinstance(packet, MetaData) and str(packet.meta).upper().endswith("FORMAT"):
-                self.state.game_mode = str(packet.data)
-            elif isinstance(packet, (FullEntity, ShowEntity)):
-                self._entity_cards[int(packet.entity)] = str(packet.card_id)
-                self._update_card_from_packet(packet)
-            elif isinstance(packet, TagChange):
-                self._apply_tag_change(packet)
-            elif isinstance(packet, Block):
-                block_type = str(getattr(packet.type, "name", packet.type)).upper()
-                if "PLAY" in block_type and packet.entity is not None:
-                    card_id = self._entity_cards.get(int(packet.entity), "")
-                    if card_id:
-                        controller = self._entity_controllers.get(int(packet.entity))
-                        player = "me" if self._my_player_id is None or controller == self._my_player_id else "opponent"
-                        self._apply_event({"type": "PLAY_CARD", "card_id": card_id, "player": player})
-                elif "ATTACK" in block_type:
-                    self.completed_steps.append(f"attack:{packet.entity}")
+    def _apply_power_line(self, line: str, body: str) -> bool:
+        parser = self._hslog_parser
+        assert parser is not None
+        # hslog 1.20 mutates the current packet for each tag= line. Consume the
+        # delta, never mark a whole packet done or walk the growing tree again.
+        ps = parser._parsing_state
+        previous_block = ps.current_block
+        packet = parser.read_line(line)
+        if body.startswith("Player EntityID="):
+            player = ps.entity_packet
+            self._player_entities[coerce_to_entity_id(player.entity)] = player.player_id
+            players = ps.game_packet.players
+            humans = [p.player_id for p in players if p.lo != 0]
+            if len(players) == 2 and len(humans) == 1:
+                self._bind_player(humans[0])
+        elif body.startswith("tag="):
+            entity = ps.entity_packet
+            eid = coerce_to_entity_id(entity.entity)
+            tag, value = entity.tags[-1]
+            self._update_tag(eid, tag, value)
+        elif isinstance(packet, (packets.FullEntity, packets.ShowEntity, packets.ChangeEntity)):
+            eid = coerce_to_entity_id(packet.entity)
+            self._entity_cards[eid] = packet.card_id or ""
+            self._entity_tags.setdefault(eid, {}).update(initial_tags(packet))
+            self._project_entity(eid)
+        elif isinstance(packet, packets.TagChange):
+            if not isinstance(packet.entity, int):
+                return False
+            self._update_tag(packet.entity, packet.tag, packet.value)
+        elif isinstance(packet, packets.HideEntity):
+            self._entity_cards.pop(packet.entity, None)
+            self._update_tag(packet.entity, T.ZONE, packet.zone)
+        elif isinstance(packet, packets.Option) and packet.optype == "option" and packet.type == OptionType.POWER:
+            # A local action's source identifies our controller. Targets, the
+            # first player and arbitrary revealed cards are not ownership signals.
+            tags = self._entity_tags.get(packet.entity, {}) if isinstance(packet.entity, int) else {}
+            if tags.get(T.ZONE) == Zone.HAND or (tags.get(T.ZONE) == Zone.PLAY and tags.get(T.CARDTYPE) == CardType.HERO_POWER):
+                self._bind_player(tags.get(T.CONTROLLER))
+        elif isinstance(previous_block, packets.Block) and body in {"BLOCK_END", "ACTION_END"}:
+            self._finish_block(previous_block)
+        else:
+            return body == "CREATE_GAME"
+        return True
 
-    def _update_card_from_packet(self, packet: Any) -> None:
-        entity_id = int(packet.entity)
-        card_id = self._entity_cards.get(entity_id, "")
-        controller = self._entity_controllers.get(entity_id)
-        own = controller == self._my_player_id if self._my_player_id is not None else True
-        for tag in getattr(packet, "tags", []):
-            name = str(tag.tag).upper()
-            if name == "CONTROLLER":
-                self._entity_controllers[entity_id] = int(tag.value)
-                own = self._my_player_id is None or int(tag.value) == self._my_player_id
-            elif name == "ZONE":
-                next_zone = str(tag.value).upper()
-                previous_zone = self._entity_zones.get(entity_id, "")
-                self._entity_zones[entity_id] = next_zone
-                if next_zone.endswith("HAND") and card_id and own:
-                    _remove_one_card(self.state.hand, card_id)
-                    self.state.hand.append(Card(card_id, card_id))
-                    if previous_zone.endswith("DECK"):
-                        self.state.own_drawn_cards.append(card_id)
-                elif next_zone.endswith("DECK") and own:
-                    self.state.deck_size = min(self.state.deck_size, 30)
-                elif next_zone.endswith("PLAY"):
-                    target = self._find_card(entity_id)
-                    if target:
-                        target.can_attack = "Charge" in target.tags
-            elif name in {"ATK", "HEALTH"}:
-                target = self._find_card(entity_id)
-                if target:
-                    setattr(target, "attack" if name == "ATK" else "health", int(tag.value))
-            elif name in KEYWORDS:
-                target = self._find_card(entity_id)
-                if target:
-                    enabled = str(tag.value).lower() not in {"0", "false"}
-                    if enabled:
-                        target.tags.add(name)
-                    else:
-                        target.tags.discard(name)
-
-    def _find_card(self, entity_id: int) -> Card | None:
-        card_id = self._entity_cards.get(entity_id)
-        for card in (*self.state.hand, *self.state.board, *self.state.opponent_board):
-            if card.card_id == card_id:
-                return card
-        return None
-
-    def _apply_tag_change(self, packet: Any) -> None:
-        entity_id = int(packet.entity) if isinstance(packet.entity, int) else None
-        tag = str(packet.tag).upper()
-        value = str(packet.value)
-        if tag == "CONTROLLER" and entity_id is not None:
-            self._entity_controllers[entity_id] = int(value)
-            if self._my_player_id is None:
-                self._my_player_id = int(value)
-        if tag == "CURRENT_PLAYER" and value.lower() in {"1", "true"}:
-            self.state.current_player = "me" if entity_id == self._my_player_id else "opponent"
-        if tag in {"TURN", "TURN_NUMBER"}:
-            try:
-                self.state.turn = max(1, int(value))
-                self.state.mana = min(self.state.turn, 10)
-            except ValueError:
-                pass
-        if entity_id is None:
+    def _bind_player(self, controller: int | None) -> None:
+        if not controller or controller not in self._player_entities.values():
             return
-        controller = self._entity_controllers.get(entity_id)
-        own = controller == self._my_player_id if self._my_player_id is not None else True
-        if tag == "ZONE":
-            card_id = self._entity_cards.get(entity_id)
-            if not card_id:
+        if self._my_player_id is not None:
+            if controller != self._my_player_id:
+                # Conflicting local action sources cannot establish a safe perspective.
+                self.reset()
+                self.parse_error = True
+            return
+        self._my_player_id = controller
+        for eid in self._entity_tags:
+            self._project_entity(eid)
+
+    def _update_tag(self, eid: int, tag: T, value: int) -> None:
+        tags = self._entity_tags.setdefault(eid, {})
+        previous_zone = tags.get(T.ZONE)
+        tags[tag] = value
+        if tag == T.TURN:
+            self.state.turn = max(1, int(value))
+            self.state.mana = min(self.state.turn, 10)
+        elif tag == T.STATE and value == State.COMPLETE:
+            self._apply_event({"type": "GAME_OVER"})
+        if (tag == T.ZONE and previous_zone == Zone.DECK and value == Zone.HAND
+                and self._my_player_id is not None and tags.get(T.CONTROLLER) == self._my_player_id
+                and self._entity_cards.get(eid)):
+            self.state.own_drawn_cards.append(self._entity_cards[eid])
+        self._project_entity(eid)
+
+    def _project_entity(self, eid: int) -> None:
+        if self._my_player_id is None:
+            return
+        tags = self._entity_tags.get(eid, {})
+        if eid in self._player_entities:
+            own = self._player_entities[eid] == self._my_player_id
+            if tags.get(T.CURRENT_PLAYER):
+                self.state.current_player = "me" if own else "opponent"
+            if own and T.RESOURCES in tags:
+                self.state.mana = max(0, tags[T.RESOURCES] - tags.get(T.RESOURCES_USED, 0))
+            return
+        controller, zone, kind = tags.get(T.CONTROLLER), tags.get(T.ZONE), tags.get(T.CARDTYPE)
+        card_id = self._entity_cards.get(eid)
+        own = controller == self._my_player_id
+        destination = None
+        if card_id and controller in self._player_entities.values():
+            if zone == Zone.HAND and own:
+                destination = self.state.hand
+            elif zone == Zone.PLAY and kind == CardType.MINION:
+                destination = self.state.board if own else self.state.opponent_board
+            elif zone == Zone.PLAY and kind == CardType.HERO and T.HEALTH in tags:
+                hp = tags[T.HEALTH] - tags.get(T.DAMAGE, 0)
+                if own:
+                    self.state.hero_health, self.state.hero_armor = hp, tags.get(T.ARMOR, 0)
+                else:
+                    self.state.opponent_health, self.state.opponent_armor = hp, tags.get(T.ARMOR, 0)
+
+        card = self._visible_cards.get(eid)
+        if card is not None and (destination is None or not any(item is card for item in destination)):
+            for cards in (self.state.hand, self.state.board, self.state.opponent_board):
+                if cards is not destination:
+                    cards[:] = [item for item in cards if item is not card]
+        if destination is None:
+            self._visible_cards.pop(eid, None)
+            return
+        if card is None:
+            card = self._visible_cards[eid] = Card(card_id, card_id, coverage=CardCoverage.PARTIAL_PROXY)
+        if not any(item is card for item in destination):
+            destination.append(card)
+        card.name = card.card_id = card_id
+        card.card_type = getattr(kind, "name", "")
+        card.is_spell = kind == CardType.SPELL
+        card.cost = tags.get(T.COST, 0)
+        card.attack = tags.get(T.ATK, 0)
+        card.health = tags.get(T.HEALTH, 0) - tags.get(T.DAMAGE, 0)
+        card.tags = {name for key, name in POWER_KEYWORDS.items() if tags.get(key)}
+        card.can_attack = not tags.get(T.EXHAUSTED, 0)
+
+    def _finish_block(self, block: packets.Block) -> None:
+        if not isinstance(block.entity, int) or self._my_player_id is None:
+            return
+        eid = block.entity
+        if block.type == BlockType.ATTACK:
+            self.completed_steps.append(f"attack:{eid}")
+        elif block.type == BlockType.PLAY:
+            # The public reveal may occur inside PLAY, after BLOCK_START.
+            tags = self._entity_tags.get(eid, {})
+            controller, card_id = tags.get(T.CONTROLLER), self._entity_cards.get(eid)
+            if not card_id or controller not in self._player_entities.values():
                 return
-            previous_zone = self._entity_zones.get(entity_id, "")
-            next_zone = value.upper()
-            self._entity_zones[entity_id] = next_zone
-            card = next((item for item in (*self.state.hand, *self.state.board, *self.state.opponent_board) if item.card_id == card_id), None)
-            target = "HAND" if next_zone.endswith("HAND") else ("BOARD" if next_zone.endswith("PLAY") else "OTHER")
-            if card:
-                _remove_one_card(self.state.hand, card_id)
-                _remove_one_card(self.state.board, card_id)
-                _remove_one_card(self.state.opponent_board, card_id)
-            else:
-                card = Card(card_id, card_id)
-            if target == "HAND" and own:
-                self.state.hand.append(card)
-                if previous_zone.endswith("DECK"):
-                    self.state.own_drawn_cards.append(card_id)
-            elif target == "BOARD":
-                (self.state.board if own else self.state.opponent_board).append(card)
-        elif tag in {"ATK", "HEALTH"}:
-            card = self._find_card(entity_id)
-            if card:
-                try:
-                    setattr(card, "attack" if tag == "ATK" else "health", int(value))
-                except ValueError:
-                    pass
+            own = controller == self._my_player_id
+            if not own and tags.get(T.ZONE) not in {Zone.PLAY, Zone.GRAVEYARD}:
+                return
+            self._record_play(card_id, own)
+
+    def _record_play(self, card_id: str, own: bool) -> None:
+        if not card_id:
+            return
+        (self.state.own_played_cards if own else self.state.opponent_played_cards).append(card_id)
+        self.state.played_cards.append(card_id)
+        self.completed_steps.append(f"play:{card_id}")
+        if own:
+            _remove_one_value(self.state.own_drawn_cards, card_id)
 
     @staticmethod
     def _parse_line(line: str) -> dict[str, Any]:
@@ -553,24 +591,6 @@ class StreamingStateAdapter:
                 except ValueError:
                     event[key] = value.strip("\"'")
         return event
-
-    def reset(self) -> None:
-        self.state = GameState()
-        self.completed_steps.clear()
-        self.events.clear()
-        self.match_id = None
-        self.last_gated_summary = None
-        self._hslog_parser = None
-        self._entity_cards.clear()
-        self._entity_controllers.clear()
-        self._entity_zones.clear()
-        self._player_entities.clear()
-        self._my_player_id = None
-        self._processed_packets.clear()
-
-
-def _looks_like_power_log(line: str) -> bool:
-    return bool(re.match(r"^[DWE] \d{2}:\d{2}:\d{2}(?:\.\d+)? .*\(\) - ", line))
 
 
 def hand_probability(remaining_copies: int, deck_size: int, draws: int) -> float:

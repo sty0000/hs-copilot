@@ -1,7 +1,6 @@
 """Offline, one-step verification of the GameState stream of a Hearthstone Power.log."""
 from __future__ import annotations
 
-import re
 from collections import Counter
 from copy import copy
 from dataclasses import dataclass, field, replace
@@ -12,12 +11,13 @@ from typing import Iterable, Mapping
 
 from hearthstone.enums import BlockType, CardType, GameTag as T, Step, Zone
 from hslog import packets
-from hslog.exceptions import ExporterError, MissingPlayerData, ParsingError
+from hslog.exceptions import ExporterError, MissingPlayerData
 from hslog.export import EntityTreeExporter
 from hslog.parser import LogParser
 from hslog.player import PlayerReference, coerce_to_entity_id
 
 from .engine import Action, Card, GameState, advance_turn, apply_action, legal_actions
+from .powerlog import KEYWORDS, LOG_RECORD, PARSE_ERRORS, initial_tags
 
 
 class OutOfScopeReason(str, Enum):
@@ -46,12 +46,6 @@ class OutOfScopeReason(str, Enum):
 
 Reason = OutOfScopeReason
 ACTIONS = {BlockType.ATTACK, BlockType.PLAY, BlockType.FATIGUE}
-KEYWORDS = {
-    T.DIVINE_SHIELD: "Divine Shield", T.TAUNT: "Taunt", T.RUSH: "Rush", T.CHARGE: "Charge",
-    T.WINDFURY: "Windfury", T.POISONOUS: "Poisonous", T.LIFESTEAL: "Lifesteal",
-    T.SPELLPOWER: "Spell Damage", T.REBORN: "Reborn", T.STEALTH: "Stealth",
-    T.BATTLECRY: "Battlecry", T.DEATHRATTLE: "Deathrattle",
-}
 # Small, explicit effects from the classic rules subset. Never infer damage or
 # cost from the actual outcome of the block being checked.
 SPELLS = {
@@ -335,7 +329,7 @@ class ShadowExporter(EntityTreeExporter):
             if packet.type == BlockType.PLAY and actor and source == eid and not actor.card_id:
                 # Look ahead only for this entity's identity and revealed base tags.
                 show = next(p for p in _nested(packet) if isinstance(p, packets.ShowEntity) and p.entity == eid)
-                tags = {k: v for k, v in show.tags if k in BASE_TAGS}
+                tags = {k: v for k, v in initial_tags(show).items() if k in BASE_TAGS}
                 tags.update(actor.tags)
                 actor = replace(actor, card_id=cid, tags=MappingProxyType(tags),
                                 owner=actor.owner or tags.get(T.CONTROLLER, 0))
@@ -660,11 +654,6 @@ def _differences(cp, me, other):
     return diffs
 
 
-_LOG = re.compile(r"^[DWE] [\d:.]+ (?P<stream>\w+)\.(?P<method>\w+)\(\) -\s*(?P<body>.*)$")
-_PARSE_ERRORS = (ParsingError, MissingPlayerData, LookupError, ValueError, TypeError,
-                 AttributeError, AssertionError, NotImplementedError)
-
-
 @dataclass
 class Replay:
     checkpoints: list[Checkpoint] = field(default_factory=list)
@@ -689,13 +678,13 @@ def parse_powerlog(lines: Iterable[str]) -> Replay:
         try:
             parser.flush()
             exporter.export()
-        except (ExporterError, EntityTreeExporter.EntityNotFound, *_PARSE_ERRORS) as exc:
+        except (ExporterError, EntityTreeExporter.EntityNotFound, *PARSE_ERRORS) as exc:
             result.errors.append({"game": result.games, "stage": "export", "error": type(exc).__name__})
         result.checkpoints.extend(exporter.checkpoints)
         result.anonymous_tags.update(exporter.anonymous_tags)
 
     for number, line in enumerate(lines, 1):
-        match = _LOG.match(line.lstrip("\ufeff"))
+        match = LOG_RECORD.match(line.lstrip("\ufeff"))
         if not match:
             continue
         if match["stream"] == "PowerTaskList":
@@ -718,7 +707,7 @@ def parse_powerlog(lines: Iterable[str]) -> Replay:
                     current.implicit_end = True
                     current = current.parent
             parser.read_line(line.lstrip("\ufeff").rstrip("\r\n"))
-        except _PARSE_ERRORS as exc:
+        except PARSE_ERRORS as exc:
             # Never trust later state in a damaged tree. Restart at the next game.
             bad_line = number
             result.errors.append({"game": result.games, "stage": "parse", "line": number,

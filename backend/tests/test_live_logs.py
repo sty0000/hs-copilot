@@ -1,0 +1,211 @@
+"""Synthetic GameState lines only. Never inspect installed game sessions."""
+import asyncio
+import json
+import os
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import main
+from app.game import StreamingStateAdapter
+from app.game.replay_diff import parse_powerlog
+from app.logs import HearthstoneLogWatcher, LogModeAdapter
+from app.logs.live import LiveLogs, STALE_AFTER_SECONDS
+from app.routes_phase3a import state_snapshot
+
+
+def record(body, method="DebugPrintPower"):
+    return f"D 01:02:03.0000000 GameState.{method}() - {body}\n"
+
+
+def entity(eid, cid, **tags):
+    return [record(f"FULL_ENTITY - Creating ID={eid} CardID={cid}"),
+            *(record(f"    tag={tag} value={value}") for tag, value in tags.items())]
+
+
+def opening():
+    return [record("CREATE_GAME"), record("GameEntity EntityID=1"), record("    tag=TURN value=3"),
+            record("Player EntityID=2 PlayerID=1 GameAccountId=[hi=1 lo=11]"),
+            record("Player EntityID=3 PlayerID=2 GameAccountId=[hi=2 lo=22]"),
+            record("    tag=RESOURCES value=5"), record("    tag=RESOURCES_USED value=2"),
+            *entity(4, "ENEMY_HIDDEN", CONTROLLER=1, ZONE="HAND", CARDTYPE="MINION"),
+            *entity(5, "SECRET_DECK", ZONE="DECK", CONTROLLER=1),
+            *entity(6, "OWN", ZONE="HAND", CARDTYPE="MINION", CONTROLLER=2, COST=0, ATK=0, HEALTH=4)]
+
+
+def local_action():
+    return [record("id=1", "DebugPrintOptions"), record("option 1 type=POWER mainEntity=6", "DebugPrintOptions")]
+
+
+def test_real_hslog_stream_projects_only_confirmed_public_entities():
+    adapter, modes = StreamingStateAdapter(), LogModeAdapter()
+    for line in opening():
+        adapter.apply(line)
+    assert adapter.state.hand == []  # First controller does not establish our identity.
+    for line in local_action():
+        adapter.apply(line)
+    own, = adapter.state.hand
+    assert (own.card_id, own.cost, own.attack, own.health) == ("OWN", 0, 0, 4)
+    assert (adapter.state.turn, adapter.state.mana) == (3, 3)
+    for line in entity(7, "WALL", ZONE="PLAY", ATK=3, CONTROLLER=1, CARDTYPE="MINION", HEALTH=6, TAUNT=1):
+        adapter.apply(line)
+    wall, = adapter.state.opponent_board
+    assert (wall.attack, wall.health, wall.taunt) == (3, 6, True)
+    adapter.apply(record("TAG_CHANGE Entity=7 tag=DAMAGE value=2"))
+    adapter.apply(record("TAG_CHANGE Entity=7 tag=ATK value=9").replace("GameState.", "PowerTaskList."))
+    assert (wall.attack, wall.health) == (3, 4)
+    public = json.dumps(state_snapshot(adapter, modes))
+    assert "ENEMY_HIDDEN" not in public and "SECRET_DECK" not in public
+    assert not adapter.parse_error
+
+
+def test_play_reveal_is_counted_once_and_agrees_with_replay():
+    lines = [*opening(), *local_action(), *entity(8, "", CONTROLLER=1, ZONE="HAND"),
+             record("BLOCK_START BlockType=PLAY Entity=8 EffectCardId= EffectIndex=-1 Target=0 SubOption=-1"),
+             record("SHOW_ENTITY - Updating Entity=8 CardID=REVEALED"),
+             record("    tag=CONTROLLER value=1"), record("    tag=CARDTYPE value=MINION"),
+             record("    tag=ZONE value=PLAY"), record("    tag=HEALTH value=5"), record("BLOCK_END")]
+    adapter = StreamingStateAdapter()
+    for line in lines:
+        adapter.apply(line)
+    replay = parse_powerlog(lines)
+    assert not replay.errors
+    checkpoint, = replay.checkpoints
+    assert adapter.state.opponent_played_cards == [checkpoint.post.entities[8].card_id] == ["REVEALED"]
+    assert adapter.state.opponent_board[0].health == 5
+    assert not adapter.state.own_played_cards
+
+
+def test_spectator_and_conflicting_action_sources_do_not_expose_a_hand():
+    adapter = StreamingStateAdapter()
+    adapter.apply("D 01:02:03.0000000 ================== Start Spectator Game")
+    for line in opening() + local_action():
+        adapter.apply(line)
+    assert adapter.awaiting_player and not adapter.state.hand
+    adapter.apply("D 01:02:04.0000000 ================== End Spectator Game")
+    for line in opening() + local_action():
+        adapter.apply(line)
+    assert [card.card_id for card in adapter.state.hand] == ["OWN"]
+    adapter.apply(record("option 2 type=POWER mainEntity=4", "DebugPrintOptions"))
+    assert adapter.parse_error and not adapter.state.hand
+
+
+@pytest.mark.parametrize("start", [{"type": "GAME_START", "match_id": "same"},
+                                   {"event": "MATCH_START"}, "CREATE_GAME matchId=new", record("CREATE_GAME")])
+def test_every_start_clears_previous_game_even_with_missing_or_reused_id(start):
+    adapter = StreamingStateAdapter()
+    adapter.apply({"type": "GAME_START", "match_id": "same"})
+    adapter.apply("PLAY_CARD card_id=OLD")
+    adapter.apply("GAME_OVER")
+    adapter.last_gated_summary = {"match_id": "same", "candidate_coverage": "exact"}
+    adapter.apply(start)
+    assert adapter.last_gated_summary is None and not adapter.completed_steps
+    assert not adapter.state.played_cards and not adapter.state.game_over
+    assert "OLD" not in str(adapter.events)
+
+
+@pytest.fixture
+def power(tmp_path, monkeypatch):
+    root = tmp_path / "Logs"
+    monkeypatch.setenv("HS_LOGS_DIR", str(root))
+    session = root / "Hearthstone_2026_01_01_01_00_00"
+    session.mkdir(parents=True)
+    return session / "Power.log"
+
+
+@pytest.mark.asyncio
+async def test_poll_serializes_split_lines_and_resets_after_rotation(power):
+    adapter = StreamingStateAdapter()
+    logs = LiveLogs(HearthstoneLogWatcher(), adapter, LogModeAdapter())
+    await logs.poll()
+    assert logs.status()["status"] == "disconnected"
+    power.write_bytes("".join(opening() + local_action()).encode() + record("TAG_CHANGE Entity=6 tag=ATK value=10")[:-2].encode())
+    await logs.poll()
+    assert adapter.state.hand[0].attack == 0
+    with power.open("ab") as handle:
+        handle.write(b"0\n")
+    assert sorted(await asyncio.gather(logs.poll(), logs.poll())) == [0, 1]
+    assert adapter.state.hand[0].attack == 10
+    power.write_bytes(b"TURN_START turn=2\n")
+    await logs.poll()
+    assert adapter.state.turn == 2 and not adapter.state.hand
+    newer = power.parent.parent / "Hearthstone_2026_02_01_01_00_00"
+    newer.mkdir()
+    (newer / "Power.log").touch()
+    await logs.poll()
+    assert logs.status()["status"] == "waiting" and logs.last_event_at is None
+
+
+@pytest.mark.asyncio
+async def test_waits_for_local_action_and_quarantines_a_bad_game_until_next_start(power):
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter())
+    power.write_bytes("".join(opening()).encode())
+    await logs.poll()
+    assert logs.status()["status"] == "waiting"
+    with power.open("ab") as handle:
+        handle.write("".join(local_action()).encode())
+    await logs.poll()
+    assert logs.status()["status"] == "live"
+    with power.open("ab") as handle:
+        handle.write(record("Player EntityID=bad").encode())
+    await logs.poll()
+    assert logs.status()["status"] == "error"
+    with power.open("ab") as handle:
+        handle.write("".join(opening() + local_action()).encode())
+    await logs.poll()
+    assert logs.status()["status"] == "live" and logs.adapter.match_id == "2"
+
+
+@pytest.mark.asyncio
+async def test_old_power_and_unrelated_files_cannot_signal_live(power):
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter())
+    power.write_bytes(b"TURN_START turn=3\n")
+    old = time.time() - STALE_AFTER_SECONDS - 10
+    os.utime(power, (old, old))
+    await logs.poll()
+    assert logs.status()["status"] == "stale"
+    previous = logs.last_event_at
+    (power.parent / "Decks.log").write_bytes(b"selectedDeckId=abc\n")
+    with power.open("a") as handle:
+        handle.write(record("CREATE_GAME").replace("GameState.", "PowerTaskList."))
+    await logs.poll()
+    assert logs.last_event_at == previous and logs.status()["status"] == "stale"
+    with power.open("a") as handle:
+        handle.write("TURN_START turn=4\n")
+    await logs.poll()
+    assert logs.status()["status"] == "live"
+
+
+def test_lifespan_consumes_without_poll_and_stops_after_shutdown(power, monkeypatch):
+    monkeypatch.setattr(main, "DATABASE_PATH", power.parent.parent / "test.db")
+    monkeypatch.setattr(main, "HearthstoneLogWatcher", lambda: HearthstoneLogWatcher(interval=0.05))
+    tasks = []
+    run = LiveLogs.run
+
+    async def capture_task(logs):
+        tasks.append(asyncio.current_task())
+        await run(logs)
+
+    monkeypatch.setattr(LiveLogs, "run", capture_task)
+    power.write_bytes(b"GAME_START match_id=one\nPLAY_CARD card_id=A\n")
+    with TestClient(main.app) as client:
+        with client.websocket_connect("/ws/events") as socket:
+            for _ in range(5):
+                snapshot = socket.receive_json()
+                if snapshot["log_status"]["status"] == "live":
+                    break
+            assert snapshot["live_tracker"]["own_played_counts"] == {"A": 1}
+            assert snapshot["log_status"]["last_event_at"] is not None
+            assert client.get("/api/logs/status").json()["connected"]
+            assert client.post("/api/logs/poll").json()["read"] == 0
+            with power.open("ab") as handle:
+                handle.write(b"GAME_START match_id=two\nTURN_START turn=4\n")
+            for _ in range(5):
+                state = client.get("/api/state").json()
+                if state["match_id"] == "two":
+                    break
+                time.sleep(0.1)
+            assert (state["turn"], state["completed_steps"]) == (4, [])
+    assert main.store is None
+    assert len(tasks) == 1 and tasks[0].cancelled()
