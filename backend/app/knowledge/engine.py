@@ -174,6 +174,20 @@ class KnowledgeStore:
             )
         self.connection.commit()
 
+    def resolve_deck_ids(self, dbf_ids: list[int]) -> list[str]:
+        """Map the active deck only. Missing or ambiguous matches invalidate the whole list."""
+        if not dbf_ids or len(dbf_ids) > 100:
+            return []
+        marks = ",".join("?" for _ in dbf_ids)
+        matches = {}
+        for row in self.connection.execute(
+            f"SELECT dbf_id, card_id FROM cards WHERE dbf_id IN ({marks})", dbf_ids
+        ):
+            if row["dbf_id"] in matches:
+                return []
+            matches[row["dbf_id"]] = row["card_id"]
+        return [matches[k] for k in dbf_ids] if all(k in matches for k in dbf_ids) else []
+
     def get_public_cards_by_ids(self, card_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
         """Read compact public card-face fields for a batch of card IDs."""
         ids = sorted({str(card_id).strip() for card_id in card_ids if str(card_id).strip()})

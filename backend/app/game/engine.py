@@ -11,7 +11,7 @@ from typing import Any, Iterable
 from hearthstone.enums import BlockType, CardType, GameTag as T, OptionType, State, Zone
 from hslog import packets, tokens
 from hslog.parser import LogParser
-from hslog.player import coerce_to_entity_id
+from hslog.player import PlayerReference, coerce_to_entity_id
 
 from .instances import CardInstances
 from .tracker import TrackerCounters
@@ -376,6 +376,8 @@ class StreamingStateAdapter:
         self._entity_cards: dict[int, str] = {}
         self._entity_tags: dict[int, dict] = {}
         self._visible_cards: dict[int, Card] = {}
+        self._game_entity: int | None = None
+        self._has_deck_snapshot: bool | None = None
         self._player_entities: dict[int, int] = {}
         self._my_player_id: int | None = None
 
@@ -439,7 +441,13 @@ class StreamingStateAdapter:
         if initial is not None:
             self._loaded_ids = tuple(initial)
             self._starting_size = len(initial) or 30
-        self.state.deck_size = max(0, self._starting_size + self.instances.deck_delta("me"))
+        if self._has_deck_snapshot:
+            # A reconnect may have omitted all earlier draw transitions. After
+            # the opening entity dump only count current friendly deck slots.
+            self.state.deck_size = sum(c.controller == "me" and c.zone == "DECK"
+                                       for c in self.instances.cards.values())
+        else:
+            self.state.deck_size = max(0, self._starting_size + self.instances.deck_delta("me"))
         self.state.opponent_deck_size = max(0, 30 + self.instances.deck_delta("opponent"))
 
     def _move_event(self, event: dict[str, Any], zone: str, source: str | None = None) -> None:
@@ -528,7 +536,9 @@ class StreamingStateAdapter:
         ps = parser._parsing_state
         previous_block = ps.current_block
         packet = parser.read_line(line)
-        if body.startswith("Player EntityID="):
+        if body.startswith("GameEntity EntityID="):
+            self._game_entity = coerce_to_entity_id(ps.game_packet.entity)
+        elif body.startswith("Player EntityID="):
             player = ps.entity_packet
             self._player_entities[coerce_to_entity_id(player.entity)] = player.player_id
             players = ps.game_packet.players
@@ -546,18 +556,33 @@ class StreamingStateAdapter:
             self._entity_tags.setdefault(eid, {}).update(initial_tags(packet))
             self._project_entity(eid)
         elif isinstance(packet, packets.TagChange):
-            if not isinstance(packet.entity, int):
+            ref = packet.entity
+            if isinstance(ref, PlayerReference):
+                # Named player tags carry a lazy reference. Never guess whose
+                # resources or turn an unresolved name represents.
+                if ref.entity_id not in self._player_entities:
+                    return False
+                ref = coerce_to_entity_id(ref)
+            if not isinstance(ref, int):
                 return False
-            self._update_tag(packet.entity, packet.tag, packet.value)
+            self._update_tag(ref, packet.tag, packet.value)
         elif isinstance(packet, packets.HideEntity):
             self._entity_cards.pop(packet.entity, None)
             self._update_tag(packet.entity, T.ZONE, packet.zone)
         elif isinstance(packet, packets.Option) and packet.optype == "option" and packet.type == OptionType.POWER:
+            # Opposing hero powers are also listed with error=REQ_YOUR_TURN.
+            # A disabled option is never evidence of the local perspective.
+            if packet.error is not None:
+                return False
             # A local action's source identifies our controller. Targets, the
             # first player and arbitrary revealed cards are not ownership signals.
             tags = self._entity_tags.get(packet.entity, {}) if isinstance(packet.entity, int) else {}
             if tags.get(T.ZONE) == Zone.HAND or (tags.get(T.ZONE) == Zone.PLAY and tags.get(T.CARDTYPE) == CardType.HERO_POWER):
                 self._bind_player(tags.get(T.CONTROLLER))
+            if self._my_player_id is not None and self._has_deck_snapshot is None:
+                self._has_deck_snapshot = any(c.controller == "me" and c.zone == "DECK"
+                                              for c in self.instances.cards.values())
+                self.sync_deck_size()
         elif isinstance(previous_block, packets.Block) and body in {"BLOCK_END", "ACTION_END"}:
             self._finish_block(previous_block)
         elif (ps.current_block is not previous_block and isinstance(ps.current_block, packets.Block)
@@ -596,11 +621,10 @@ class StreamingStateAdapter:
         tags[tag] = value
         if tag == T.ZONE and previous_zone != value:
             self._entered_turn[eid] = self.state.turn
-        if tag == T.TURN:
+        if tag == T.TURN and eid == self._game_entity:
             self.state.turn = max(1, int(value))
             self.counters.start_turn(self.state.turn)
-            self.state.mana = min(self.state.turn, 10)
-        elif tag == T.STATE and value == State.COMPLETE:
+        elif tag == T.STATE and eid == self._game_entity and value == State.COMPLETE:
             self._apply_event({"type": "GAME_OVER"})
         if (tag == T.ZONE and previous_zone == Zone.DECK and value == Zone.HAND
                 and self._my_player_id is not None and tags.get(T.CONTROLLER) == self._my_player_id
@@ -622,7 +646,8 @@ class StreamingStateAdapter:
                 else:
                     self.counters.enemy_fatigue = max(0, tags[T.FATIGUE])
             if own and T.RESOURCES in tags:
-                self.state.mana = max(0, tags[T.RESOURCES] - tags.get(T.RESOURCES_USED, 0))
+                self.state.mana = max(0, tags[T.RESOURCES] + tags.get(T.TEMP_RESOURCES, 0)
+                                      - tags.get(T.RESOURCES_USED, 0) - tags.get(T.OVERLOAD_LOCKED, 0))
             return
         controller, zone, kind = tags.get(T.CONTROLLER), tags.get(T.ZONE), tags.get(T.CARDTYPE)
         card_id = self._entity_cards.get(eid)
@@ -690,7 +715,7 @@ class StreamingStateAdapter:
             # The public reveal may occur inside PLAY, after BLOCK_START.
             tags = self._entity_tags.get(eid, {})
             controller, card_id = tags.get(T.CONTROLLER), self._entity_cards.get(eid)
-            if not card_id or controller not in self._player_entities.values():
+            if not card_id or controller not in self._player_entities.values() or tags.get(T.CARDTYPE) == CardType.HERO_POWER:
                 return
             own = controller == self._my_player_id
             if not own and tags.get(T.ZONE) not in {Zone.PLAY, Zone.GRAVEYARD}:
