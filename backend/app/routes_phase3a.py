@@ -6,7 +6,7 @@ import sqlite3
 from copy import deepcopy
 from typing import Any
 
-from fastapi import Body, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 from app.core.contracts import CardCoverage, DeckPosterior
@@ -55,7 +55,7 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
     own_played = list(getattr(state, "own_played_cards", state.played_cards))
     opponent_played = list(getattr(state, "opponent_played_cards", []))
     remaining = remaining_deck(adapter, mode_adapter)
-    gated_summary = getattr(adapter, "last_gated_summary", None)
+    gated_summary = None if adapter.tracker_only else adapter.last_gated_summary
     if gated_summary is not None and gated_summary.get("match_id") != state.match_id:
         gated_summary = None
     tracker_summary = {
@@ -77,7 +77,7 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
         "hand": [card.card_id for card in state.hand],
         "board": [card.card_id for card in state.board],
         "opponent_board": [card.card_id for card in state.opponent_board],
-        "match_id": state.match_id,
+        "match_id": state.match_id, "tracker_only": adapter.tracker_only,
         "played_cards": own_played, "completed_steps": adapter.completed_steps[-20:],
         "live_tracker": {
             "deck_size": state.deck_size,
@@ -85,6 +85,7 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
             "own_played_counts": _count_card_ids(own_played),
             "known_remaining_in_loaded_deck": remaining["known_remaining"],
             "remaining_deck": remaining,
+            **adapter.counters.snapshot(adapter),
             "opponent_played_count": len(opponent_played),
             "opponent_played_counts": _count_card_ids(opponent_played),
             **tracker_summary,
@@ -173,6 +174,13 @@ def retrieve_kb_context(store: KnowledgeStore, state: GameState) -> tuple[str, .
     return tuple(sorted(ranked, key=lambda hint: (ranked[hint], hint))[:3])
 
 
+def coach_guard(adapter: StreamingStateAdapter):
+    async def check() -> None:
+        if adapter.tracker_only:
+            raise HTTPException(status_code=409, detail="纯记牌模式已停用分析")
+    return Depends(check)
+
+
 def add_phase3a_routes(
     app: FastAPI,
     *,
@@ -182,7 +190,20 @@ def add_phase3a_routes(
     router: LLMRouter,
     summary_queue: AsyncSummaryQueue | None = None,
 ) -> None:
+    coach = coach_guard(adapter)
+
+    @app.post("/api/tracker/mode")
+    async def tracker_mode(enabled: bool = Body(embed=True, strict=True)) -> dict[str, Any]:
+        if adapter.tracker_only != enabled:
+            adapter.mode_epoch += 1
+            adapter.last_gated_summary = None
+        adapter.tracker_only = enabled
+        router.inference_enabled = not enabled
+        return {"tracker_only": enabled}
+
     async def summary_worker(prompt: str) -> str:
+        if adapter.tracker_only:
+            raise RuntimeError("summaries disabled in tracker-only mode")
         db = get_store()
         endpoint_name = db.llm_bindings().get("local_endpoint") or "local-mock"
         endpoint = router.endpoints.get(endpoint_name)
@@ -256,7 +277,7 @@ def add_phase3a_routes(
     async def arena_tiers() -> dict[str, Any]:
         return {"scores": get_store().arena_tier_scores()}
 
-    @app.post("/api/arena/score")
+    @app.post("/api/arena/score", dependencies=[coach])
     async def arena_score(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
         cards = request.get("cards", [])
         picked = request.get("picked", [])
@@ -338,7 +359,7 @@ def add_phase3a_routes(
     async def mode_status() -> dict[str, Any]:
         return {"mode": mode_adapter.state.mode, "ranked_deck_id": mode_adapter.state.decks.ranked_deck_id, "arena": {"mode": mode_adapter.state.arena.mode, "draft_status": mode_adapter.state.arena.draft_status, "wins": mode_adapter.state.arena.wins, "losses": mode_adapter.state.arena.losses, "redraft_available": mode_adapter.state.arena.redraft_available, "first_pick_legendary_pack": mode_adapter.state.arena.first_pick_legendary_pack}}
 
-    @app.post("/api/llm/analysis/mode")
+    @app.post("/api/llm/analysis/mode", dependencies=[coach])
     async def analysis_mode(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
         state = state_from_payload(request.get("state", {}))
         state.game_mode = mode_adapter.state.mode
@@ -353,7 +374,7 @@ def add_phase3a_routes(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    @app.post("/api/llm/analysis/gated")
+    @app.post("/api/llm/analysis/gated", dependencies=[coach])
     async def gated_analysis_route(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
         try:
             top_k = int(request.get("top_k", 3))
@@ -423,6 +444,7 @@ def add_phase3a_routes(
             else:
                 threat_weights_by_line = None
             live_game = adapter.state
+            mode_epoch = adapter.mode_epoch
             state = state_from_payload(request.get("state", {}), live=live_game)
             state.game_mode = mode_adapter.state.mode
             state.ranked_deck_id = mode_adapter.state.decks.ranked_deck_id
@@ -526,6 +548,8 @@ def add_phase3a_routes(
         ).value
         result["candidate_coverage"] = candidate_coverage
         # A new game replaces the state object, even if its external ID was reused.
+        if mode_epoch != adapter.mode_epoch:
+            raise HTTPException(status_code=409, detail="记牌模式已切换")
         if live_game is adapter.state and state.match_id in (None, live_game.match_id):
             adapter.last_gated_summary = {
                 "match_id": live_game.match_id,
@@ -553,7 +577,7 @@ def add_phase3a_routes(
         }
 
 
-    @app.post("/api/summaries/mulligan/{request_id}")
+    @app.post("/api/summaries/mulligan/{request_id}", dependencies=[coach])
     async def submit_mulligan_summary(request_id: str, request: dict[str, Any] = Body(...)) -> dict[str, Any]:
         try:
             prompt = mulligan_summary_request(
@@ -567,7 +591,7 @@ def add_phase3a_routes(
         return {"request_id": request_id, **summaries.get_status(request_id)}
 
 
-    @app.post("/api/matches/{match_id}/summary")
+    @app.post("/api/matches/{match_id}/summary", dependencies=[coach])
     async def submit_post_game_summary(match_id: str, request: dict[str, Any] = Body(...)) -> dict[str, Any]:
         try:
             prompt = post_game_summary_request(
@@ -587,7 +611,7 @@ def add_phase3a_routes(
         return {"request_id": request_id, **summaries.get_status(request_id)}
 
 
-    @app.post("/api/matches/{match_id}/review")
+    @app.post("/api/matches/{match_id}/review", dependencies=[coach])
     async def game_over_review(match_id: str, request: dict[str, Any] = Body(...)) -> dict[str, Any]:
         state = state_from_payload(request.get("state", {}))
         state.match_id = match_id

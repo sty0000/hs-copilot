@@ -1,0 +1,35 @@
+.tracker-switch, .turn-strip, .held-row {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+}
+.tracker-switch { font-size: 13px; margin: 10px 0; cursor: pointer; }
+.tracker-switch input { accent-color: #73dbb5; }
+.tracker-switch small { margin-left: auto; color: #8dcaaf; }
+.tracker-panel {
+  background: #101724; border: 1px solid #283448; border-radius: 10px;
+  font-size: 12px; font-variant-numeric: tabular-nums; margin: 10px 0;
+}
+.turn-strip { color: #b3c7e2; justify-content: space-between; padding: 10px; }
+.turn-strip b { color: #82d9ba; }
+.tracker-panel summary, .held-row { border-top: 1px solid #253043; padding: 8px 10px; }
+.tracker-panel summary { cursor: pointer; }
+.tracker-panel small { color: #a0afc7; font-size: 11px; }
+.tracker-panel summary small { float: right; }
+.tracker-panel p { margin: 6px 10px 9px; color: #c5d1e4; overflow-wrap: anywhere; }
+.held-row span { border-radius: 4px; color: #b8cdf5; background: #1e2c42; padding: 3px 5px; }
+.overlay .tracker-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.deck-scroll { max-height: 182px; overflow: auto; }
+.overlay:has(.tracker-switch input:checked) .deck-scroll { max-height: min(40vh, 286px); }
+@media (max-width: 360px) {
+  .overlay .header-icons { gap: 4px; }
+  .overlay .brand { gap: 4px; letter-spacing: .5px; }
+  .overlay .tracker-row .eyebrow { letter-spacing: 0; }
+  .overlay .header-icons > svg { display: none; }
+}
+.deck-scroll table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.deck-scroll th, .deck-scroll td { padding: 5px 3px; text-align: right; white-space: nowrap; }
+.deck-scroll th { position: sticky; top: 0; background: #1b2536; color: #abbad2; font-size: 11px; }
+.deck-scroll tr:nth-child(even) { background: #151e2c; }
+.deck-scroll tr > :first-child { width: 12%; text-align: center; color: #91bcff; }
+.deck-scroll tr > :nth-child(2) { width: 39%; text-align: left; overflow: hidden; text-overflow: ellipsis; }
+.deck-scroll tr > :nth-child(3) { width: 11%; color: #edca8a; }
+.deck-scroll tr > :last-child { padding-right: 8px; color: #88d7bc; }

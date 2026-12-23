@@ -129,6 +129,23 @@ def test_state_snapshot_exposes_same_game_gated_summary_and_resets_on_new_game(o
     assert reset["gate3"] == {"status": "not_run", "reranked": False}
 
 
+def test_late_gate_after_toggle_is_discarded(overlay, monkeypatch):
+    client, router, adapter, mode = overlay
+    adapter.state = GameState(match_id="playing", mana=3, hand=[
+        Card(str(i), "card", cost=1, effects={"direct_damage"}, damage=1) for i in range(3)
+    ])
+
+    async def complete(request, endpoint):
+        adapter.mode_epoch += 1
+        adapter.tracker_only = True
+        return {"text": router.reply, "status_code": 200}
+
+    monkeypatch.setattr(router, "complete", complete)
+    response = client.post(GATED, json={"state": state_snapshot(adapter, mode)})
+    assert response.status_code == 409
+    assert adapter.last_gated_summary is None
+
+
 def test_late_gate_does_not_restore_summary_after_new_game_with_same_id(overlay, monkeypatch):
     client, router, adapter, mode = overlay
     adapter.state = GameState(match_id="same", mana=3, hand=[

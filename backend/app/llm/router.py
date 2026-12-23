@@ -69,6 +69,7 @@ class LLMRequest:
 class LLMRouter:
     def __init__(self, *, allow_remote: bool = False) -> None:
         self.allow_remote = allow_remote
+        self.inference_enabled = True
         self.endpoints: dict[str, LLMEndpoint] = {"local-mock": LLMEndpoint("local-mock")}
         self.active = "local-mock"
         self._sse_stubs: dict[str, DeterministicSSEStub] = {}
@@ -97,6 +98,8 @@ class LLMRouter:
         return endpoint
 
     async def complete(self, request: LLMRequest, endpoint: str | None = None) -> dict[str, Any]:
+        if not self.inference_enabled:
+            raise RuntimeError("inference disabled in tracker-only mode")
         selected = self.endpoints.get(endpoint or self.active)
         if selected is None:
             raise ValueError(f"unknown endpoint: {endpoint or self.active}")
