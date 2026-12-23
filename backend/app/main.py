@@ -133,7 +133,10 @@ async def poll_logs() -> dict[str, Any]:
 
 @app.post("/api/log/event")
 async def apply_log_event(request: LogEventRequest) -> dict[str, Any]:
-    state = adapter.apply(request.event)
+    try:
+        state = adapter.apply(request.event)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid log event") from exc
     if state.game_over and store is not None:
         result = str(request.event.get("result", "unknown")) if isinstance(request.event, dict) else "unknown"
         schedule_game_over_review(store, adapter, float(request.event.get("expected_win_probability", 0.5)) if isinstance(request.event, dict) else 0.5, result)
@@ -146,7 +149,7 @@ async def analyze(request: AnalyzeRequest) -> dict[str, Any]:
     routes = plan_routes(state, request.strategy)
     risk = anti_lethal(state)
     outs = monte_carlo_outs(state)
-    return {"mode": request.mode, "routes": [route_to_dict(route) for route in routes], "anti_lethal": risk, "play_to_outs": {"win_probability": outs, "trials": 500}, "sources": ["effect_simulator", "beam_search", "anti_lethal"]}
+    return {"mode": request.mode, "routes": [route_to_dict(route) for route in routes], "anti_lethal": risk, "play_to_outs": {"win_probability": outs, "trials": 500, "method": "heuristic"}, "sources": ["effect_simulator", "beam_search", "anti_lethal"]}
 
 
 def route_to_dict(route: Any) -> dict[str, Any]:

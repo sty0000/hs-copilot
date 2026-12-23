@@ -60,6 +60,24 @@ def test_real_hslog_stream_projects_only_confirmed_public_entities():
     assert not adapter.parse_error
 
 
+def test_real_hslog_tracks_deck_transitions_and_late_creator_tags():
+    adapter, modes = StreamingStateAdapter(), LogModeAdapter()
+    modes.state.decks.card_ids = ["OWN", "A", "A", "B"]
+    for line in [*opening(), *local_action(), *entity(9, "", CONTROLLER=2, ZONE="DECK"),
+                 record("SHOW_ENTITY - Updating Entity=9 CardID=A"),
+                 record("    tag=ZONE value=HAND"), record("    tag=CONTROLLER value=2"),
+                 *entity(10, "A", ZONE="HAND", CONTROLLER=2, CREATOR=6)]:
+        adapter.apply(line)
+    adapter.sync_deck_size(modes.state.decks.card_ids)
+    assert not adapter.parse_error and adapter.state.deck_size == 2
+    assert adapter.instances.cards[10].origin == "generated"
+    for zone, size in [("PLAY", 2), ("HAND", 2), ("DECK", 3), ("DECK", 3), ("HAND", 2)]:
+        adapter.apply(record(f"TAG_CHANGE Entity=9 tag=ZONE value={zone}"))
+        deck = state_snapshot(adapter, modes)["live_tracker"]["remaining_deck"]
+        assert deck["exact"] and deck["deck_size"] == size
+        assert deck["cards"][0]["remaining"] == size - 1
+
+
 def test_play_reveal_is_counted_once_and_agrees_with_replay():
     lines = [*opening(), *local_action(), *entity(8, "", CONTROLLER=1, ZONE="HAND"),
              record("BLOCK_START BlockType=PLAY Entity=8 EffectCardId= EffectIndex=-1 Target=0 SubOption=-1"),

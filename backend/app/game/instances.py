@@ -1,0 +1,103 @@
+"""Instance-level projection of public zone transitions. Never infer a deck order."""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+
+
+@dataclass(slots=True)
+class CardInstance:
+    entity_id: int
+    card_id: str | None
+    controller: str
+    zone: str
+    origin: str
+    entered_turn: int
+    visible: bool
+    original_owner: str
+    original_id: str | None = None
+    source: str = "unknown"
+
+
+class CardInstances:
+    def __init__(self) -> None:
+        self.cards: dict[int, CardInstance] = {}
+        self._synthetic_id = 0
+        self.ambiguous = False
+
+    def event_id(self, raw_id, owner: str, card_id: str | None, source_zone: str | None) -> int:
+        if raw_id is not None:
+            eid = int(raw_id)
+            if eid <= 0:
+                raise ValueError("entity_id must be positive")
+            return eid
+        # Compact replays may omit IDs. Match at most one copy in the source zone.
+        if source_zone and card_id:
+            matches = [item for item in self.cards.values()
+                       if item.controller == owner and item.zone == source_zone and item.card_id == card_id]
+            if matches:
+                if owner == "me" and len({item.origin for item in matches}) > 1:
+                    self.ambiguous = True
+                return matches[0].entity_id
+        self._synthetic_id -= 1
+        return self._synthetic_id
+
+    def move(self, eid: int, card_id: str | None, owner: str, zone: str, turn: int,
+             *, origin: str = "deck") -> CardInstance:
+        item = self.cards.get(eid)
+        visible = owner == "me" or zone in {"PLAY", "GRAVEYARD"}
+        known = card_id if visible and card_id and card_id.upper() not in {"?", "UNKNOWN", "UNKNOWN_CARD"} else None
+        if item is None:
+            item = self.cards[eid] = CardInstance(eid, known, owner, zone, origin, turn, bool(known), owner,
+                                                  source=origin)
+        elif (item.zone, item.controller) != (zone, owner):
+            item.source = {"PLAY": "returned", "DECK": "deck"}.get(item.zone, item.origin)
+            item.entered_turn = turn
+            item.zone, item.controller = zone, owner
+        # CREATOR may arrive after ZONE in the same FULL_ENTITY packet.
+        if origin == "generated" and item.origin != "generated":
+            item.origin = item.source = "generated"
+        if not visible:
+            item.card_id = None
+        elif known:
+            item.card_id = known
+        item.visible = bool(item.card_id)
+        if item.original_owner == "me" and item.original_id is None:
+            item.original_id = item.card_id
+        return item
+
+    def deck_delta(self, owner: str) -> int:
+        # Each original copy occupies a slot in the starting list. Each copy in
+        # DECK occupies a slot now. Repeated tags and hand -> play cost nothing.
+        return sum(int(c.controller == owner and c.zone == "DECK")
+                   - int(c.original_owner == owner and c.origin == "deck")
+                   for c in self.cards.values())
+
+    def remaining(self, initial: list[str]) -> tuple[Counter[str], bool]:
+        counts = Counter(initial)
+        reliable = not self.ambiguous and bool(initial) and all(
+            cid and cid.upper() not in {"UNKNOWN", "?", "UNKNOWN_CARD"} for cid in initial
+        )
+        known_originals = Counter(
+            c.original_id for c in self.cards.values()
+            if c.original_owner == "me" and c.origin == "deck" and c.original_id
+        )
+        reliable &= known_originals <= counts
+        additions: Counter[str] = Counter()
+        for item in self.cards.values():
+            original = item.original_owner == "me" and item.origin == "deck"
+            in_deck = item.controller == "me" and item.zone == "DECK"
+            if original and in_deck and item.original_id == item.card_id:
+                continue
+            if original:
+                if item.original_id:
+                    counts[item.original_id] -= 1
+                else:
+                    reliable = False
+            if in_deck:
+                if item.card_id:
+                    additions[item.card_id] += 1
+                else:
+                    reliable = False
+        reliable &= all(n >= 0 for n in counts.values())
+        return counts + additions, reliable

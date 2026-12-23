@@ -61,12 +61,13 @@ class LiveLogs:
                         mode = self.modes.apply(name, line)
                         self.adapter.state.game_mode = mode.mode
                         self.adapter.state.ranked_deck_id = mode.decks.ranked_deck_id
-                        if name == "Decks.log" and mode.decks.card_ids and not self.adapter.state.own_drawn_cards:
-                            self.adapter.state.deck_size = len(mode.decks.card_ids)
                 except (ValueError, TypeError, LookupError, AttributeError):
                     if name == "Power.log":
                         self.adapter.parse_error = True
                     self._error = True
+            if events:
+                decks = self.modes.state.decks
+                self.adapter.sync_deck_size(decks.card_ids if decks.complete else [])
             if self.status()["status"] != "live" or self.adapter.state.game_over:
                 self.adapter.last_gated_summary = None
             return len(events)
