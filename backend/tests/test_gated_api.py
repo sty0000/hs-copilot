@@ -109,7 +109,7 @@ def test_gated_api_gate1_returns_lethal_actions_without_llm(client, monkeypatch)
     assert response.status_code == 200
     assert body["gate"] == "gate1"
     assert body["llm_used"] is False
-    assert body["lethal_actions"]
+    assert body["lethal_actions"] == body["chosen_actions"] == ["使用 Bolt → 敌方英雄"]
     assert body["chosen_actions"]
     assert body["chosen_actions"] == body["routes"][body["chosen_line_id"]]["actions"]
     assert completion.requests == []

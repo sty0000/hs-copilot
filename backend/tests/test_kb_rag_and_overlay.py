@@ -158,8 +158,23 @@ def test_late_gate_does_not_restore_summary_after_new_game_with_same_id(overlay,
 
     monkeypatch.setattr(router, "complete", complete)
     response = client.post(GATED, json={"state": state_snapshot(adapter, mode)})
-    assert response.json()["gate"] == "gate3"
+    assert response.status_code == 409
     assert adapter.state.hand == [] and adapter.last_gated_summary is None
+
+
+def test_late_gate_after_mana_change_is_rejected(overlay, monkeypatch):
+    client, router, adapter, mode = overlay
+    adapter.state = GameState(match_id="same", mana=3, hand=[
+        Card(str(i), "card", cost=1, effects={"direct_damage"}, damage=1) for i in range(3)
+    ])
+
+    async def complete(request, endpoint):
+        adapter.state.mana -= 1
+        return {"text": router.reply, "status_code": 200}
+
+    monkeypatch.setattr(router, "complete", complete)
+    response = client.post(GATED, json={"state": state_snapshot(adapter, mode)})
+    assert response.status_code == 409 and adapter.last_gated_summary is None
 
 
 def test_only_explicit_sync_imports_verified_tier1_decks_and_arena_scores(tmp_path, store):
@@ -258,7 +273,7 @@ def test_overlay_live_snapshot_opt_in_context_preserves_cvar_and_validates_choic
     body = client.post(GATED, json={"state": snapshot, "kb_context": True}).json()
     assert body["gate"] == "gate3" and body["risk_anchor_source"] == "cvar"
     assert body["chosen_line_id"] == 1 and body["chosen_actions"] == body["routes"][1]["actions"]
-    assert "对局提示" not in router.prompts[0] and "对局提示" not in router.prompts[1]
+    assert "对局提示" not in router.prompts[0] and "对局提示" in router.prompts[1]
     assert default["routes"] == body["routes"]
     assert body["routes"][1]["risk"]["risk_anchor_source"] == "cvar"
     router.reply = '{"choice_id":999,"play_around":false,"reason":"不可用路线"}'
@@ -267,7 +282,7 @@ def test_overlay_live_snapshot_opt_in_context_preserves_cvar_and_validates_choic
     assert fallback["chosen_line_id"] in range(len(body["routes"]))
     assert client.post(GATED, json={"kb_context": ["注入"]}).status_code == 422
     adapter.state.hand.pop()
-    assert client.post(GATED, json={"state": snapshot}).status_code == 422
+    assert client.post(GATED, json={"state": snapshot}).status_code == 409
 
 
 def test_gate1_gate2_never_read_kb_hints_or_call_llm(overlay, store):

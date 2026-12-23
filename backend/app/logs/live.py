@@ -68,7 +68,9 @@ class LiveLogs:
             if events:
                 decks = self.modes.state.decks
                 self.adapter.sync_deck_size(decks.card_ids if decks.complete else [])
-            if self.status()["status"] != "live" or self.adapter.state.game_over:
+            self.adapter.log_health = self.status()["status"]
+            self.adapter.sync_revision()
+            if self.adapter.log_health != "live" or self.adapter.state.game_over:
                 self.adapter.last_gated_summary = None
             return len(events)
 
@@ -79,6 +81,8 @@ class LiveLogs:
             except Exception as exc:
                 # A transient file/session failure must not kill the polling task.
                 self._error = True
+                self.adapter.log_health = "error"
+                self.adapter.sync_revision()
                 self.adapter.last_gated_summary = None
                 logging.warning("Log poll failed (%s)", type(exc).__name__)
             await asyncio.sleep(self.watcher.interval)
