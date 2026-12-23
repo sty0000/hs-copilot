@@ -32,6 +32,15 @@ describe('Overlay gated analysis', () => {
     expect(source).not.toContain('tracker.opponent_deck')
   })
 
+  it('types and conditionally renders the live gate summary fields', () => {
+    const source = fs.readFileSync(new URL('../src/main.tsx', import.meta.url), 'utf8')
+    expect(source).toContain('candidate_coverage?: string | null')
+    expect(source).toContain('threat_alerts?: string[]')
+    expect(source).toContain('tracker.candidate_coverage &&')
+    expect(source).toContain("tracker.gate3.status !== 'not_run'")
+    expect(source).not.toContain('candidate_coverage?: number')
+  })
+
   it('posts only the snapshot and options, promotes the actual choice and preserves CVaR and risk', async () => {
     const fetch = serve(response)
     const result = await requestOverlayAnalysis(GATED_MODE, state, true)
