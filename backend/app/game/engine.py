@@ -330,6 +330,7 @@ class StreamingStateAdapter:
         self.completed_steps: list[str] = []
         self.events: list[dict[str, Any]] = []
         self.match_id: str | None = None
+        self.last_gated_summary: dict[str, Any] | None = None
         self._hslog_parser: Any = None
         self._entity_cards: dict[int, str] = {}
         self._entity_controllers: dict[int, int] = {}
@@ -416,6 +417,7 @@ class StreamingStateAdapter:
                 if packet.packet_id == 1 and self.match_id != str(len(self._hslog_parser.games)):
                     self.match_id = str(len(self._hslog_parser.games))
                     self.state = GameState(match_id=self.match_id, game_mode=self.state.game_mode)
+                    self.last_gated_summary = None
                     self._entity_cards.clear()
                     self._entity_controllers.clear()
                     self._entity_zones.clear()
@@ -557,6 +559,7 @@ class StreamingStateAdapter:
         self.completed_steps.clear()
         self.events.clear()
         self.match_id = None
+        self.last_gated_summary = None
         self._hslog_parser = None
         self._entity_cards.clear()
         self._entity_controllers.clear()

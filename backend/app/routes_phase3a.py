@@ -9,7 +9,7 @@ from typing import Any
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
-from app.core.contracts import DeckPosterior
+from app.core.contracts import CardCoverage, DeckPosterior
 from app.deck import DeckCodec, build_deck, decode_deckstring
 from app.arena import tiered_arena_picks
 from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_json, card_from_payload, monte_carlo_outs, plan_routes
@@ -45,6 +45,14 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
             0,
             sum(max(0, loaded_deck.count(card_id) - removed_counts.get(card_id, 0)) for card_id in set(loaded_deck)),
         )
+    gated_summary = getattr(adapter, "last_gated_summary", None)
+    if gated_summary is not None and gated_summary.get("match_id") != state.match_id:
+        gated_summary = None
+    tracker_summary = {
+        "threat_alerts": list(gated_summary.get("threat_alerts", [])) if gated_summary else [],
+        "candidate_coverage": gated_summary.get("candidate_coverage") if gated_summary else None,
+        "gate3": gated_summary.get("gate3", {"status": "not_run", "reranked": False}) if gated_summary else {"status": "not_run", "reranked": False},
+    }
     return {
         "turn": state.turn, "mana": state.mana, "hero_health": state.hero_health,
         "opponent_health": state.opponent_health, "deck_size": state.deck_size,
@@ -59,6 +67,7 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
         "hand": [card.card_id for card in state.hand],
         "board": [card.card_id for card in state.board],
         "opponent_board": [card.card_id for card in state.opponent_board],
+        "match_id": state.match_id,
         "played_cards": own_played, "completed_steps": adapter.completed_steps[-20:],
         "live_tracker": {
             "deck_size": state.deck_size,
@@ -67,9 +76,7 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
             "known_remaining_in_loaded_deck": known_remaining,
             "opponent_played_count": len(opponent_played),
             "opponent_played_counts": _count_card_ids(opponent_played),
-            "threat_alerts": [],
-            "candidate_coverage": None,
-            "gate3": {"status": "not_run", "reranked": False},
+            **tracker_summary,
         },
     }
 
@@ -80,6 +87,30 @@ def _count_card_ids(card_ids: list[str]) -> dict[str, int]:
         if card_id and card_id.lower() != "unknown":
             counts[card_id] = counts.get(card_id, 0) + 1
     return counts
+
+
+def _candidate_coverage(
+    state: GameState,
+    route: Any,
+    risk: Any,
+    tier3_card_ids: frozenset[str],
+    compiled_card_ids: frozenset[str],
+) -> CardCoverage:
+    visible_cards = [*state.hand, *state.board, *state.opponent_board]
+    state_coverage = min(
+        (card.coverage for card in visible_cards),
+        key=lambda coverage: {CardCoverage.OPAQUE: 0, CardCoverage.PARTIAL_PROXY: 1, CardCoverage.EXACT: 2}[coverage],
+        default=CardCoverage.EXACT,
+    )
+    if state_coverage is CardCoverage.OPAQUE:
+        return CardCoverage.OPAQUE
+    if state_coverage is CardCoverage.PARTIAL_PROXY:
+        return CardCoverage.PARTIAL_PROXY
+    if risk is not None and bool(getattr(risk, "has_uncompiled_tier3_cards", False)):
+        return CardCoverage.PARTIAL_PROXY
+    if any(action.card_id in tier3_card_ids and action.card_id not in compiled_card_ids for action in route.actions):
+        return CardCoverage.PARTIAL_PROXY
+    return CardCoverage.EXACT
 
 
 def retrieve_kb_context(store: KnowledgeStore, state: GameState) -> tuple[str, ...]:
@@ -415,7 +446,10 @@ def add_phase3a_routes(
             try:
                 card_rows = db.get_public_cards_by_ids(unknown_ids)
                 unknown_card_texts = {
-                    card_id: " | ".join(str(card_rows[card_id].get(key) or "") for key in ("name", "text", "cost", "card_type", "attack", "health")).strip(" |")
+                    card_id: " | ".join(
+                        "" if (value := card_rows[card_id].get(key)) is None else str(value)
+                        for key in ("name", "text", "cost", "card_type", "attack", "health")
+                    ).strip(" |")
                     for card_id in sorted(unknown_ids)
                     if card_id in card_rows
                 }
@@ -465,6 +499,21 @@ def add_phase3a_routes(
                 "risk_anchor_source": "injected" if raw_risk_by_line is not None else "cvar",
             }
             for line_id, anchor in (risk_by_line or {}).items()
+        }
+        selected_risk = (risk_by_line or {}).get(selected)
+        candidate_coverage = _candidate_coverage(
+            state,
+            routes[selected] if 0 <= selected < len(routes) else routes[0],
+            selected_risk,
+            tier3_card_ids,
+            compiled_card_ids,
+        ).value
+        result["candidate_coverage"] = candidate_coverage
+        adapter.last_gated_summary = {
+            "match_id": state.match_id or adapter.state.match_id,
+            "candidate_coverage": candidate_coverage,
+            "gate3": {"status": result.get("gate", "not_run"), "reranked": result.get("gate") == "gate3"},
+            "threat_alerts": list(result.get("threat_alerts", [])),
         }
         return {
             **result,
@@ -718,5 +767,6 @@ def state_from_payload(payload: dict[str, Any], *, live: GameState | None = None
         hero_power_available=bool(payload.get("hero_power_available", False)),
         hero_power_cost=int(payload.get("hero_power_cost", 2)),
         hero_power_damage=int(payload.get("hero_power_damage", 0)),
+        match_id=str(payload.get("match_id")) if payload.get("match_id") is not None else None,
         my_hero_attack=int(payload.get("my_hero_attack", 0)),
     )

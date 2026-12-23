@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.arena import score_arena_pick
+from app.core.contracts import CardCoverage
 from app.deck import decode_deckstring
 from app.game import Card, GameState, StreamingStateAdapter
 from app.knowledge import KnowledgeStore, sync_remote_source
@@ -83,6 +84,49 @@ def test_state_snapshot_counts_duplicate_known_draws_after_one_copy_is_played():
     adapter.apply({"type": "PLAY_CARD", "card_id": "A", "player": "me"})
 
     assert state_snapshot(adapter, mode)["live_tracker"]["known_remaining_in_loaded_deck"] == 1
+
+
+def test_gated_prompt_preserves_zero_cost_and_zero_attack_public_card_fields(overlay, store):
+    client, router, adapter, mode = overlay
+    store.import_cards([
+        {"id": "ZERO_SPELL", "name": "零费法术", "text": "抽一张牌", "cost": 0, "type": "SPELL", "attack": 0, "health": 0},
+        {"id": "ZERO_ATTACK", "name": "零攻随从", "text": "战吼：发现一张牌", "cost": 2, "type": "MINION", "attack": 0, "health": 3},
+    ])
+    adapter.state = GameState(
+        match_id="zero-fields",
+        mana=3,
+        hand=[
+            Card("ZERO_SPELL", "未知法术", cost=0, is_spell=True, damage=1, effects={"direct_damage"}, coverage=CardCoverage.PARTIAL_PROXY),
+            Card("ZERO_ATTACK", "未知随从", cost=2, attack=0, health=3, damage=1, effects={"direct_damage"}, coverage=CardCoverage.PARTIAL_PROXY),
+            Card("OTHER", "其他牌", cost=1, coverage=CardCoverage.PARTIAL_PROXY),
+        ],
+    )
+
+    response = client.post(GATED, json={"state": state_snapshot(adapter, mode)})
+
+    assert response.status_code == 200
+    assert "零费法术 | 抽一张牌 | 0 | SPELL | 0 | 0" in "\n".join(router.prompts)
+    assert "零攻随从 | 战吼：发现一张牌 | 2 | MINION | 0 | 3" in "\n".join(router.prompts)
+
+
+def test_state_snapshot_exposes_same_game_gated_summary_and_resets_on_new_game(overlay):
+    client, _router, adapter, mode = overlay
+    adapter.state = GameState(match_id="game-1", mana=3, hand=[Card(f"CARD_{index}", f"牌{index}", cost=1) for index in range(3)])
+    before = state_snapshot(adapter, mode)["live_tracker"]
+    assert before["candidate_coverage"] is None
+    assert before["gate3"] == {"status": "not_run", "reranked": False}
+
+    response = client.post(GATED, json={"state": state_snapshot(adapter, mode)})
+    assert response.status_code == 200
+    tracker = state_snapshot(adapter, mode)["live_tracker"]
+    assert tracker["candidate_coverage"] == response.json()["candidate_coverage"]
+    assert tracker["gate3"]["status"] == response.json()["gate"]
+
+    adapter.apply({"type": "GAME_START", "match_id": "game-2"})
+    reset = state_snapshot(adapter, mode)["live_tracker"]
+    assert reset["candidate_coverage"] is None
+    assert reset["threat_alerts"] == []
+    assert reset["gate3"] == {"status": "not_run", "reranked": False}
 
 
 def test_only_explicit_sync_imports_verified_tier1_decks_and_arena_scores(tmp_path, store):
