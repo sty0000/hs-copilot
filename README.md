@@ -54,6 +54,12 @@ $env:HS_LOGS_DIR = 'D:\ProgramFIles\Hearthstone\Logs'
 
 `GET /api/logs/status` 可查看日志发现结果。`/api/state` 和 WebSocket 快照中的 `log_status` 分别报告 Power.log 可读性、同步状态和最近有效事件所在批次的文件修改时间（Unix 秒）。观战、己方身份未确认、解析异常或连续 30 秒无有效对局事件时，悬浮窗暂停战术建议。服务连接状态单独显示。
 
+## 逐牌剩余与抽牌概率
+
+`GET /api/deck/remaining?draws=3` 按己方卡牌 ID 返回剩余张数、下一抽和未来 N 抽至少命中一张的概率。N 默认为 3，可设为 1 至 100。`/api/state` 的 `live_tracker.remaining_deck` 包含默认结果。
+
+牌表来自 Decks.log 的活动牌组列表或逐行 CardID 记录。实例按区域变化计数，生成、回手和洗回分别处理。完整牌表与已知实例相符时，`exact=true` 表示按均匀、不放回抽样计算，不包含定向检索或已知牌序。牌表不完整、来源不明或计数冲突时，概率为 `null`。战术分析中的 `play_to_outs` 仅为启发式翻盘估计。
+
 ## 本地 llama.cpp
 
 已部署的运行时文件位于忽略的 `runtime/`：`runtime/llama-cpp/` 存放 `llama-server.exe`，`runtime/models/` 存放 GGUF。后端仅接受 loopback `127.0.0.1:8080` 的受管服务，且只会停止自身启动的进程。

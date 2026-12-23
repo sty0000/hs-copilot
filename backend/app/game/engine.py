@@ -13,6 +13,7 @@ from hslog import packets, tokens
 from hslog.parser import LogParser
 from hslog.player import coerce_to_entity_id
 
+from .instances import CardInstances
 from .powerlog import KEYWORDS as POWER_KEYWORDS, LOG_RECORD, PARSE_ERRORS, initial_tags
 
 try:
@@ -346,6 +347,8 @@ class StreamingStateAdapter:
         self._hslog_parser: LogParser | None = None
         self._spectating = False
         self.parse_error = False
+        self.instances = CardInstances()
+        self._starting_size = 30
         self._entity_cards: dict[int, str] = {}
         self._entity_tags: dict[int, dict] = {}
         self._visible_cards: dict[int, Card] = {}
@@ -391,6 +394,47 @@ class StreamingStateAdapter:
             self.last_gated_summary = None
             return False
 
+    def sync_deck_size(self, initial: list[str] | None = None) -> None:
+        if initial is not None:
+            self._starting_size = len(initial) or 30
+        self.state.deck_size = max(0, self._starting_size + self.instances.deck_delta("me"))
+        self.state.opponent_deck_size = max(0, 30 + self.instances.deck_delta("opponent"))
+
+    def _move_event(self, event: dict[str, Any], zone: str, source: str | None = None) -> None:
+        owner = "me" if event.get("player", event.get("controller")) in {None, "me", "self", 1, "1"} else "opponent"
+        cid = str(event.get("card_id") or event.get("cardId") or "")
+        eid = self.instances.event_id(event.get("entity_id"), owner, cid, source)
+        origin = "generated" if event.get("origin") == "generated" or event.get("generated") else "deck"
+        previous = self.instances.cards.get(eid)
+        was_in_hand = previous is not None and previous.zone == "HAND"
+        if zone == "DECK" and not previous:
+            origin = "generated"
+        if zone == "PLAY" and previous and previous.zone == "PLAY" and previous.controller == owner:
+            return
+        item = self.instances.move(eid, cid, owner, zone, self.state.turn, origin=origin)
+        self.sync_deck_size()
+        if zone == "PLAY":
+            self._record_play(item.card_id or "", owner == "me", item.origin == "deck")
+        if owner != "me":
+            card = self._visible_cards.pop(eid, None)
+            if card is not None:
+                self.state.hand[:] = [c for c in self.state.hand if c is not card]
+            return
+        if zone == "HAND" and not was_in_hand and item.card_id:
+            if source == "DECK" and item.origin == "deck":
+                self.state.own_drawn_cards.append(item.card_id)
+            card = Card(item.card_id, item.card_id, coverage=CardCoverage.PARTIAL_PROXY)
+            self._visible_cards[eid] = card
+            self.state.hand.append(card)
+        elif zone != "HAND":
+            card = self._visible_cards.pop(eid, None)
+            if card is not None:
+                self.state.hand[:] = [c for c in self.state.hand if c is not card]
+            elif item.card_id and event.get("entity_id") is None:
+                _remove_one_card(self.state.hand, item.card_id)
+            if zone == "DECK" and was_in_hand and item.origin == "deck":
+                _remove_one_value(self.state.own_drawn_cards, item.card_id or "")
+
     def _apply_event(self, event: dict[str, Any]) -> bool:
         kind = str(event.get("type", event.get("event", ""))).upper()
         if kind in {"TURN_START", "BEGIN_TURN", "TURN_BEGIN"}:
@@ -398,21 +442,17 @@ class StreamingStateAdapter:
             self.state.mana = min(self.state.turn, 10)
             self.state.current_player = str(event.get("player", "me"))
         elif kind in {"PLAY_CARD", "CARD_PLAYED"}:
-            card_id = str(event.get("card_id", event.get("cardId", "")))
-            card_owner = event.get("player")
-            is_own_play = card_owner in {None, "me", "self", 1, "1"}
-            self._record_play(card_id, is_own_play)
-            if is_own_play:
-                _remove_one_card(self.state.hand, card_id)
+            self._move_event(event, "PLAY", "HAND")
         elif kind in {"ATTACK", "ATTACKED"}:
             self.completed_steps.append(f"attack:{event.get('attacker', '')}")
         elif kind in {"DRAW", "CARD_DRAWN"}:
-            draw_player = event.get("player")
-            if draw_player in {None, "me", "self", 1, "1"}:
-                self.state.deck_size = max(0, self.state.deck_size - 1)
-                drawn_card = event.get("card_id", event.get("cardId"))
-                if drawn_card:
-                    self.state.own_drawn_cards.append(str(drawn_card))
+            self._move_event(event, "HAND", "DECK")
+        elif kind in {"RETURN_TO_HAND", "BOUNCE"}:
+            self._move_event(event, "HAND", "PLAY")
+        elif kind in {"SHUFFLE_INTO_DECK", "SHUFFLE"}:
+            self._move_event(event, "DECK", "HAND")
+        elif kind == "GENERATE":
+            self._move_event({**event, "generated": True}, "HAND")
         elif kind in {"DAMAGE", "HERO_DAMAGE"}:
             amount = int(event.get("amount", event.get("damage", 0)))
             player = event.get("player", "me")
@@ -425,6 +465,9 @@ class StreamingStateAdapter:
             self.state.game_over = True
         else:
             return False
+        if (event.get("player", event.get("controller")) not in {None, "me", "self", 1, "1"}
+                and kind not in {"PLAY_CARD", "CARD_PLAYED"}):
+            event = {"type": kind, "player": "opponent"}
         self.events.append(event)
         return True
 
@@ -514,6 +557,19 @@ class StreamingStateAdapter:
         controller, zone, kind = tags.get(T.CONTROLLER), tags.get(T.ZONE), tags.get(T.CARDTYPE)
         card_id = self._entity_cards.get(eid)
         own = controller == self._my_player_id
+        if controller in self._player_entities.values() and zone is not None and (
+            zone in {Zone.HAND, Zone.DECK} or eid in self.instances.cards
+            or (zone == Zone.PLAY and kind == CardType.MINION)
+        ):
+            existing = self.instances.cards.get(eid)
+            origin = "generated" if tags.get(T.CREATOR) or card_id == "GAME_005" else "deck"
+            if not existing and zone == Zone.PLAY:
+                origin = "generated"
+            before = (existing.zone, existing.controller, existing.origin) if existing else None
+            item = self.instances.move(eid, card_id, "me" if own else "opponent",
+                                       Zone(zone).name, self.state.turn, origin=origin)
+            if before != (item.zone, item.controller, item.origin):
+                self.sync_deck_size()
         destination = None
         if card_id and controller in self._player_entities.values():
             if zone == Zone.HAND and own:
@@ -563,15 +619,16 @@ class StreamingStateAdapter:
             own = controller == self._my_player_id
             if not own and tags.get(T.ZONE) not in {Zone.PLAY, Zone.GRAVEYARD}:
                 return
-            self._record_play(card_id, own)
+            instance = self.instances.cards.get(eid)
+            self._record_play(card_id, own, instance is None or instance.origin == "deck")
 
-    def _record_play(self, card_id: str, own: bool) -> None:
+    def _record_play(self, card_id: str, own: bool, original: bool) -> None:
         if not card_id:
             return
         (self.state.own_played_cards if own else self.state.opponent_played_cards).append(card_id)
         self.state.played_cards.append(card_id)
         self.completed_steps.append(f"play:{card_id}")
-        if own:
+        if own and original:
             _remove_one_value(self.state.own_drawn_cards, card_id)
 
     @staticmethod

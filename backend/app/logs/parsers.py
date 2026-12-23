@@ -18,6 +18,7 @@ class DeckLogState:
     ranked_deck_id: str | None = None
     deck_name: str | None = None
     card_ids: list[str] = field(default_factory=list)
+    complete: bool = True
 
 
 @dataclass(slots=True)
@@ -48,18 +49,31 @@ class DecksLogParser:
         if isinstance(data, dict):
             deck_id = data.get("deckId", data.get("deck_id", data.get("selectedDeckId")))
             if deck_id is not None:
-                self.state.ranked_deck_id = str(deck_id)
+                if str(deck_id) != self.state.ranked_deck_id:
+                    self.state = DeckLogState(ranked_deck_id=str(deck_id))
             if data.get("name") or data.get("deckName"):
                 self.state.deck_name = str(data.get("name", data.get("deckName")))
             cards = data.get("cards", data.get("cardIds"))
             if isinstance(cards, list):
-                self.state.card_ids = [str(item.get("id", item.get("cardId", ""))) if isinstance(item, dict) else str(item) for item in cards]
+                ids = []
+                for item in cards:
+                    cid = item.get("id", item.get("cardId")) if isinstance(item, dict) else item
+                    count = item.get("count", 1) if isinstance(item, dict) else 1
+                    if not cid or type(count) is not int or not 1 <= count <= 100 or len(ids) + count > 100:
+                        ids.clear()
+                        break
+                    ids.extend([str(cid)] * count)
+                self.state.card_ids = ids
+                self.state.complete = bool(ids)
+            return self.state
         match = re.search(r"(?:selected|active|current)[_ ]?deck(?:id)?\s*[=:]\s*[\"']?([\w-]+)", text, re.I)
         if match:
-            self.state.ranked_deck_id = match.group(1)
-        deck_card = re.search(r"CardID=([A-Z0-9_]+)", text)
+            self.state = DeckLogState(ranked_deck_id=match.group(1))
+        deck_card = re.search(r"CardID=([A-Za-z0-9_]+)", text)
         if deck_card and self.state.ranked_deck_id:
             self.state.card_ids.append(deck_card.group(1))
+            # A partial text listing cannot certify a draw probability.
+            self.state.complete = len(self.state.card_ids) in {30, 40}
         return self.state
 
 

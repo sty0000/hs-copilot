@@ -6,13 +6,13 @@ import sqlite3
 from copy import deepcopy
 from typing import Any
 
-from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 from app.core.contracts import CardCoverage, DeckPosterior
 from app.deck import DeckCodec, build_deck, decode_deckstring
 from app.arena import tiered_arena_picks
-from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_json, card_from_payload, monte_carlo_outs, plan_routes
+from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_json, card_from_payload, hand_probability, plan_routes
 from app.game.bayesian_threats import ThreatProfile, build_threat_matrix
 from app.game.scenario_eval import evaluate_routes_with_cvar
 from app.knowledge import KnowledgeStore
@@ -32,19 +32,29 @@ from app.llm import (
 from app.logs import LogModeAdapter
 
 
+def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter, draws: int = 3) -> dict[str, Any]:
+    deck = mode_adapter.state.decks
+    counts, exact = adapter.instances.remaining(deck.card_ids)
+    size = adapter.state.deck_size
+    exact = (exact and deck.complete and sum(counts.values()) == size
+             and not adapter.awaiting_player and not adapter.parse_error)
+    return {
+        "deck_size": size, "draws": draws, "exact": exact,
+        "known_remaining": sum(counts.values()) if deck.card_ids else None,
+        "cards": [
+            {"card_id": cid, "remaining": copies,
+             "next_draw": hand_probability(copies, size, 1) if exact else None,
+             "within_draws": hand_probability(copies, size, draws) if exact else None}
+            for cid, copies in sorted(counts.items()) if deck.card_ids
+        ],
+    }
+
+
 def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter) -> dict[str, Any]:
     state = adapter.state
     own_played = list(getattr(state, "own_played_cards", state.played_cards))
-    own_drawn = list(getattr(state, "own_drawn_cards", []))
     opponent_played = list(getattr(state, "opponent_played_cards", []))
-    loaded_deck = [card_id for card_id in mode_adapter.state.decks.card_ids if card_id]
-    known_remaining = None
-    if loaded_deck:
-        removed_counts = _count_card_ids([*own_played, *own_drawn])
-        known_remaining = max(
-            0,
-            sum(max(0, loaded_deck.count(card_id) - removed_counts.get(card_id, 0)) for card_id in set(loaded_deck)),
-        )
+    remaining = remaining_deck(adapter, mode_adapter)
     gated_summary = getattr(adapter, "last_gated_summary", None)
     if gated_summary is not None and gated_summary.get("match_id") != state.match_id:
         gated_summary = None
@@ -73,7 +83,8 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
             "deck_size": state.deck_size,
             "own_played_count": len(own_played),
             "own_played_counts": _count_card_ids(own_played),
-            "known_remaining_in_loaded_deck": known_remaining,
+            "known_remaining_in_loaded_deck": remaining["known_remaining"],
+            "remaining_deck": remaining,
             "opponent_played_count": len(opponent_played),
             "opponent_played_counts": _count_card_ids(opponent_played),
             **tracker_summary,
@@ -265,6 +276,10 @@ def add_phase3a_routes(
             {"card_id": pick.card_id, "name": pick.name, "score": pick.score, "reasons": pick.reasons}
             for pick in picks
         ]}
+
+    @app.get("/api/deck/remaining")
+    async def deck_remaining(draws: int = Query(default=3, ge=1, le=100)) -> dict[str, Any]:
+        return remaining_deck(adapter, mode_adapter, draws)
 
     @app.post("/api/deck/validate")
     async def validate_deck(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
