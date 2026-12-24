@@ -78,6 +78,8 @@ def test_verifier_post_state_draw_tape_and_skip_decision_are_never_coach_inputs(
     ([change(6, "CANT_DAMAGE", 1)], 5),
     ([change(7, "INCOMING_COMBAT_DAMAGE_CAP", 1)], 7),
     ([change(5, "DIVINE_SHIELD", 1)], 5),
+    ([change(5, "DAMAGE", 5), change(7, "LIFESTEAL", 1)], 5),
+    ([change(5, "DAMAGE", 5), change(7, "LIFESTEAL", 1)], 7),
     ([change(7, "DEATHRATTLE", 1)], 7),
     ([change(7, "DEATHRATTLE", 1)], 5),
     ([change(6, "AURA", 1)], 5),
@@ -86,6 +88,13 @@ def test_verifier_post_state_draw_tape_and_skip_decision_are_never_coach_inputs(
 def test_unsupported_attacks_and_forced_targets_are_not_comparisons(before, target):
     result = report(before=before, target=target)
     assert result["attacks"] == 1 and not result["lessons"]
+
+
+def test_defending_lifesteal_only_excludes_the_affected_trade():
+    extra = entity(8, "HEALER", 2, ATK=2, HEALTH=2, ZONE_POSITION=2, LIFESTEAL=1)
+    lesson, = report(before=[change(5, "DAMAGE", 5), *extra])["lessons"]
+    assert lesson["actual"]["target"] == 0
+    assert lesson["alternatives"] == [{"target": 1, "damage": 0, "board_margin": 1}]
 
 
 def test_unfinished_game_never_contributes_to_another_games_report():

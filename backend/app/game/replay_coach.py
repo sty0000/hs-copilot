@@ -76,11 +76,13 @@ def _compare(pre: Snapshot, source: int, target: int) -> dict | None:
         card.deathrattle_enemy_hero_damage = card.deathrattle_draw = 0
     pending = {str(e.eid) for e in friends + enemies if _has_deathrattle(e)}
     targets = {str(e.eid): e.position + 1 for e in enemies}
+    # The engine heals the attacking minion's hero only.
+    defending_lifesteal = {str(e.eid) for e in enemies if e.tag(T.LIFESTEAL)}
     targets["enemy_hero"] = 0
     recorded = "enemy_hero" if target == enemy.eid else str(target)
     actual, alternatives = None, []
     for action in legal_actions(state):
-        if action.kind != "attack" or action.card_id != str(source):
+        if action.kind != "attack" or action.card_id != str(source) or action.target in defending_lifesteal:
             continue
         after = apply_action(state, action)
         if not pending.issubset({c.card_id for c in after.board + after.opponent_board}):
