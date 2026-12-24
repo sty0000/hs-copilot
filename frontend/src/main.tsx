@@ -17,6 +17,7 @@ type GateDecision = {
   reason?: string
   fallback_reason?: string | null
   lethal_actions?: string[]
+  threat_explanation?: string[]
 }
 type OverlayTracker = PublicTracker & { deck_size?: number; own_played_count?: number; opponent_played_count?: number; candidate_coverage?: string | null; threat_alerts?: string[]; gate3?: { status?: string; reranked?: boolean } }
 type Analysis = { routes: Route[]; anti_lethal: { level: string; risk: number; threat?: number }; decision?: GateDecision; play_to_outs?: { win_probability: number }; analysis?: string | { recommended?: string; tempo?: string; defense?: string }; degraded?: boolean; sources?: string[] }
@@ -75,6 +76,7 @@ function gatedResult(result: GatedResponse): Analysis {
     routes, sources: [gate, risk_anchor_source],
     decision: {
       gate, chosen_line_id, risk_anchor_source,
+      threat_explanation: result.threat_explanation,
       reason: typeof reason === 'string' ? reason : undefined,
       fallback_reason: typeof fallback_reason === 'string' ? fallback_reason : undefined,
       lethal_actions: gate === 'gate1' && Array.isArray(result.lethal_actions)
@@ -124,15 +126,28 @@ export async function requestOverlayAnalysis(mode: number, state: Record<string,
 
 export function GateSummary({ decision }: { decision: GateDecision }) {
   const { gate, risk_anchor_source, chosen_line_id, reason, fallback_reason, lethal_actions } = decision
+  const lines = decision.threat_explanation
+  const showThreat = Array.isArray(lines) && lines.length === 2
+    && lines.every(line => typeof line === 'string' && line.trim())
   return <section className="llm-analysis" aria-label="门控结果" role="status">
     <Badge>{gate} · {gateLabels[gate]}</Badge>{' '}
     {gate === 'fallback'
       ? <Badge tone="gold">已降级 · {fallback_reason || '模型不可用'}</Badge>
       : <Badge tone="green">未降级</Badge>}
     <p><span title="risk_anchor_source">风险锚点 {risk_anchor_source}</span> · <span title="chosen_line_id">选中路线 #{chosen_line_id}</span></p>
+    {showThreat && <div aria-label="公开出牌威胁估计"><div>{lines[0]}</div><div>{lines[1]}</div></div>}
     {gate === 'gate3' && reason && <p>{reason}</p>}
     {!!lethal_actions?.length && <p>验真斩杀 · {lethal_actions.join(' → ')}</p>}
   </section>
+}
+
+type LiveStamp = { state_revision?: number; analysis_request_id?: string | null; match_id?: string }
+
+export function currentAnalysis(snapshot: LiveStamp, latest: LiveStamp, token: string) {
+  // HTTP can complete before the WebSocket echoes the new request ID. Reject
+  // a third ID because another client has already superseded this request.
+  return snapshot.match_id === latest.match_id && snapshot.state_revision === latest.state_revision
+    && (latest.analysis_request_id === snapshot.analysis_request_id || latest.analysis_request_id === token)
 }
 
 function Overlay() {
@@ -184,7 +199,7 @@ function Overlay() {
     try {
       const result = await requestOverlayAnalysis(modeRef.current, snapshot, kbRef.current, token)
       if (requestId !== lastRequest.current || !canAnalyze(stateRef.current)
-          || snapshot.state_revision !== stateRef.current.state_revision) return
+          || !currentAnalysis(snapshot, stateRef.current, token)) return
       displayedRequest.current = token
       setAnalysis(result)
       setMessage(result.decision?.gate === 'fallback' ? '模型复核不可用，已保留引擎推荐' : '已连接本机分析服务')
@@ -293,7 +308,7 @@ function Overlay() {
     </label>}
     <button className="refresh" disabled={!ready} onClick={() => void runAnalysis()}>重新分析</button>
   </div>
-  const overlayAnalysis = <>{state.completed_steps?.length > 0 && <section className="completed-steps"><span className="eyebrow">真机步序进度</span>{state.completed_steps.map((step: string, index: number) => <div key={`${step}-${index}`}><Check size={12} /> {step}</div>)}</section>}{analysis.decision && <GateSummary decision={analysis.decision} />}{mode > 0 && analysis.analysis && <section className="llm-analysis">{renderAnalysis()}{analysis.degraded && <Badge tone="gold">已降级为本地/纯算法</Badge>}</section>}</>
+  const overlayAnalysis = <>{state.completed_steps?.length > 0 && <section className="completed-steps"><span className="eyebrow">真机步序进度</span>{state.completed_steps.map((step: string, index: number) => <div key={`${step}-${index}`}><Check size={12} /> {step}</div>)}</section>}{mode === GATED_MODE && analysis.decision && <GateSummary decision={analysis.decision} />}{mode > 0 && analysis.analysis && <section className="llm-analysis">{renderAnalysis()}{analysis.degraded && <Badge tone="gold">已降级为本地/纯算法</Badge>}</section>}</>
   return <main className="overlay" onMouseEnter={() => window.hsCopilot?.setIgnoreMouseEvents(false)} onMouseLeave={() => window.hsCopilot?.setIgnoreMouseEvents(true)}><header className="overlay-titlebar"><div className="brand"><Swords size={18} /><span>HS//COPILOT</span></div><div className="header-icons"><Radio size={15} /><span className={`live-dot ${online ? '' : 'offline'}`} /><button onClick={() => setPackOpen(value => !value)} title="开包保底"><PackageOpen size={15} /></button><button onClick={() => window.hsCopilot?.openDashboard()} aria-label="打开控制台"><Settings2 size={15} /></button><div className="window-controls" aria-label="悬浮窗控制"><button onClick={() => window.hsCopilot?.minimizeOverlay()} title="最小化悬浮窗" aria-label="最小化悬浮窗">−</button><button onClick={() => window.hsCopilot?.toggleOverlay()} title="隐藏悬浮窗" aria-label="隐藏悬浮窗">—</button><button className="close-overlay" onClick={() => window.hsCopilot?.closeOverlay()} title="关闭悬浮窗" aria-label="关闭悬浮窗">×</button></div></div></header>
     <LogHealth online={online} logs={state.log_status} pure={pure} />
     <label className="tracker-switch"><input type="checkbox" checked={!!state.tracker_only}

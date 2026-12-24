@@ -2,7 +2,7 @@ import React from 'react'
 import fs from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { GATED_MODE, GateSummary, requestOverlayAnalysis } from '../src/main'
+import { currentAnalysis, GATED_MODE, GateSummary, requestOverlayAnalysis } from '../src/main'
 
 const state = { hand: ['A'], board: [{ card_id: 'B', attack: 2 }], turn: 3 }
 const response = {
@@ -22,6 +22,37 @@ function serve(data, ok = true) {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('Overlay gated analysis', () => {
+  it('renders both evidence lines from the accepted gate response without changing the engine risk', async () => {
+    const lines = ['公开出牌 3 张 · 控制倾向', '原型下一抽估计 · 清场 12%']
+    serve({ ...response, threat_explanation: lines, state_revision: 12, analysis_request_id: 'new' })
+    const result = await requestOverlayAnalysis(GATED_MODE, { ...state, state_revision: 12 }, false, 'new')
+    const html = renderToStaticMarkup(React.createElement(GateSummary, { decision: result.decision }))
+    expect(html).toContain(`<div>${lines[0]}</div><div>${lines[1]}</div>`)
+    expect(result.anti_lethal.risk).toBe(0.2)
+  })
+
+  it('omits incomplete threat evidence and never substitutes tracker alerts', async () => {
+    for (const threat_explanation of [undefined, [], ['partial'], ['one', ' '], ['one', false], ['a', 'b', 'c']]) {
+      serve({ ...response, threat_explanation, threat_alerts: ['stale'] })
+      const result = await requestOverlayAnalysis(GATED_MODE, state)
+      const html = renderToStaticMarkup(React.createElement(GateSummary, { decision: result.decision }))
+      expect(html).not.toContain('公开出牌威胁估计')
+      expect(html).not.toContain('stale')
+    }
+    const fetch = serve(response)
+    await expect(requestOverlayAnalysis(GATED_MODE, { ...state, tracker_only: true })).rejects.toThrow('纯记牌')
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('accepts HTTP before the socket echo but rejects another request, match or revision', () => {
+    const snapshot = { analysis_request_id: 'old', state_revision: 12, match_id: 'game' }
+    expect(currentAnalysis(snapshot, snapshot, 'new')).toBe(true)
+    expect(currentAnalysis(snapshot, { ...snapshot, analysis_request_id: 'new' }, 'new')).toBe(true)
+    for (const change of [{ analysis_request_id: 'other' }, { state_revision: 13 }, { match_id: 'next' }]) {
+      expect(currentAnalysis(snapshot, { ...snapshot, ...change }, 'new')).toBe(false)
+    }
+  })
+
   it('renders only public tracker counts and the Gate 3 status', () => {
     const source = fs.readFileSync(new URL('../src/main.tsx', import.meta.url), 'utf8')
     expect(source).toContain('aria-label="对局追踪"')

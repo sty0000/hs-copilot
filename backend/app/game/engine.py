@@ -369,6 +369,11 @@ class StreamingStateAdapter:
         self._spectating = False
         self.parse_error = False
         self.instances = CardInstances()
+        self._deck_draws: set[int] = set()
+        self._concealed_ids: set[int] = set()
+        self._non_original: set[int] = set()
+        self._opponent_plays: dict[int, str] = {}
+        self._opponent_action: packets.Block | None = None
         self.counters = TrackerCounters()
         self._probe: tuple[packets.Block, set[str]] | None = None
         self._starting_size = 30
@@ -385,7 +390,7 @@ class StreamingStateAdapter:
         """Observe a batch atomically. Wall time and analysis output are not game changes."""
         extra = (
             self.mode_epoch, self.parse_error, self.awaiting_player, self.log_health, self._loaded_ids,
-            self.counters.enemy_fatigue, tuple(self.completed_steps[-20:]),
+            self.counters.enemy_fatigue, tuple(self.completed_steps[-20:]), self.opponent_evidence(),
             tuple((slot, tuple(sorted(excluded))) for slot, excluded in self.counters.secrets.items()),
             tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn)
                   for c in self.instances.cards.values() if c.zone in {"HAND", "DECK", "PLAY"}),
@@ -460,6 +465,18 @@ class StreamingStateAdapter:
         origin = origin_hint or "deck"
         previous = self.instances.cards.get(eid)
         was_in_hand = previous is not None and previous.zone == "HAND"
+        # Never identify evidence by matching a missing ID against a hidden slot.
+        raw_id = event.get("entity_id")
+        explicit = eid > 0 and (type(raw_id) is int or (isinstance(raw_id, str) and raw_id.isdecimal()))
+        if explicit:
+            if (origin_hint == "generated" or event.get("creator") or event.get("copied_from_entity_id")
+                    or event.get("transformed") or event.get("origin") not in (None, "deck")
+                    or (previous and previous.controller != owner)):
+                self._non_original.add(eid)
+            if origin_hint == "generated" or event.get("creator"):
+                self._opponent_plays.pop(eid, None)
+            if source == "DECK" and zone == "HAND":
+                self._deck_draws.add(eid)
         if zone == "DECK" and not previous:
             origin = "generated"
         if zone == "PLAY" and previous and previous.zone == "PLAY" and previous.controller == owner:
@@ -467,7 +484,12 @@ class StreamingStateAdapter:
         item = self.instances.move(eid, cid, owner, zone, self.state.turn, origin=origin)
         self.sync_deck_size()
         if zone == "PLAY":
-            self._record_play(item.card_id or "", owner == "me", item.origin == "deck")
+            eligible = (explicit and ((was_in_hand and eid in self._deck_draws) or origin_hint == "deck")
+                        and item.original_owner == "opponent" and item.card_id == cid
+                        and event.get("player", event.get("controller")) in ("opponent", "enemy", 2, "2")
+                        and str(event.get("card_type", "")).upper() != "HERO_POWER")
+            self._record_play(item.card_id or "", owner == "me", item.origin == "deck",
+                              evidence_id=eid if eligible else None)
         if owner != "me":
             card = self._visible_cards.pop(eid, None)
             if card is not None:
@@ -496,6 +518,10 @@ class StreamingStateAdapter:
             self.state.mana = min(self.state.turn, 10)
             self.state.current_player = str(event.get("player", "me"))
         elif kind in {"PLAY_CARD", "CARD_PLAYED"}:
+            if (event.get("player", event.get("controller")) not in {None, "me", "self", 1, "1"}
+                    and (event.get("visible", True) not in (True, "true", "1")
+                         or str(event.get("zone", "PLAY")).upper() not in ("PLAY", "GRAVEYARD"))):
+                return False
             self._move_event(event, "PLAY", "HAND")
         elif kind in {"ATTACK", "ATTACKED"}:
             self.completed_steps.append(f"attack:{event.get('attacker', '')}")
@@ -552,11 +578,23 @@ class StreamingStateAdapter:
             entity = ps.entity_packet
             eid = coerce_to_entity_id(entity.entity)
             tag, value = entity.tags[-1]
+            if (tag == T.ZONE and value in (Zone.PLAY, Zone.GRAVEYARD)
+                    and isinstance(entity, packets.ShowEntity) and entity.card_id):
+                # A recruit can be revealed inside another card's POWER.
+                # Only its own SHOW_ENTITY tags may authorize this transition.
+                self._concealed_ids.discard(eid)
             self._update_tag(eid, tag, value)
         elif isinstance(packet, (packets.FullEntity, packets.ShowEntity, packets.ChangeEntity)):
             eid = coerce_to_entity_id(packet.entity)
+            if isinstance(packet, packets.ChangeEntity):
+                self._non_original.add(eid)
             self._entity_cards[eid] = packet.card_id or ""
             self._entity_tags.setdefault(eid, {}).update(initial_tags(packet))
+            if isinstance(packet, packets.ShowEntity) and packet.card_id and (
+                    self._entity_tags[eid].get(T.ZONE) in (Zone.PLAY, Zone.GRAVEYARD)
+                    or (isinstance(previous_block, packets.Block) and previous_block.type == BlockType.PLAY
+                        and previous_block.entity == eid)):
+                self._concealed_ids.discard(eid)
             self._project_entity(eid)
         elif isinstance(packet, packets.TagChange):
             ref = packet.entity
@@ -592,6 +630,12 @@ class StreamingStateAdapter:
               and ps.current_block.type == BlockType.PLAY):
             # hslog 1.20.0 updates current_block and returns None for BLOCK_START.
             packet = ps.current_block
+            if not isinstance(previous_block, packets.Block):
+                tags = self._entity_tags.get(packet.entity, {}) if isinstance(packet.entity, int) else {}
+                self._opponent_action = packet if (
+                    tags.get(T.ZONE) == Zone.HAND and tags.get(T.CONTROLLER) in self._player_entities.values()
+                    and self._my_player_id is not None and tags[T.CONTROLLER] != self._my_player_id
+                ) else None
             # Only a confirmed local play from hand can test an existing slot.
             self._probe = None
             if (self._my_player_id is not None and not isinstance(previous_block, packets.Block)
@@ -621,6 +665,20 @@ class StreamingStateAdapter:
     def _update_tag(self, eid: int, tag: T, value: int) -> None:
         tags = self._entity_tags.setdefault(eid, {})
         previous_zone = tags.get(T.ZONE)
+        if tag == T.ZONE and previous_zone != value and value in (Zone.HAND, Zone.DECK, Zone.SECRET):
+            # This can precede perspective binding. Moving to PLAY alone does
+            # not establish that the cached identity was publicly revealed.
+            self._concealed_ids.add(eid)
+        if tag == T.ZONE and previous_zone == Zone.DECK and value == Zone.HAND:
+            self._deck_draws.add(eid)
+        if tag == T.CONTROLLER and tags.get(tag) and tags[tag] != value:
+            self._non_original.add(eid)
+        if value and tag in (T.CREATOR, T.COPIED_FROM_ENTITY_ID, T.TRANSFORMED_FROM_CARD,
+                             T.PENDING_TRANSFORM_TO_CARD, T.TRANSFORM, T.TIMES_BEEN_TRANSFORMED,
+                             T.REAL_TIME_TRANSFORM):
+            self._non_original.add(eid)
+            if tag in (T.CREATOR, T.COPIED_FROM_ENTITY_ID):
+                self._opponent_plays.pop(eid, None)
         tags[tag] = value
         if tag == T.ZONE and previous_zone != value:
             self._entered_turn[eid] = self.state.turn
@@ -655,6 +713,12 @@ class StreamingStateAdapter:
         controller, zone, kind = tags.get(T.CONTROLLER), tags.get(T.ZONE), tags.get(T.CARDTYPE)
         card_id = self._entity_cards.get(eid)
         own = controller == self._my_player_id
+        if own and card_id and zone in (Zone.PLAY, Zone.GRAVEYARD):
+            # A friendly play is already visible without SHOW_ENTITY. It stays
+            # public through a control change until it enters a hidden zone.
+            self._concealed_ids.discard(eid)
+        elif not own and eid in self._concealed_ids:
+            card_id = None
         self.counters.secret(eid, bool(
             not own and controller in self._player_entities.values() and zone == Zone.SECRET
             and not any(tags.get(tag) for tag in (T.QUEST, T.SIDE_QUEST, T.QUESTLINE))
@@ -718,16 +782,29 @@ class StreamingStateAdapter:
             # The public reveal may occur inside PLAY, after BLOCK_START.
             tags = self._entity_tags.get(eid, {})
             controller, card_id = tags.get(T.CONTROLLER), self._entity_cards.get(eid)
+            from_enemy_hand = block is self._opponent_action
+            if from_enemy_hand:
+                self._opponent_action = None
+                # A failed/cancelled play may leave the revealed card in hand.
+                if tags.get(T.ZONE) in (Zone.HAND, Zone.DECK, Zone.SECRET):
+                    self._concealed_ids.add(eid)
             if not card_id or controller not in self._player_entities.values() or tags.get(T.CARDTYPE) == CardType.HERO_POWER:
                 return
             own = controller == self._my_player_id
-            if not own and tags.get(T.ZONE) not in {Zone.PLAY, Zone.GRAVEYARD}:
+            if not own and (eid in self._concealed_ids or tags.get(T.ZONE) not in {Zone.PLAY, Zone.GRAVEYARD}):
                 return
             if own and self._probe and self._probe[0] is block:
                 self._check_secret(block, tags)
                 self._probe = None
             instance = self.instances.cards.get(eid)
-            self._record_play(card_id, own, instance is None or instance.origin == "deck")
+            # A previously cached hidden ID is not evidence of what was played.
+            # Require a reveal of this entity in the public action itself.
+            eligible = (from_enemy_hand and instance and instance.original_owner == "opponent"
+                        and eid in self._deck_draws
+                        and any(isinstance(p, packets.ShowEntity) and p.entity == eid and p.card_id == card_id
+                                for p in block.packets))
+            self._record_play(card_id, own, instance is None or instance.origin == "deck",
+                              evidence_id=eid if eligible else None)
 
     def _check_secret(self, block: packets.Block, tags: dict) -> None:
         slots = self.counters.secrets
@@ -745,9 +822,16 @@ class StreamingStateAdapter:
                 and len(self.state.opponent_board) < 7):
             self.counters.exclude("minion")
 
-    def _record_play(self, card_id: str, own: bool, original: bool) -> None:
+    def opponent_evidence(self) -> tuple[str, ...]:
+        """Public original-card plays in first-play order, one observation per instance."""
+        return tuple(self._opponent_plays.values())
+
+    def _record_play(self, card_id: str, own: bool, original: bool, *, evidence_id: int | None = None) -> None:
         if not card_id:
             return
+        if (not own and original and evidence_id is not None and evidence_id not in self._non_original
+                and card_id.strip().upper() not in {"", "?", "UNKNOWN", "UNKNOWN_CARD", "GAME_005"}):
+            self._opponent_plays.setdefault(evidence_id, card_id)
         (self.state.own_played_cards if own else self.state.opponent_played_cards).append(card_id)
         self.state.played_cards.append(card_id)
         self.completed_steps.append(f"play:{card_id}")
