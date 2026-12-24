@@ -61,7 +61,7 @@ def change(tag, value):
     return record(f"TAG_CHANGE Entity=8 tag={tag} value={value}")
 
 
-def public_play(*, hidden="", start="DECK", end="GRAVEYARD", reveal=True, kind="SPELL", extra=()):
+def public_play(*, hidden="", start="DECK", end="GRAVEYARD", reveal=True, kind="SPELL", extra=(), show_tags=()):
     adapter = StreamingStateAdapter()
     lines = [
         *opening(), *local_action(), *entity(8, hidden, CONTROLLER=1, ZONE=start),
@@ -70,11 +70,25 @@ def public_play(*, hidden="", start="DECK", end="GRAVEYARD", reveal=True, kind="
     ]
     if reveal:
         lines.extend([record("SHOW_ENTITY - Updating Entity=8 CardID=PUBLIC"),
-                      record(f"    tag=CARDTYPE value={kind}")])
+                      record(f"    tag=CARDTYPE value={kind}"), *show_tags])
     for line in [*lines, change("ZONE", end), record("BLOCK_END")]:
         adapter.apply(line)
     assert not adapter.parse_error
     return adapter
+
+
+def test_revealed_hand_snapshot_does_not_hide_the_played_minion():
+    adapter = public_play(hidden="PRIVATE", end="PLAY", kind="MINION",
+                          show_tags=[record("    tag=ZONE value=HAND")])
+    assert adapter.opponent_evidence() == ("PUBLIC",)
+    assert adapter.state.opponent_played_cards == ["PUBLIC"]
+    assert [card.card_id for card in adapter.state.opponent_board] == ["PUBLIC"]
+
+
+def test_cancelled_play_does_not_authorize_a_later_unrevealed_transition():
+    adapter = public_play(end="HAND", kind="MINION", show_tags=[record("    tag=ZONE value=HAND")])
+    adapter.apply(change("ZONE", "PLAY"))
+    assert not adapter.state.opponent_board and not adapter.opponent_evidence()
 
 
 def test_public_summon_from_deck_enters_board_but_is_not_played():

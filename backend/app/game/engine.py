@@ -665,7 +665,7 @@ class StreamingStateAdapter:
     def _update_tag(self, eid: int, tag: T, value: int) -> None:
         tags = self._entity_tags.setdefault(eid, {})
         previous_zone = tags.get(T.ZONE)
-        if tag == T.ZONE and value in (Zone.HAND, Zone.DECK, Zone.SECRET):
+        if tag == T.ZONE and previous_zone != value and value in (Zone.HAND, Zone.DECK, Zone.SECRET):
             # This can precede perspective binding. Moving to PLAY alone does
             # not establish that the cached identity was publicly revealed.
             self._concealed_ids.add(eid)
@@ -782,6 +782,12 @@ class StreamingStateAdapter:
             # The public reveal may occur inside PLAY, after BLOCK_START.
             tags = self._entity_tags.get(eid, {})
             controller, card_id = tags.get(T.CONTROLLER), self._entity_cards.get(eid)
+            from_enemy_hand = block is self._opponent_action
+            if from_enemy_hand:
+                self._opponent_action = None
+                # A failed/cancelled play may leave the revealed card in hand.
+                if tags.get(T.ZONE) in (Zone.HAND, Zone.DECK, Zone.SECRET):
+                    self._concealed_ids.add(eid)
             if not card_id or controller not in self._player_entities.values() or tags.get(T.CARDTYPE) == CardType.HERO_POWER:
                 return
             own = controller == self._my_player_id
@@ -793,7 +799,7 @@ class StreamingStateAdapter:
             instance = self.instances.cards.get(eid)
             # A previously cached hidden ID is not evidence of what was played.
             # Require a reveal of this entity in the public action itself.
-            eligible = (block is self._opponent_action and instance and instance.original_owner == "opponent"
+            eligible = (from_enemy_hand and instance and instance.original_owner == "opponent"
                         and eid in self._deck_draws
                         and any(isinstance(p, packets.ShowEntity) and p.entity == eid and p.card_id == card_id
                                 for p in block.packets))
