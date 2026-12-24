@@ -453,8 +453,11 @@ class StreamingStateAdapter:
     def _move_event(self, event: dict[str, Any], zone: str, source: str | None = None) -> None:
         owner = "me" if event.get("player", event.get("controller")) in {None, "me", "self", 1, "1"} else "opponent"
         cid = str(event.get("card_id") or event.get("cardId") or "")
-        eid = self.instances.event_id(event.get("entity_id"), owner, cid, source)
-        origin = "generated" if event.get("origin") == "generated" or event.get("generated") else "deck"
+        origin_hint = "generated" if event.get("generated") else event.get("origin")
+        if origin_hint not in ("deck", "generated"):
+            origin_hint = None
+        eid = self.instances.event_id(event.get("entity_id"), owner, cid, source, origin_hint)
+        origin = origin_hint or "deck"
         previous = self.instances.cards.get(eid)
         was_in_hand = previous is not None and previous.zone == "HAND"
         if zone == "DECK" and not previous:

@@ -56,6 +56,72 @@ def test_opponent_draw_is_anonymous_and_does_not_change_our_odds():
     assert remaining_deck(adapter, modes) == before
 
 
+@pytest.mark.parametrize("hidden", ["", " card_id=PRIVATE"])
+def test_opponent_play_consumes_anonymous_draw_without_using_hidden_identity(hidden):
+    adapter, modes = setup_deck()
+    before = remaining_deck(adapter, modes)
+    adapter.apply(f"DRAW player=opponent{hidden}")
+    snapshot = state_snapshot(adapter, modes)
+    assert snapshot["opponent_deck_size"] == 29
+    assert len(snapshot["live_tracker"]["held_cards"]) == 1
+    assert "PRIVATE" not in json.dumps(snapshot)
+    assert all(item.card_id is None for item in adapter.instances.cards.values())
+
+    adapter.apply("PLAY_CARD player=opponent card_id=PUBLIC")
+    snapshot = state_snapshot(adapter, modes)
+    assert snapshot["opponent_deck_size"] == 29
+    assert snapshot["live_tracker"]["held_cards"] == []
+    assert snapshot["live_tracker"]["opponent_played_counts"] == {"PUBLIC": 1}
+    assert "PRIVATE" not in json.dumps(snapshot) and "PRIVATE" not in str(adapter.events)
+    assert remaining_deck(adapter, modes) == before
+
+
+def test_opponent_plays_consume_one_slot_each_and_respect_explicit_entity():
+    adapter, modes = setup_deck()
+    before = remaining_deck(adapter, modes)
+    for event in ["DRAW", "DRAW", "DRAW entity_id=8"]:
+        adapter.apply(f"{event} player=opponent")
+    for play, left in [("entity_id=8 card_id=A", 2), ("card_id=B", 1), ("card_id=C", 0)]:
+        adapter.apply(f"PLAY_CARD player=opponent {play}")
+        assert adapter.instances.cards[8].card_id == "A"
+        assert adapter.state.opponent_deck_size == 27
+        assert len(adapter.counters.snapshot(adapter)["held_cards"]) == left
+        assert remaining_deck(adapter, modes) == before
+
+
+def test_anonymous_play_preserves_numbered_slot_for_later_explicit_play():
+    adapter, modes = setup_deck()
+    for event in ("DRAW entity_id=8", "DRAW", "PLAY_CARD card_id=A", "PLAY_CARD entity_id=8 card_id=B"):
+        adapter.apply(f"{event} player=opponent")
+    snapshot = state_snapshot(adapter, modes)
+    assert snapshot["opponent_deck_size"] == 28
+    assert snapshot["live_tracker"]["held_cards"] == []
+    assert snapshot["live_tracker"]["opponent_played_counts"] == {"A": 1, "B": 1}
+
+
+@pytest.mark.parametrize("source", ["origin=generated", "generated=1"])
+def test_generated_play_does_not_reclassify_an_anonymous_draw(source):
+    adapter, modes = setup_deck()
+    adapter.apply("DRAW player=opponent")
+    adapter.apply("GENERATE player=opponent")
+    adapter.apply(f"PLAY_CARD player=opponent card_id=A {source}")
+    snapshot = state_snapshot(adapter, modes)
+    assert snapshot["opponent_deck_size"] == 29
+    assert snapshot["live_tracker"]["held_cards"] == [{"turns": 0, "source": "deck"}]
+
+
+def test_own_unidentified_draw_then_named_play_keeps_odds_uncertain():
+    adapter, modes = setup_deck()
+    adapter.apply("DRAW")
+    assert adapter.state.deck_size == 4
+    adapter.apply("PLAY_CARD card_id=A")
+    report = remaining_deck(adapter, modes)
+    assert report["deck_size"] == 4 and not report["exact"]
+    assert all(row["next_draw"] is None and row["within_draws"] is None for row in report["cards"])
+    assert not any(item.zone == "HAND" for item in adapter.instances.cards.values())
+    assert adapter.state.own_played_cards == ["A"]
+
+
 def test_deck_endpoint_uses_only_the_hypergeometric_distribution():
     adapter, modes = setup_deck()
     app = FastAPI()
