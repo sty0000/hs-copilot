@@ -18,6 +18,7 @@ from hslog.player import PlayerReference, coerce_to_entity_id
 
 from .engine import Action, Card, GameState, advance_turn, apply_action, legal_actions
 from .powerlog import KEYWORDS, LOG_RECORD, PARSE_ERRORS, initial_tags
+from .replay_plays import DEFERRED_DEATHRATTLES, GENERATORS, TRANSFORM_TAGS, FixedPlay, fixed_play
 
 
 class OutOfScopeReason(str, Enum):
@@ -70,7 +71,8 @@ BUFF_METADATA = {
 UNSUPPORTED_KEYWORDS = (T.REBORN, T.IMMUNE, T.DORMANT, T.STEALTH, T.MEGA_WINDFURY)
 DEATHRATTLE_TAGS = (T.DEATHRATTLE, T.COPY_DEATHRATTLE, T.PLAYER_DEATHRATTLE, T.SECRET_DEATHRATTLE)
 TURN_REFRESH = {T.EXHAUSTED, T.NUM_TURNS_IN_PLAY, T.NUM_ATTACKS_THIS_TURN}
-BASE_TAGS = {*KEYWORDS, T.COMBO, T.CARDTYPE, T.COST, T.ATK, T.HEALTH, T.CONTROLLER,
+BASE_TAGS = {*KEYWORDS, *TRANSFORM_TAGS, T.COMBO, T.CARDTYPE, T.COST, T.ATK, T.HEALTH, T.CONTROLLER,
+             T.TRIGGER_VISUAL, T.SPELLBURST, T.SILENCED, T.CANT_TARGET, T.ALL_TARGETS_RANDOM,
              T.SECRET, T.TITAN, T.STARSHIP, T.STARSHIP_PIECE, T.AURA}
 # Unbound player references occur in reconnect logs. Never guess a player for
 # mana, fatigue, hero or turn changes. Count non-projected counters and
@@ -177,6 +179,8 @@ class Checkpoint:
     reason: Reason | None = None
     position: int | None = None
     reason_detail: str | None = None
+    play: FixedPlay | None = None
+    created: int | None = None
 
 
 def _id(ref) -> int:
@@ -213,7 +217,8 @@ def _resolution_end(root, start):
 
 def _has_deathrattle(entity) -> bool:
     # Both public hslog entities and frozen snapshots may omit the keyword.
-    return getattr(entity, "card_id", "") in DEATHRATTLES or any(entity.tags.get(t) for t in DEATHRATTLE_TAGS)
+    return (getattr(entity, "card_id", "") in DEATHRATTLES | DEFERRED_DEATHRATTLES
+            or any(entity.tags.get(t) for t in DEATHRATTLE_TAGS))
 
 
 class ShadowExporter(EntityTreeExporter):
@@ -259,6 +264,7 @@ class ShadowExporter(EntityTreeExporter):
 
     def _start_step(self, pre, source=0, target=0):
         self.reveals = []
+        self.initial_entities = pre.entities
         self.participants = {source, target} - {0}
         self.step_players = pre.players
         self.aura_sources = {e.eid for e in pre.entities.values()
@@ -277,7 +283,8 @@ class ShadowExporter(EntityTreeExporter):
         elif tags.get(T.ZONE) != Zone.PLAY and entity.id not in self.step_players:
             return
         elif (tag in (T.ATTACHED, T.CARDTYPE, T.ZONE, None) and tags.get(T.CARDTYPE) == CardType.ENCHANTMENT
-              and tags.get(T.ATTACHED) in self.participants):
+              and tags.get(T.ATTACHED) in self.participants and entity.id in self.initial_entities):
+            # Fresh effects must instead pass the FULL_ENTITY check in _block_reason.
             self.effect_skip = _Skip(Reason.ENCHANTMENT, "block.enchantment_change")
             return
         elif not tags.get(T.AURA) and not (self.aura_sources and _has_deathrattle(entity)):
@@ -395,11 +402,15 @@ class ShadowExporter(EntityTreeExporter):
                 pre = replace(pre, entities=MappingProxyType({**pre.entities, eid: actor}))
             elif before and before.zone == Zone.DECK and after and after.zone == Zone.HAND:
                 draws.setdefault(eid, cid)
-        skip = _block_reason(packet, pre, post) or self.effect_skip
+        target = _id(packet.target)
+        play = fixed_play(pre, actor, target, self.position) if packet.type == BlockType.PLAY else None
+        created = _public_creation(packet, pre, post, play) if play and (play.token or play.enchantment) else None
+        skip = _block_reason(packet, pre, post, play, created) or self.effect_skip
         self.checkpoints.append(Checkpoint(
-            self.game_number, packet.packet_id, BlockType(packet.type).name, source, _id(packet.target),
+            self.game_number, packet.packet_id, BlockType(packet.type).name, source, target,
             pre, post, OutcomeTape(tuple(draws.items())), position=self.position,
             reason=skip.reason if skip else None, reason_detail=skip.detail if skip else None,
+            play=play, created=created,
         ))
         self.position = None
 
@@ -435,16 +446,100 @@ def _buff_removal_packet(item, end: Entity | None) -> bool:
     return False
 
 
-def _block_reason(block, pre, post) -> _Skip | None:
+def _stat_metadata(effect: Entity) -> bool:
+    # Only the observed opaque (1037, 1) marker is allowed alongside known metadata.
+    return all(not v or k in BUFF_METADATA or (k, v) == (1037, 1) for k, v in effect.tags.items())
+
+
+def _public_creation(block, pre, post, play: FixedPlay) -> int | None:
+    """Bind one fresh public ID for comparison, never copy its statistics into the prediction."""
+    fresh = post.entities.keys() - pre.entities.keys()
+    if len(fresh) != 1:
+        return None
+    eid, = fresh
+    created = post.entities[eid]
+    source, target = _id(block.entity), _id(block.target)
+    powers = [item for item in block.packets if isinstance(item, packets.Block) and item.type == BlockType.POWER]
+    if len(powers) != 1 or _id(powers[0].entity) != source:
+        return None
+    if (created.zone != Zone.PLAY or created.owner != pre.entities[source].owner
+            or created.tag(T.CREATOR) != source or created.card_id != (play.token or play.enchantment)):
+        return None
+    if play.token:
+        if (created.kind != CardType.MINION or _mechanic(created) or created.tag(T.ATTACHED)
+                or any(created.tag(t) for t in (T.DEATHRATTLE, T.TRIGGER_VISUAL, T.TAG_ONE_TURN_EFFECT,
+                                                T.COPIED_FROM_ENTITY_ID, *TRANSFORM_TAGS))
+                or T.ATK not in created.tags or not created.tag(T.HEALTH) or not created.tag(T.ZONE_POSITION)):
+            return None
+    elif (created.kind != CardType.ENCHANTMENT or created.tag(T.ATTACHED) != target
+          or not _stat_metadata(created)):
+        return None
+
+    full = revealed = False
+    for item in _nested(block):
+        if isinstance(item, (packets.FullEntity, packets.ShowEntity)) and _id(item.entity) == eid:
+            if isinstance(item, packets.FullEntity):
+                if full or item not in powers[0].packets:
+                    return None
+                full = True
+            else:
+                if not full or revealed:
+                    return None
+                revealed = True
+            tags = initial_tags(item)
+            if ((item.card_id and item.card_id != created.card_id)
+                    or tags.get(T.COPIED_FROM_ENTITY_ID) or any(tags.get(t) for t in TRANSFORM_TAGS)
+                    or tags.get(T.ZONE) not in (Zone.SETASIDE, Zone.PLAY)
+                    or tags.get(T.CARDTYPE, created.kind) != created.kind
+                    or tags.get(T.ATTACHED, target) != target or tags.get(T.CREATOR, source) != source
+                    or tags.get(T.CONTROLLER, created.owner) != created.owner):
+                return None
+        elif isinstance(item, packets.HideEntity) and _id(item.entity) == eid:
+            return None
+        elif isinstance(item, packets.TagChange) and _id(item.entity) == eid:
+            # Numeric counters accompany SETASIDE -> SHOW_ENTITY -> PLAY in hslog.
+            if item.tag not in (1068, 4901) and not (item.tag == T.ZONE and item.value == Zone.PLAY):
+                return None
+    return eid if full else None
+
+
+def _play_interaction(item, before: Entity, entering: bool) -> bool:
+    """Check intermediate transitions too, even if the final board looks unchanged."""
+    if isinstance(item, packets.ShowEntity):
+        if not entering or item.card_id != before.card_id:
+            return True
+        changes = initial_tags(item)
+    elif isinstance(item, packets.TagChange):
+        # A revealed actor may already be a copy. Copying during play changes
+        # the effect chain and cannot be treated as an inert entry.
+        if item.tag == T.COPIED_FROM_ENTITY_ID:
+            return True
+        changes = {item.tag: item.value}
+    else:
+        return True  # Hiding or replacing a participant is not an inert play.
+    if T.ZONE in changes and changes[T.ZONE] != Zone.PLAY:
+        if not (entering and before.kind == CardType.SPELL and changes[T.ZONE] == Zone.GRAVEYARD):
+            return True
+    return any(t in changes and changes[t] != before.tag(t) for t in (
+        T.CONTROLLER, T.CARDTYPE, T.DAMAGE, T.DEATHRATTLE, T.SILENCED, *TRANSFORM_TAGS,
+    ))
+
+
+def _block_reason(block, pre, post, play=None, created=None) -> _Skip | None:
     if not block.ended or getattr(block, "implicit_end", False):
         return _Skip(Reason.INCOMPLETE, "block.incomplete")
     trigger = False
+    power_seen = False
     actor = pre.entities.get(_id(block.entity))
     swing = block.type == BlockType.ATTACK and actor and actor.kind == CardType.HERO
     for item in _nested(block):
         if isinstance(item, packets.Block):
             if not item.ended or getattr(item, "implicit_end", False):
                 return _Skip(Reason.INCOMPLETE, "block.incomplete_child")
+            if play:
+                if power_seen or item.type != BlockType.POWER or _id(item.entity) != actor.eid:
+                    return _Skip(Reason.TRIGGER, "block.extra_effect")
+                power_seen = True
             if item.type in ACTIONS or item.type in (BlockType.JOUST, BlockType.GAME_RESET):
                 return _Skip(Reason.TRIGGER, "block.nested_action")
             if item.type == BlockType.TRIGGER:
@@ -453,13 +548,20 @@ def _block_reason(block, pre, post) -> _Skip | None:
                     continue  # Still inspect every child for generated cards and effects.
                 if not source or source.card_id not in DEATHRATTLES | {"NEW1_020", DRAW_MINION}:
                     trigger = True
+        if play and isinstance(item, packets.SubSpell):
+            return _Skip(Reason.TRIGGER, "block.extra_effect")
         if isinstance(item, packets.ChangeEntity):
             return _Skip(Reason.GENERATED, "block.change_entity")
         if isinstance(item, packets.ShuffleDeck):
             return _Skip(Reason.GENERATED, "block.shuffle_deck")
         if isinstance(item, (packets.FullEntity, packets.ShowEntity, packets.HideEntity, packets.TagChange)):
             eid = _id(item.entity)
+            if eid == created:
+                continue
             before, e = pre.entities.get(eid), post.entities.get(eid)
+            if (play and before and (eid == actor.eid or (before.zone == Zone.PLAY and before.kind == CardType.MINION))
+                    and _play_interaction(item, before, eid == actor.eid)):
+                return _Skip(Reason.TRIGGER, "block.play_interaction")
             if (before and before.kind == CardType.ENCHANTMENT and before.zone == Zone.PLAY
                     and before.card_id in STATIC_BUFFS and before.tag(T.ATTACHED)
                     and before.tag(T.ATTACHED) in (_id(block.entity), _id(block.target))
@@ -514,8 +616,8 @@ def _fixed_minion_stats(cp: Checkpoint, buff: Entity) -> bool:
         return False
     if cp.kind == "PLAY":
         actor = cp.pre.entities.get(cp.source)
-        if (attached != cp.target or not actor or actor.card_id not in SPELLS
-                or "direct_damage" not in SPELLS[actor.card_id][2]):
+        direct = actor and actor.card_id in SPELLS and "direct_damage" in SPELLS[actor.card_id][2]
+        if attached != cp.target or not (direct or (cp.play and cp.play.enchantment)):
             return False
     elif cp.kind != "ATTACK" or attached not in (cp.source, cp.target):
         return False
@@ -533,9 +635,7 @@ def _fixed_minion_stats(cp: Checkpoint, buff: Entity) -> bool:
             continue
         if effect.card_id not in STATIC_BUFFS or effect.owner != unit.owner:
             return False
-        # Retain only the observed opaque (1037, 1) marker alongside known metadata.
-        if any(value and tag not in BUFF_METADATA and (tag, value) != (1037, 1)
-               for tag, value in effect.tags.items()):
+        if not _stat_metadata(effect):
             return False
         # Post-state only vetoes unsupported changes. The engine predicts damage
         # and deaths independently from the pre-state, including stacked buffs.
@@ -588,6 +688,20 @@ def _scope(cp, me, other) -> _Skip | None:
         return _Skip(Reason.MISSING, "state.participants")
     actor = cp.pre.entities.get(cp.source)
     combat = cp.kind == "ATTACK"
+    if cp.kind == "PLAY" and actor:
+        if actor.card_id in GENERATORS and (not cp.play or not cp.created):
+            return _Skip(Reason.GENERATED, "block.unconfirmed_creation")
+        if actor.card_id in DEFERRED_DEATHRATTLES and not cp.play:
+            return _Skip(Reason.DEATHRATTLE, "actor.deathrattle")
+    if cp.play:
+        expected_zone = Zone.GRAVEYARD if cp.play.draw else Zone.PLAY
+        played = cp.post.entities.get(cp.source)
+        if (not played or played.zone != expected_zone or played.owner != me
+                or played.card_id != actor.card_id or played.kind != actor.kind):
+            return _Skip(Reason.MISSING, "actor.unconfirmed_play")
+        if (len(cp.tape.draws) != int(cp.play.draw)
+                or any(cp.pre.entities[eid].owner != me for eid, _ in cp.tape.draws)):
+            return _Skip(Reason.DRAW, "state.unobserved_draw")
     participants = {0, cp.source, cp.target}
     if cp.kind == "TURN":
         participants = {0}
@@ -633,7 +747,7 @@ def _scope(cp, me, other) -> _Skip | None:
                 if unit.tag(T.FROZEN):
                     return _Skip(Reason.KEYWORD, "board.frozen")
                 continue
-            if (unit.tag(T.DEATHRATTLE) and (unit.card_id not in DEATHRATTLES or owner == other)
+            if (not cp.play and unit.tag(T.DEATHRATTLE) and (unit.card_id not in DEATHRATTLES or owner == other)
                     and (not combat or unit.eid in cp.post.graveyard())):
                 return _Skip(Reason.DEATHRATTLE,
                              "board.friendly_deathrattle" if owner == me else "board.opposing_deathrattle")
@@ -669,6 +783,11 @@ def _scope(cp, me, other) -> _Skip | None:
             return _Skip(Reason.TARGET, "actor.attack_target")
     elif actor.zone != Zone.HAND:
         return _Skip(Reason.CARD, "actor.not_in_hand")
+    elif cp.play:
+        # A fixed play has already validated placement, targets and entry.
+        # Unsupported deathrattle resolution still blocks the entire step.
+        if cp.post.graveyard() - cp.pre.graveyard():
+            return _Skip(Reason.DEATHRATTLE, "block.unexpected_death")
     elif actor.card_id not in SPELLS:
         if actor.kind != CardType.MINION or actor.hp <= 0:
             return _Skip(Reason.CARD, "actor.unsupported_play")
@@ -732,6 +851,9 @@ def _card(e: Entity) -> Card:
         card.effects = effects.copy()
         card.damage = damage
         card.buff_attack = 3 if cid == "CS2_087" else 0
+    elif cid in GENERATORS and GENERATORS[cid].draw:
+        card.card_type = "SPELL"
+        card.effects = {"draw"}
     elif cid == DRAW_MINION:
         card.effects = {"draw"}
     return card
@@ -772,6 +894,10 @@ def _simulate(cp, me, other):
         action = Action("play", "fatigue")
     else:
         actor = pre.entities[cp.source]
+        if cp.play and cp.play.enchantment:
+            # The base engine handles cost, hand, placement and observed draw.
+            # The fixed effect targets the pre-validated minion separately.
+            target = None
         if actor.card_id in SPELLS and "aoe" in SPELLS[actor.card_id][2]:
             target = "enemy_board"
         action = Action(cp.kind.lower(), str(cp.source), target)
@@ -781,6 +907,8 @@ def _simulate(cp, me, other):
     # A selected position is an input, never inferred from the resulting board.
     if cp.kind == "PLAY" and cp.position is not None and after.board and after.board[-1].card_id == action.card_id:
         after.board.insert(cp.position, after.board.pop())
+    if legal and cp.play:
+        cp.play.resolve(after.board, cp.source, cp.target)
     return after, legal
 
 
@@ -802,6 +930,12 @@ def _differences(cp, me, other):
             check(f"{side}.hp", predicted, actual)
 
     check("legal_action", legal, True)
+    if cp.play:
+        check("actor.hand_size", len(after.hand), len(cp.post.zone(me, Zone.HAND)))
+        for zone in (Zone.DECK, Zone.HAND):
+            check(f"opponent.{zone.name.lower()}_size", len(cp.pre.zone(other, zone)), len(cp.post.zone(other, zone)))
+        if not cp.play.draw:
+            check("actor.position", (cp.position or 0) + 1, cp.post.entities[cp.source].tag(T.ZONE_POSITION))
     if cp.kind == "TURN":
         check("turn", after.turn, cp.post.turn)
         check("current_player", after.current_player == "me", bool(cp.post.player(me).tag(T.CURRENT_PLAYER)))
@@ -827,15 +961,30 @@ def _differences(cp, me, other):
         atk, durability = cp.post.weapon(owner)
         check(f"{side}.weapon_attack", getattr(after, prefix + "_weapon_attack"), atk)
         check(f"{side}.weapon_durability", getattr(after, prefix + "_weapon_durability"), durability)
-        predicted = [_board_row(cp.pre.entities[int(c.card_id)], c.attack, c.health, c.tags) for c in board]
+        predicted = []
+        for c in board:
+            if c.card_id == "summon":
+                # Only the opaque entity number is bound to the log.
+                token = Entity(cp.created, c.name, owner, {})
+                predicted.append(_board_row(token, c.attack, c.health, c.tags))
+                observed = cp.post.entities[cp.created]
+                check("summon.position", (cp.position or 0) + 2, observed.tag(T.ZONE_POSITION))
+                check("summon.max_health", c.health, observed.tag(T.HEALTH))
+                check("summon.exhausted", not c.can_attack, bool(observed.tag(T.EXHAUSTED)))
+            else:
+                predicted.append(_board_row(cp.pre.entities[int(c.card_id)], c.attack, c.health, c.tags))
         actual = [_board_row(e, e.tag(T.ATK), e.hp, e.keywords) for e in cp.post.board(owner)]
         check(f"{side}.board", predicted, actual)
         initial.update(e.eid for e in cp.pre.board(owner))
-        alive.update(int(c.card_id) for c in board)
+        alive.update(int(c.card_id) for c in board if c.card_id != "summon")
     check("deaths", sorted(initial - alive), sorted(cp.post.graveyard() - cp.pre.graveyard()))
     check("actor.deck_size", after.deck_size, len(cp.post.zone(me, Zone.DECK)))
-    check("draws", [c.card_id for c in after.hand if c.name.startswith("draw:")],
-          [cid for _, cid in cp.tape.draws])
+    predicted_draws = [c.card_id for c in after.hand if c.name.startswith("draw:")]
+    actual_draws = [cid for _, cid in cp.tape.draws]
+    if predicted_draws != actual_draws:
+        # Report the mismatch without serializing either hand's card identities.
+        diffs["draws"] = {"predicted": len(predicted_draws), "actual": len(actual_draws),
+                          "sequence_matches": False}
     return diffs
 
 
@@ -911,9 +1060,13 @@ def verify_replay(replay: Replay, *, include_skip_details: bool = False) -> dict
     for index, cp in enumerate(replay.checkpoints, 1):
         me, other = _participants(cp)
         actor = cp.pre.entities.get(cp.source)
+        played = cp.post.entities.get(cp.source)
+        public = actor and (actor.zone == Zone.PLAY or (
+            cp.kind == "PLAY" and played and played.zone in (Zone.PLAY, Zone.GRAVEYARD)
+            and played.card_id == actor.card_id and not played.tag(T.SECRET)))
         row = {"checkpoint": index, "game": cp.game, "packet": cp.packet, "turn": cp.pre.turn,
                "kind": cp.kind, "player": me, "entity_id": cp.source,
-               "card_id": actor.card_id if actor else "", "target": cp.target}
+               "card_id": actor.card_id if public else "", "target": cp.target}
         if skip := _scope(cp, me, other):
             reason = skip.reason
             skips[reason.value] += 1
