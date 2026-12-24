@@ -217,6 +217,65 @@ def power(tmp_path, monkeypatch):
     return session / "Power.log"
 
 
+@pytest.fixture
+def poll_deck(power):
+    power.write_bytes(b"GAME_START match_id=listing\n")
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter())
+
+    async def append_and_poll(*lines):
+        if lines:
+            with power.with_name("Decks.log").open("a", encoding="utf-8") as handle:
+                handle.writelines(f"{line}\n" for line in lines)
+        await logs.poll()
+        return state_snapshot(logs.adapter, logs.modes)["live_tracker"]["remaining_deck"]
+
+    return append_and_poll
+
+
+def assert_no_odds(report):
+    assert not report["exact"]
+    assert all(row["next_draw"] is None and row["within_draws"] is None for row in report["cards"])
+
+
+@pytest.mark.asyncio
+async def test_declared_forty_card_list_waits_through_idle_poll_and_rejects_overflow(poll_deck):
+    cards = [f"CardID=C{i}" for i in range(40)]
+    assert_no_odds(await poll_deck("selectedDeckId=abc DeckSize=40", *cards[:30]))
+    assert_no_odds(await poll_deck())
+    report = await poll_deck(*cards[30:])
+    assert report["exact"] and report["deck_size"] == len(report["cards"]) == 40
+    assert all(row["next_draw"] == pytest.approx(1 / 40) for row in report["cards"])
+    assert_no_odds(await poll_deck("CardID=EXTRA"))
+
+
+@pytest.mark.asyncio
+async def test_end_marker_cannot_override_declared_size(poll_deck):
+    cards = [f"CardID=C{i}" for i in range(30)]
+    assert_no_odds(await poll_deck("selectedDeckId=abc DeckSize=40", *cards, "EndDeck"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_line", ["CardID=", "CardID=bad-id", "CardID=X CardID=Y"])
+async def test_invalid_card_record_cannot_be_skipped_to_certify_a_prefix(poll_deck, bad_line):
+    cards = [f"CardID=C{i}" for i in range(30)]
+    assert_no_odds(await poll_deck("selectedDeckId=abc DeckSize=30", bad_line, *cards[:29]))
+    assert_no_odds(await poll_deck(cards[29], "EndDeck"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [29, 30, 31, 40, 41])
+async def test_new_undeclared_list_requires_end_marker_and_valid_size(poll_deck, size):
+    previous = await poll_deck("selectedDeckId=abc DeckSize=30", *(f"CardID=P{i}" for i in range(30)))
+    assert previous["exact"] and previous["deck_size"] == 30
+    assert_no_odds(await poll_deck("selectedDeckId=xyz", *(f"CardID=C{i}" for i in range(size))))
+    report = await poll_deck("EndDeck")
+    if size in {30, 40}:
+        assert report["exact"] and report["deck_size"] == size
+        assert {row["card_id"] for row in report["cards"]} == {f"C{i}" for i in range(size)}
+    else:
+        assert_no_odds(report)
+
+
 @pytest.mark.asyncio
 async def test_only_queued_deck_code_is_resolved_against_isolated_public_catalog(power):
     code = DeckCodec.encode(list(range(1, 31)), [42])

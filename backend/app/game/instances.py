@@ -25,20 +25,26 @@ class CardInstances:
         self._synthetic_id = 0
         self.ambiguous = False
 
-    def event_id(self, raw_id, owner: str, card_id: str | None, source_zone: str | None) -> int:
+    def event_id(self, raw_id, owner: str, card_id: str | None, source_zone: str | None,
+                 origin: str | None = None) -> int:
         if raw_id is not None:
             eid = int(raw_id)
             if eid <= 0:
                 raise ValueError("entity_id must be positive")
             return eid
         # Compact replays may omit IDs. Match at most one copy in the source zone.
-        if source_zone and card_id:
-            matches = [item for item in self.cards.values()
-                       if item.controller == owner and item.zone == source_zone and item.card_id == card_id]
+        if source_zone:
+            candidates = [item for item in self.cards.values()
+                          if item.controller == owner and item.zone == source_zone
+                          and (origin is None or item.origin == origin)]
+            # A hidden draw occupies a slot even though it has no matchable ID.
+            named = [item for item in candidates if item.card_id and item.card_id == card_id]
+            matches = named or [item for item in candidates if item.card_id is None]
             if matches:
-                if owner == "me" and len({item.origin for item in matches}) > 1:
+                if owner == "me" and (not named or len({item.origin for item in matches}) > 1):
                     self.ambiguous = True
-                return matches[0].entity_id
+                # Prefer a synthetic slot so a later explicit ID still resolves.
+                return min(matches, key=lambda item: item.entity_id > 0).entity_id
         self._synthetic_id -= 1
         return self._synthetic_id
 

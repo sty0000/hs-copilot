@@ -22,6 +22,8 @@ class DeckLogState:
     card_ids: list[str] = field(default_factory=list)
     complete: bool = True
     dbf_ids: list[int] = field(default_factory=list)
+    listing_open: bool = False
+    expected_size: int | None = None
 
 
 @dataclass(slots=True)
@@ -77,7 +79,7 @@ class DecksLogParser:
             deck_id = data.get("deckId", data.get("deck_id", data.get("selectedDeckId")))
             if deck_id is not None:
                 if str(deck_id) != self.state.ranked_deck_id:
-                    self.state = DeckLogState(ranked_deck_id=str(deck_id))
+                    self.state = DeckLogState(ranked_deck_id=str(deck_id), complete=False, listing_open=True)
             if data.get("name") or data.get("deckName"):
                 self.state.deck_name = str(data.get("name", data.get("deckName")))
             cards = data.get("cards", data.get("cardIds"))
@@ -91,17 +93,35 @@ class DecksLogParser:
                         break
                     ids.extend([str(cid)] * count)
                 self.state.dbf_ids = []
+                self.state.listing_open = False
                 self.state.card_ids = ids
                 self.state.complete = bool(ids)
             return self.state
         match = re.search(r"(?:selected|active|current)[_ ]?deck(?:id)?\s*[=:]\s*[\"']?([\w-]+)", text, re.I)
         if match:
-            self.state = DeckLogState(ranked_deck_id=match.group(1))
-        deck_card = re.search(r"CardID=([A-Za-z0-9_]+)", text)
-        if deck_card and self.state.ranked_deck_id and not self.state.dbf_ids:
-            self.state.card_ids.append(deck_card.group(1))
-            # A partial text listing cannot certify a draw probability.
-            self.state.complete = len(self.state.card_ids) in {30, 40}
+            self.state = DeckLogState(ranked_deck_id=match.group(1), complete=False, listing_open=True)
+            sizes = re.findall(r"\bDeckSize\s*[=:]\s*(\S*)", body, re.I)
+            if sizes:
+                if len(sizes) != 1 or sizes[0] not in {"30", "40"}:
+                    self.state.listing_open = False
+                else:
+                    self.state.expected_size = int(sizes[0])
+        # Poll boundaries (including idle polls) never finish a text listing.
+        # A 30-card prefix is indistinguishable from a truncated 40-card deck.
+        if not self.state.listing_open:
+            return self.state
+        expected = self.state.expected_size
+        if body == "EndDeck":
+            self.state.listing_open = False
+            size = len(self.state.card_ids)
+            self.state.complete = size in {30, 40} and expected in (None, size)
+        elif tokens := re.findall(r"\bCardID=(\S*)", body):
+            valid_row = len(tokens) == 1 and re.fullmatch(r"[A-Za-z0-9_]+", tokens[0])
+            if not valid_row or len(self.state.card_ids) >= (expected or 40):
+                self.state.listing_open = self.state.complete = False
+            else:
+                self.state.card_ids.append(tokens[0])
+                self.state.complete = len(self.state.card_ids) == expected
         return self.state
 
 
