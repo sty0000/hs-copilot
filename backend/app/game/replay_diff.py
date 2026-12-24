@@ -9,7 +9,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Iterable, Mapping
 
-from hearthstone.enums import BlockType, CardType, GameTag as T, Step, Zone
+from hearthstone.enums import BlockType, CardType, GameTag as T, State, Step, Zone
 from hslog import packets
 from hslog.exceptions import ExporterError, MissingPlayerData
 from hslog.export import EntityTreeExporter
@@ -234,6 +234,7 @@ class ShadowExporter(EntityTreeExporter):
         self.checkpoints: list[Checkpoint] = []
         self.depth = 0
         self.action_open = False
+        self.complete_blocks = True
         self.pending_turn = None
         self.position = None
         self.reveals = []
@@ -376,6 +377,8 @@ class ShadowExporter(EntityTreeExporter):
         return entity
 
     def handle_block(self, packet):
+        if not packet.ended or getattr(packet, "implicit_end", False):
+            self.complete_blocks = False
         top = self.depth == 0 and packet.type in ACTIONS
         if top:
             self._finish_turn()
@@ -1097,6 +1100,7 @@ class Replay:
     ignored_power_task_list: int = 0
     anonymous_tags: Counter = field(default_factory=Counter)
     errors: list[dict] = field(default_factory=list)
+    completed_games: set[int] = field(default_factory=set)
 
 
 def parse_powerlog(lines: Iterable[str]) -> Replay:
@@ -1115,6 +1119,10 @@ def parse_powerlog(lines: Iterable[str]) -> Replay:
             exporter.export()
         except (ExporterError, EntityTreeExporter.EntityNotFound, *PARSE_ERRORS) as exc:
             result.errors.append({"game": result.games, "stage": "export", "error": type(exc).__name__})
+        else:
+            if (not bad_line and exporter.complete_blocks and exporter.game
+                    and exporter.game.tags.get(T.STATE) == State.COMPLETE):
+                result.completed_games.add(result.games)
         result.checkpoints.extend(exporter.checkpoints)
         result.anonymous_tags.update(exporter.anonymous_tags)
 
