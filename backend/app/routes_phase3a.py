@@ -15,6 +15,8 @@ from app.deck import DeckCodec, build_deck, decode_deckstring
 from app.arena import tiered_arena_picks
 from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_json, card_from_payload, hand_probability, plan_routes
 from app.game.bayesian_threats import ThreatProfile, build_threat_matrix
+from app.game.public_threats import explain_threats, public_threats
+from app.knowledge.paths import get_database_path
 from app.game.scenario_eval import evaluate_routes_with_cvar
 from app.knowledge import KnowledgeStore
 from app.llm import (
@@ -64,6 +66,7 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
         gated_summary = None
     tracker_summary = {
         "analysis_request_id": gated_summary.get("analysis_request_id") if gated_summary else None,
+        "threat_explanation": list(gated_summary.get("threat_explanation") or []) if gated_summary else [],
         "threat_alerts": list(gated_summary.get("threat_alerts") or []) if gated_summary else [],
         "candidate_coverage": gated_summary.get("candidate_coverage") if gated_summary else None,
         "gate3": gated_summary.get("gate3", {"status": "not_run", "reranked": False}) if gated_summary else {"status": "not_run", "reranked": False},
@@ -513,13 +516,18 @@ def add_phase3a_routes(
 
             endpoint = str(request.get("endpoint") or bindings.get("local_endpoint") or "llama-local")
             routes = plan_routes(state, str(request.get("strategy", "节奏")), max_routes=top_k)
+            observed = None
+            if ticket.live and risk_by_line is None and threat_matrix is None:
+                observed = public_threats(db, adapter.opponent_evidence(), state.opponent_deck_size,
+                                          get_database_path().with_name("threat_decks.json"))
             if risk_by_line is None:
-                if tier3_card_ids:
+                if tier3_card_ids or observed:
                     risk_by_line = evaluate_routes_with_cvar(
                         state,
                         routes,
                         tier3_card_ids=tier3_card_ids,
                         compiled_card_ids=compiled_card_ids,
+                        threat_matrix=observed,
                     )
                 else:
                     risk_by_line = evaluate_routes_with_cvar(state, routes)
@@ -566,12 +574,15 @@ def add_phase3a_routes(
         result["candidate_coverage"] = candidate_coverage
         stamp = ticket.finish(adapter)
         alerts = list(result.get("threat_alerts") or [])
+        explanation = explain_threats(observed) if observed and result.get("gate") != "gate1" else []
+        result["threat_explanation"] = explanation
         if ticket.live:
             adapter.last_gated_summary = {
                 **stamp, "match_id": state.match_id,
                 "candidate_coverage": candidate_coverage,
                 "gate3": {"status": result.get("gate", "not_run"), "reranked": result.get("gate") == "gate3"},
                 "threat_alerts": alerts,
+                "threat_explanation": explanation,
             }
         return {
             **result, **stamp, "threat_alerts": alerts,

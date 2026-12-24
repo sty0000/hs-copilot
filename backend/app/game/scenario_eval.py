@@ -8,6 +8,7 @@ from typing import Iterable, Sequence
 from app.llm.ranking import RiskAnchors, anchors_from_risk_evaluation
 
 from .belief import DeckPrototype, HierarchicalBelief, hypergeometric_draw_probability
+from .bayesian_threats import ThreatMatrix
 from .engine import Action, Card, GameState, Route, apply_action
 from .risk_eval import LinearValue, PHI_DIMENSION, evaluate_risk
 
@@ -84,8 +85,10 @@ def _event_successor(state: GameState, event: str) -> GameState:
     if event == "clear":
         result.board = []
     elif event == "face":
-        result.hero_health = max(0, result.hero_health - 5)
-    elif event == "develop":
+        absorbed = min(5, result.hero_armor)
+        result.hero_armor -= absorbed
+        result.hero_health = max(0, result.hero_health - (5 - absorbed))
+    elif event == "develop" and len(result.opponent_board) < 7:
         result.opponent_board.append(
             Card("scenario-threat", "威胁", attack=4, health=4, can_attack=False)
         )
@@ -134,6 +137,7 @@ def build_weighted_successors(
     value_model: LinearValue | None = None,
     top_n_archetypes: int = 3,
     max_scenarios: int = 12,
+    threat_matrix: ThreatMatrix | None = None,
 ) -> list[tuple[GameState, float]]:
     """Build finite, mutually exclusive opponent-response scenarios from deck belief.
 
@@ -145,6 +149,20 @@ def build_weighted_successors(
     after_route = _apply_route(state, route)
     if after_route.opponent_health <= 0:
         return [(after_route, 1.0)]
+
+    if threat_matrix is not None:
+        weights = {e.threat: e.probability for e in threat_matrix.estimates}
+        if (set(weights) != {"face", "clear", "develop", "none"}
+                or not math.isclose(sum(weights.values()), 1.0)
+                or any(e.horizon_turns != 1 for e in threat_matrix.estimates)):
+            raise ValueError("expected mutually exclusive one-draw categories")
+        if after_route.opponent_deck_size <= 0:
+            return [(after_route, 1.0)]
+        projected = []
+        for event, weight in weights.items():
+            successor = _event_successor(after_route, event)
+            projected.append((successor, weight))
+        return _limit_scenarios(projected, max_scenarios, value_model)
 
     active_belief = _belief_for_state(belief or _default_belief(state), state)
     posterior = sorted(
@@ -179,6 +197,10 @@ def build_weighted_successors(
             for event, weight in event_weights.items()
         )
 
+    return _limit_scenarios(scenarios, max_scenarios, value_model)
+
+
+def _limit_scenarios(scenarios, max_scenarios, value_model):
     scenarios = _merge_equivalent_states(scenarios)
     scenarios = _normalise(scenarios)
     if len(scenarios) > max_scenarios:
@@ -281,6 +303,7 @@ def evaluate_routes_with_cvar(
     max_scenarios: int = 12,
     tier3_card_ids: frozenset[str] = frozenset(),
     compiled_card_ids: frozenset[str] = frozenset(),
+    threat_matrix: ThreatMatrix | None = None,
 ) -> dict[int, RiskAnchors]:
     if not routes:
         return {}
@@ -294,6 +317,7 @@ def evaluate_routes_with_cvar(
             value_model=model,
             top_n_archetypes=top_n_archetypes,
             max_scenarios=max_scenarios,
+            threat_matrix=threat_matrix,
         )
         evaluation = evaluate_risk(state, successors, model, beta_max, kappa, tau_lead, alpha)
         has_uncompiled = any(
