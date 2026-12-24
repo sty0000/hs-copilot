@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from app.game.engine import Card, GameState
 
 
 _GATE3_SCHEMA_BASE: dict[str, Any] = {
@@ -22,6 +25,28 @@ def gate3_json_schema(choice_ids: Sequence[int]) -> dict[str, Any]:
     schema = json.loads(json.dumps(_GATE3_SCHEMA_BASE))
     schema["properties"]["choice_id"]["enum"] = list(choice_ids)
     return schema
+
+
+def public_scene(state: GameState) -> dict[str, Any]:
+    """Use the same public decision context for live and offline Gate 3."""
+    def public_card(card: Card) -> dict[str, Any]:
+        return {
+            "name": card.name, "cost": card.cost, "attack": card.attack,
+            "health": card.health, "tags": sorted(card.tags),
+        }
+
+    return {
+        "turn": state.turn,
+        "mana": state.mana,
+        "hero_health": state.hero_health,
+        "hero_armor": state.hero_armor,
+        "opponent_health": state.opponent_health,
+        "opponent_armor": state.opponent_armor,
+        "hand_count": len(state.hand),
+        "deck_remaining": state.deck_size,
+        "board": [public_card(card) for card in state.board],
+        "opponent_board": [public_card(card) for card in state.opponent_board],
+    }
 
 
 def render_gate3_prompt(

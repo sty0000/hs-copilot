@@ -32,6 +32,7 @@ from app.llm import (
     post_game_summary_request,
     review_game_over,
 )
+from app.llm.prompt import public_scene
 from app.llm.router import _is_loopback_url
 from app.logs import LogModeAdapter
 
@@ -478,24 +479,7 @@ def add_phase3a_routes(
                     # A stale or unavailable optional KB must not block engine candidates.
                     return ()
 
-            def public_card(card: Card) -> dict[str, Any]:
-                return {
-                    "name": card.name, "cost": card.cost, "attack": card.attack,
-                    "health": card.health, "tags": sorted(card.tags),
-                }
-
-            scene_summary = {
-                "turn": state.turn,
-                "mana": state.mana,
-                "hero_health": state.hero_health,
-                "hero_armor": state.hero_armor,
-                "opponent_health": state.opponent_health,
-                "opponent_armor": state.opponent_armor,
-                "hand_count": len(state.hand),
-                "deck_remaining": state.deck_size,
-                "board": [public_card(card) for card in state.board],
-                "opponent_board": [public_card(card) for card in state.opponent_board],
-            }
+            scene_summary = public_scene(state)
             unknown_ids = {
                 card.card_id for card in (*state.hand, *state.board, *state.opponent_board)
                 if card.coverage.value != "exact"
