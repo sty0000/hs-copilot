@@ -756,3 +756,203 @@ def test_untagged_deathrattle_only_matters_during_public_entry(zone):
         assert_skip_detail(lines, "aura_or_enchantment", "block.aura_interaction")
     else:
         assert result(lines)["matched"] == 1
+
+
+def dragonling_play(*generated, position=1):
+    lines = opening() + entity(8, "EX1_025", zone="HAND", COST=4, ATK=2, HEALTH=4,
+                               ZONE_POSITION=1, BATTLECRY=1)
+    return lines + block("PLAY", 8, 0, change(2, "RESOURCES_USED", 5),
+                         change(8, "ZONE", "PLAY"), change(8, "ZONE_POSITION", position),
+                         change(8, "EXHAUSTED", 1), *block("POWER", 8, 0, *generated))
+
+
+def dragonling(eid=9, *, creator=8, attack=2, position=2):
+    return entity(eid, "EX1_025t", CREATOR=creator, ATK=attack, HEALTH=1,
+                  ZONE_POSITION=position, EXHAUSTED=1)
+
+
+@pytest.mark.parametrize("attack,status", [(2, "MATCH"), (3, "DIVERGENCE")])
+def test_battlecry_summon_compares_generated_stats(attack, status):
+    lines = dragonling_play(*dragonling(attack=attack))
+    assert result(lines)["checkpoints"][0]["status"] == status
+
+
+@pytest.mark.parametrize("lines", [
+    dragonling_play(*dragonling(creator=4)),
+    dragonling_play(*dragonling(), *dragonling(10, position=3)),
+    dragonling_play(),
+    dragonling_play(*dragonling(position=1), position=2),
+], ids=["wrong-creator", "extra-token", "missing-token", "token-on-left"])
+def test_battlecry_summon_requires_exact_generation_and_order(lines):
+    report = result(lines)
+    assert report["total_checkpoints"] == 1 and report["matched"] == 0
+
+
+def beaming_sidekick_play(*, target=6, attached=6, health=5):
+    lines = opening() + entity(6, "SOLDIER", ATK=2, HEALTH=3, ZONE_POSITION=1)
+    lines += entity(8, "CORE_ULD_191", zone="HAND", COST=1, ATK=1, HEALTH=2,
+                    ZONE_POSITION=1, BATTLECRY=1)
+    lines += [record(f"selectedOption=1 selectedSubOption=-1 selectedTarget={target} selectedPosition=2",
+                     "SendOption")]
+    buff = entity(9, "ULD_191e", kind="ENCHANTMENT", CREATOR=8, ATTACHED=attached)
+    return lines + block("PLAY", 8, target, change(2, "RESOURCES_USED", 2),
+                         change(8, "ZONE", "PLAY"), change(8, "ZONE_POSITION", 2),
+                         change(8, "EXHAUSTED", 1),
+                         *block("POWER", 8, target, *buff, change(6, "HEALTH", health)))
+
+
+@pytest.mark.parametrize("health,status", [(5, "MATCH"), (6, "DIVERGENCE")])
+def test_battlecry_buff_compares_health_gain(health, status):
+    lines = beaming_sidekick_play(health=health)
+    assert result(lines)["checkpoints"][0]["status"] == status
+
+
+@pytest.mark.parametrize("mutation", [{"attached": 8}, {"target": 999}])
+def test_battlecry_buff_requires_attachment_to_known_target(mutation):
+    report = result(beaming_sidekick_play(**mutation))
+    assert report["total_checkpoints"] == 1 and report["matched"] == 0
+
+
+def power_word_shield_play(*draw):
+    lines = opening() + entity(6, "SOLDIER", ATK=2, HEALTH=3, ZONE_POSITION=1)
+    lines += entity(8, "CORE_CS2_004", kind="SPELL", zone="HAND", COST=1, ZONE_POSITION=1)
+    lines += entity(9, "", kind="SPELL", zone="DECK")
+    buff = entity(10, "CS2_004e", kind="ENCHANTMENT", CREATOR=8, ATTACHED=6)
+    return lines + block("PLAY", 8, 6, change(2, "RESOURCES_USED", 2), change(8, "ZONE", "PLAY"),
+                         *block("POWER", 8, 6, *buff, change(6, "HEALTH", 5), *draw),
+                         change(8, "ZONE", "GRAVEYARD"))
+
+
+def test_spell_buff_and_revealed_deck_draw_match_together():
+    show = record("SHOW_ENTITY - Updating Entity=9 CardID=CS2_029")
+    lines = power_word_shield_play(show, *tags(CARDTYPE="SPELL", CONTROLLER=1),
+                                  change(9, "ZONE", "HAND"))
+    cp, = parse_powerlog(lines).checkpoints
+    assert cp.tape.draws == ((9, "CS2_029"),)
+    assert result(lines)["matched"] == 1
+
+
+@pytest.mark.parametrize("draw", [[], [change(9, "ZONE", "HAND")]], ids=["missing", "unrevealed"])
+def test_spell_buff_cannot_mask_missing_draw_evidence(draw):
+    report = result(power_word_shield_play(*draw))
+    assert report["total_checkpoints"] == 1 and report["matched"] == 0
+
+
+def passive_play(card_id, *effects, **flags):
+    lines = opening() + entity(6, "OTHER_DR", 2, ATK=1, HEALTH=2, DEATHRATTLE=1, ZONE_POSITION=1)
+    lines += entity(8, card_id, zone="HAND", COST=2, ATK=2, HEALTH=1, **flags)
+    return lines + block("PLAY", 8, 0, change(2, "RESOURCES_USED", 3), change(8, "ZONE", "PLAY"),
+                         change(8, "ZONE_POSITION", 1), *effects)
+
+
+def test_deathrattle_entry_and_inert_board_do_not_require_death_resolution():
+    assert result(passive_play("CORE_EX1_096", DEATHRATTLE=1))["matched"] == 1
+    assert result(passive_play("CS2_172"))["matched"] == 1
+    wrong = passive_play("CORE_EX1_096", change(8, "ATK", 3), DEATHRATTLE=1)
+    assert "actor.board" in result(wrong)["divergences"][0]["fields"]
+    for flags in ({}, {"DEATHRATTLE": 1, "COMBO": 1}, {"DEATHRATTLE": 1, "BATTLECRY": 1}):
+        assert result(passive_play("CORE_EX1_096", **flags))["in_scope"] == 0
+    assert result(passive_play("UNKNOWN_DR", DEATHRATTLE=1))["in_scope"] == 0
+
+
+@pytest.mark.parametrize("effects", [
+    block("TRIGGER", 6, 0), block("TRIGGER", 8, 0), block("POWER", 6, 0),
+    block("DEATHS", 1, 0, change(6, "ZONE", "GRAVEYARD")),
+    [change(6, "DAMAGE", 2), change(6, "DAMAGE", 0)],
+    [change(6, "ZONE", "GRAVEYARD"), change(6, "ZONE", "PLAY")],
+])
+def test_deathrattle_play_still_excludes_resolution_and_transient_damage(effects):
+    assert result(passive_play("CORE_EX1_096", *effects, DEATHRATTLE=1))["in_scope"] == 0
+
+
+@pytest.mark.parametrize("extra", [
+    block("TRIGGER", 8, 0),
+    [change(9, "AURA", 1), change(9, "AURA", 0)],
+    [change(9, "ZONE", "HAND"), change(9, "ZONE", "PLAY")],
+    entity(10, "", 2, zone="DECK"),
+])
+def test_single_summon_cannot_bypass_other_effects(extra):
+    assert result(dragonling_play(*dragonling(), *extra))["in_scope"] == 0
+
+
+def test_battlecry_requires_known_position_and_board_capacity():
+    lines = dragonling_play(*dragonling())
+    lines[len(opening()):len(opening())] = entity(6, "ALLY", ATK=1, HEALTH=1, ZONE_POSITION=1)
+    assert result(lines)["in_scope"] == 0
+    allies = [line for i in range(6) for line in entity(10 + i, "ALLY", ATK=1, HEALTH=1, ZONE_POSITION=i + 1)]
+    option = record("selectedOption=1 selectedSubOption=-1 selectedTarget=0 selectedPosition=7", "SendOption")
+    full = opening() + allies + [option] + dragonling_play(*dragonling(position=8), position=7)[len(opening()):]
+    assert result(full)["in_scope"] == 0
+
+
+def test_enchantment_may_be_revealed_from_setaside_but_never_from_hidden_zones():
+    for zone in ("SETASIDE", "HAND", "DECK"):
+        lines = beaming_sidekick_play()
+        start = lines.index(record("FULL_ENTITY - Creating ID=9 CardID=ULD_191e"))
+        end = lines.index(change(6, "HEALTH", 5))
+        lines[start:end] = [
+            record("FULL_ENTITY - Creating ID=9 CardID="), *tags(CONTROLLER=1, ZONE=zone),
+            record("SHOW_ENTITY - Updating Entity=9 CardID=ULD_191e"),
+            *tags(CONTROLLER=1, CARDTYPE="ENCHANTMENT", ZONE="SETASIDE", ATTACHED=6, CREATOR=8),
+            change(9, "ZONE", "PLAY"),
+        ]
+        assert result(lines)["matched"] == int(zone == "SETASIDE")
+
+
+def test_damage_trigger_prevents_shield_projection():
+    lines = power_word_shield_play(record("SHOW_ENTITY - Updating Entity=9 CardID=CS2_029"),
+                                  *tags(CONTROLLER=1), change(9, "ZONE", "HAND"))
+    lines[len(opening()):len(opening())] = entity(7, "NEW1_020", ATK=3, HEALTH=2, ZONE_POSITION=2)
+    assert result(lines)["in_scope"] == 0
+
+
+@pytest.mark.parametrize("effects", [
+    [change(8, "ZONE", "GRAVEYARD"), change(8, "ZONE", "PLAY")],
+    [change(8, "DAMAGE", 1), change(8, "DAMAGE", 0)],
+    [change(8, "CONTROLLER", 2), change(8, "CONTROLLER", 1)],
+])
+def test_new_deathrattle_minion_cannot_disappear_and_return(effects):
+    assert result(passive_play("CORE_EX1_096", *effects, DEATHRATTLE=1))["in_scope"] == 0
+
+
+@pytest.mark.parametrize("tag,spell,sidekick", [
+    ("CANT_BE_TARGETED", 0, 0), ("CANT_BE_TARGETED_BY_SPELLS", 0, 1),
+    ("CANT_BE_TARGETED_BY_BATTLECRIES", 1, 0), ("ELUSIVE", 0, 1),
+])
+def test_fixed_buffs_require_legal_targets(tag, spell, sidekick):
+    shield = power_word_shield_play(record("SHOW_ENTITY - Updating Entity=9 CardID=CS2_029"),
+                                    *tags(CONTROLLER=1), change(9, "ZONE", "HAND"))
+    for lines, expected in ((shield, spell), (beaming_sidekick_play(), sidekick)):
+        lines.insert(lines.index(record("    tag=ATK value=2")), record(f"    tag={tag} value=1"))
+        assert result(lines)["matched"] == expected
+
+
+@pytest.mark.parametrize("extra", [block("POWER", 8, 0), tags(TRANSFORMED_FROM_CARD=1)])
+def test_summon_rejects_nested_power_or_transform(extra):
+    assert result(dragonling_play(*dragonling(), *extra))["in_scope"] == 0
+
+
+def test_unrevealed_play_and_divergent_draw_never_serialize_private_ids():
+    truncated = opening() + entity(8, "PRIVATE_CARD", 2, zone="HAND") + block("PLAY", 8, 0)
+    report = result(truncated)
+    assert report["in_scope"] == 0 and "PRIVATE_CARD" not in json.dumps(report)
+    lines = opening() + entity(8, "PRIVATE_DRAW", zone="DECK") + strike()[:-1]
+    lines += [record("SHOW_ENTITY - Updating Entity=8 CardID=PRIVATE_DRAW"),
+              change(8, "ZONE", "HAND"), record("BLOCK_END")]
+    report = result(lines)
+    assert report["divergence_count"] == 1 and "PRIVATE_DRAW" not in json.dumps(report)
+
+
+def test_actor_copy_history_is_distinct_from_in_step_copying():
+    prior = dragonling_play(*dragonling())
+    prior.insert(prior.index(record("    tag=BATTLECRY value=1")), record("    tag=COPIED_FROM_ENTITY_ID value=42"))
+    assert result(prior)["matched"] == 1
+    assert result(dragonling_play(*dragonling(), *tags(COPIED_FROM_ENTITY_ID=42)))["in_scope"] == 0
+    assert result(dragonling_play(*dragonling(), change(8, "COPIED_FROM_ENTITY_ID", 42)))["in_scope"] == 0
+
+
+@pytest.mark.parametrize("tag", ["COPIED_FROM_ENTITY_ID", "TRANSFORMED_FROM_CARD"])
+def test_shield_cannot_change_identity_during_cast(tag):
+    lines = power_word_shield_play(record("SHOW_ENTITY - Updating Entity=9 CardID=CS2_029"),
+                                  *tags(CONTROLLER=1), change(9, "ZONE", "HAND"), change(8, tag, 42))
+    assert result(lines)["in_scope"] == 0

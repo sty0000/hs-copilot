@@ -1,0 +1,85 @@
+"""Small, non-damaging PLAY rules for independent one-step replay checks."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from hearthstone.enums import CardType, GameTag as T, Zone
+
+from .engine import Card
+
+if TYPE_CHECKING:
+    from .replay_diff import Entity, Snapshot
+
+
+@dataclass(frozen=True)
+class FixedPlay:
+    token: str = ""
+    enchantment: str = ""
+    draw: bool = False
+
+    def resolve(self, board: list[Card], source: int, target: int) -> None:
+        """Apply only the extra effect, after the engine has played the card."""
+        if self.token:
+            index = next(i for i, unit in enumerate(board) if unit.card_id == str(source))
+            board.insert(index + 1, Card("summon", self.token, attack=2, health=1, card_type="MINION",
+                                         can_attack=False, attacks_remaining=0))
+        if self.enchantment:
+            unit = next(unit for unit in board if unit.card_id == str(target))
+            unit.health += 2
+
+
+DRAGONLING = FixedPlay(token="EX1_025t")
+SIDEKICK = FixedPlay(enchantment="ULD_191e")
+SHIELD = FixedPlay(enchantment="CS2_004e", draw=True)
+GENERATORS = {
+    "EX1_025": DRAGONLING, "ULD_191": SIDEKICK, "CORE_ULD_191": SIDEKICK,
+    "CS2_004": SHIELD, "CORE_CS2_004": SHIELD,
+}
+# These minions have no immediate play effect. Their later deaths stay outside
+# this rule, including random and hand-dependent deathrattles.
+DEFERRED_DEATHRATTLES = {"CORE_EX1_096", "CORE_BAR_310", "CORE_ICC_214", "WON_340", "TIME_850"}
+PLAIN_MINIONS = {"CS2_172", "CS2_131", "CS1_042"}
+TRANSFORM_TAGS = {T.TRANSFORMED_FROM_CARD, T.PENDING_TRANSFORM_TO_CARD, T.TRANSFORM,
+                  T.TIMES_BEEN_TRANSFORMED, T.REAL_TIME_TRANSFORM}
+
+
+def fixed_play(pre: Snapshot, actor: Entity | None, target: int, position: int | None) -> FixedPlay | None:
+    """Select a rule using only public inputs, before inspecting any created entity."""
+    if not actor or actor.zone != Zone.HAND or T.COST not in actor.tags or actor.tag(T.COST) < 0:
+        return None
+    rule = GENERATORS.get(actor.card_id)
+    if not rule and actor.card_id not in DEFERRED_DEATHRATTLES | PLAIN_MINIONS:
+        return None
+    if any(actor.tag(t) for t in (T.COMBO, T.AURA, T.TRIGGER_VISUAL, T.SPELLBURST, T.SILENCED,
+                                  T.CANT_TARGET, T.ALL_TARGETS_RANDOM, *TRANSFORM_TAGS)):
+        return None
+    board = pre.board(actor.owner)
+    if bool(actor.tag(T.DEATHRATTLE)) != (actor.card_id in DEFERRED_DEATHRATTLES):
+        return None
+    if bool(actor.tag(T.BATTLECRY)) != (rule in (DRAGONLING, SIDEKICK)):
+        return None
+    if rule == SHIELD:
+        if actor.kind != CardType.SPELL or not pre.zone(actor.owner, Zone.DECK):
+            return None
+        # Spell triggers may kill a minion before the step is over.
+        if any(e.card_id in {"NEW1_020", "CORE_NEW1_020"} or e.tag(T.SPELLBURST) for e in board):
+            return None
+    else:
+        if actor.kind != CardType.MINION or T.ATK not in actor.tags or actor.tag(T.ATK) < 0 or actor.hp <= 0:
+            return None
+        if (position is None and board) or (position is not None and not 0 <= position <= len(board)):
+            return None
+        if len(board) + 1 + int(rule == DRAGONLING) > 7:
+            return None
+    if rule and rule.enchantment:
+        unit = next((e for e in board if e.eid == target), None)
+        if not unit or unit.hp <= 0 or T.ATK not in unit.tags:
+            return None
+        restricted = ((T.CANT_BE_TARGETED_BY_SPELLS, T.ELUSIVE) if rule == SHIELD
+                      else (T.CANT_BE_TARGETED_BY_BATTLECRIES,))
+        if any(unit.tag(t) for t in (T.CANT_BE_TARGETED, T.UNTOUCHABLE, *restricted)):
+            return None
+    elif target:
+        return None
+    return rule or FixedPlay()
