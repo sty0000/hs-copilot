@@ -119,6 +119,14 @@ def test_unknown_or_repeated_hoarder_resolution_is_excluded(args):
     assert result(opposing_hoarder(**args))["in_scope"] == 0
 
 
+@pytest.mark.parametrize("restriction", [
+    "CANT_BE_TARGETED_BY_OPPONENTS", "CANT_BE_TARGETED_BY_ABILITIES", "UNTOUCHABLE",
+    "ELUSIVE", "CANT_BE_TARGETED_BY_SPELLS", "CANT_BE_TARGETED",
+])
+def test_smite_cannot_target_restricted_hoarder(restriction):
+    assert result(opposing_hoarder(spell=True, flags={restriction: 1}))["skipped_count"] == 1
+
+
 def test_hoarder_without_keyword_cannot_bypass_draw_evidence():
     lines = opening() + entity(6, "SOLDIER", ATK=2, HEALTH=4)
     lines += entity(7, "CORE_EX1_096", 2, ATK=2, HEALTH=1)

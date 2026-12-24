@@ -548,7 +548,9 @@ def _hoarder_trigger(block, pre, post) -> bool:
     if block.type == BlockType.PLAY:
         if (source.kind != CardType.SPELL or source.card_id not in {"CS1_130", "CORE_CS1_130"}
                 or any(e.card_id in {"NEW1_020", "CORE_NEW1_020"} for e in pre.board(source.owner))
-                or any(target.tag(t) for t in (T.ELUSIVE, T.CANT_BE_TARGETED_BY_SPELLS, T.CANT_BE_TARGETED))):
+                or any(target.tag(t) for t in (T.ELUSIVE, T.CANT_BE_TARGETED_BY_SPELLS, T.CANT_BE_TARGETED,
+                                               T.CANT_BE_TARGETED_BY_OPPONENTS,
+                                               T.CANT_BE_TARGETED_BY_ABILITIES, T.UNTOUCHABLE))):
             return False
     elif block.type != BlockType.ATTACK or source.kind != CardType.MINION or _has_deathrattle(source):
         return False
