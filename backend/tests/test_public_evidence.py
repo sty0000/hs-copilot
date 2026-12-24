@@ -89,6 +89,19 @@ def test_public_summon_from_deck_enters_board_but_is_not_played():
     assert not adapter.state.opponent_played_cards and not adapter.opponent_evidence()
 
 
+def test_stealing_a_public_friendly_minion_preserves_the_board_without_new_evidence():
+    adapter = StreamingStateAdapter()
+    for line in [*opening(), *local_action(),
+                 *entity(8, "FRIEND", CONTROLLER=2, ZONE="HAND", CARDTYPE="MINION", ATK=4, HEALTH=3),
+                 change("ZONE", "PLAY"), change("CONTROLLER", 1)]:
+        adapter.apply(line)
+    assert [card.card_id for card in adapter.state.opponent_board] == ["FRIEND"]
+    assert not adapter.opponent_evidence() and not adapter.state.board
+    adapter.apply(change("ZONE", "HAND"))
+    adapter.apply(change("ZONE", "PLAY"))
+    assert not adapter.state.opponent_board
+
+
 def test_only_in_block_reveal_supplies_the_observation():
     for hidden in ("", "PRIVATE_A", "PRIVATE_B"):
         assert public_play(hidden=hidden).opponent_evidence() == ("PUBLIC",)

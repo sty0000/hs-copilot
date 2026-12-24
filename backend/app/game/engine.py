@@ -713,7 +713,11 @@ class StreamingStateAdapter:
         controller, zone, kind = tags.get(T.CONTROLLER), tags.get(T.ZONE), tags.get(T.CARDTYPE)
         card_id = self._entity_cards.get(eid)
         own = controller == self._my_player_id
-        if not own and eid in self._concealed_ids:
+        if own and card_id and zone in (Zone.PLAY, Zone.GRAVEYARD):
+            # A friendly play is already visible without SHOW_ENTITY. It stays
+            # public through a control change until it enters a hidden zone.
+            self._concealed_ids.discard(eid)
+        elif not own and eid in self._concealed_ids:
             card_id = None
         self.counters.secret(eid, bool(
             not own and controller in self._player_entities.values() and zone == Zone.SECRET
