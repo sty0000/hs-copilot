@@ -1,5 +1,7 @@
 # 确定性规则保真矩阵
 
+最新的双日志覆盖率、跳过原因细分与后续规则用例见 [Phase 5A 回放诊断](PHASE5A_REPLAY_COVERAGE.md)。下文保留早期单日志对照。
+
 **2026-12-16 · 同一份 Power.log，66 个检查点中完整验证 13 个，13 个一致。** 范围覆盖率由 3.03% 升至 19.70%。新增 10 次回合切换和 1 次有护甲的英雄受击。没有可比的实录出牌或独立疲劳动作。公开仓库只包含代码、合成测试和汇总，原始日志与逐步报告留在本机。
 
 ## 证据口径
@@ -69,4 +71,4 @@
 .\.venv\Scripts\python.exe backend/scripts/verify_powerlog_diff.py --input "D:\Evidence\Power.log" --output ".local\replay-check.json"
 ```
 
-第一条命令可独立复现 27 项[规则黄金测试](../backend/tests/test_rulebook_golden.py)与 30 项[合成回放测试](../backend/tests/test_powerlog_diff.py)。第二条需用自己的合法日志并选择新输出路径，结果随样本变化。零覆盖、缺失数据导致的解析失败和输出冲突均不会返回成功。公开报告不包含个人日志。
+第一条命令可独立复现[规则黄金测试](../backend/tests/test_rulebook_golden.py)与[合成回放测试](../backend/tests/test_powerlog_diff.py)。第二条需用自己的合法日志并选择新输出路径，结果随样本变化。零覆盖、缺失数据导致的解析失败和输出冲突均不会返回成功。公开报告不包含个人日志。

@@ -144,6 +144,13 @@ class OutcomeTape:
 
 
 @dataclass(frozen=True)
+class _Skip:
+    """The existing scope decision and a fixed, non-identifying diagnostic code."""
+    reason: Reason
+    detail: str
+
+
+@dataclass(frozen=True)
 class Checkpoint:
     game: int
     packet: int
@@ -155,6 +162,7 @@ class Checkpoint:
     tape: OutcomeTape = OutcomeTape()
     reason: Reason | None = None
     position: int | None = None
+    reason_detail: str | None = None
 
 
 def _id(ref) -> int:
@@ -235,13 +243,15 @@ class ShadowExporter(EntityTreeExporter):
             packet_id, pre = self.pending_turn
             post = self.snapshot()
             incoming = self.incoming
-            reason = self.turn_reason
+            skip = self.turn_skip
             if not pre.turn or not incoming:
-                reason = Reason.TURN  # Mulligan or absent player transition.
+                skip = _Skip(Reason.TURN, "turn.transition")  # Mulligan or absent player transition.
             draws = tuple((eid, cid) for eid, cid in self.reveals if eid in pre.entities
                           and pre.entities[eid].zone == Zone.DECK and post.entities[eid].zone == Zone.HAND)
-            self.checkpoints.append(Checkpoint(self.game_number, packet_id, "TURN", incoming, 0,
-                                               pre, post, OutcomeTape(draws), reason))
+            self.checkpoints.append(Checkpoint(
+                self.game_number, packet_id, "TURN", incoming, 0, pre, post, OutcomeTape(draws),
+                reason=skip.reason if skip else None, reason_detail=skip.detail if skip else None,
+            ))
             self.pending_turn = None
 
     def flush(self):
@@ -273,7 +283,7 @@ class ShadowExporter(EntityTreeExporter):
                 if not self.pending_turn:
                     self.pending_turn = (packet.packet_id, self.snapshot())
                     self.incoming = 0
-                    self.turn_reason = None
+                    self.turn_skip = None
                     self.reveals = []
                     self.position = None
                 if packet.tag == T.CURRENT_PLAYER and packet.value:
@@ -286,12 +296,12 @@ class ShadowExporter(EntityTreeExporter):
 
     def handle_full_entity(self, packet):
         if self.pending_turn:
-            self.turn_reason = Reason.GENERATED
+            self.turn_skip = _Skip(Reason.GENERATED, "turn.full_entity")
         return super().handle_full_entity(packet)
 
     def handle_sub_spell(self, packet):
         if self.pending_turn:
-            self.turn_reason = Reason.TRIGGER
+            self.turn_skip = _Skip(Reason.TRIGGER, "turn.sub_spell")
         super().handle_sub_spell(packet)
 
     def handle_show_entity(self, packet):
@@ -336,10 +346,11 @@ class ShadowExporter(EntityTreeExporter):
                 pre = replace(pre, entities=MappingProxyType({**pre.entities, eid: actor}))
             elif before and before.zone == Zone.DECK and after and after.zone == Zone.HAND:
                 draws.setdefault(eid, cid)
-        reason = _block_reason(packet, pre, post)
+        skip = _block_reason(packet, pre, post)
         self.checkpoints.append(Checkpoint(
             self.game_number, packet.packet_id, BlockType(packet.type).name, source, _id(packet.target),
-            pre, post, OutcomeTape(tuple(draws.items())), reason, self.position,
+            pre, post, OutcomeTape(tuple(draws.items())), position=self.position,
+            reason=skip.reason if skip else None, reason_detail=skip.detail if skip else None,
         ))
         self.position = None
 
@@ -362,39 +373,43 @@ def _mechanic(e: Entity) -> Reason | None:
     return None
 
 
-def _block_reason(block, pre, post):
+def _block_reason(block, pre, post) -> _Skip | None:
     if not block.ended or getattr(block, "implicit_end", False):
-        return Reason.INCOMPLETE
+        return _Skip(Reason.INCOMPLETE, "block.incomplete")
     trigger = False
     actor = pre.entities.get(_id(block.entity))
     swing = block.type == BlockType.ATTACK and actor and actor.kind == CardType.HERO
     for item in _nested(block):
         if isinstance(item, packets.Block):
             if not item.ended or getattr(item, "implicit_end", False):
-                return Reason.INCOMPLETE
+                return _Skip(Reason.INCOMPLETE, "block.incomplete_child")
             if item.type in ACTIONS or item.type in (BlockType.JOUST, BlockType.GAME_RESET):
-                return Reason.TRIGGER
+                return _Skip(Reason.TRIGGER, "block.nested_action")
             if item.type == BlockType.TRIGGER:
                 source = pre.entities.get(_id(item.entity))
                 if swing and source and (source.eid in pre.players or source.kind == CardType.WEAPON):
                     continue  # Still inspect every child for generated cards and effects.
                 if not source or source.card_id not in DEATHRATTLES | {"NEW1_020", DRAW_MINION}:
                     trigger = True
-        if isinstance(item, (packets.ChangeEntity, packets.ShuffleDeck)):
-            return Reason.GENERATED
+        if isinstance(item, packets.ChangeEntity):
+            return _Skip(Reason.GENERATED, "block.change_entity")
+        if isinstance(item, packets.ShuffleDeck):
+            return _Skip(Reason.GENERATED, "block.shuffle_deck")
         if isinstance(item, (packets.FullEntity, packets.ShowEntity, packets.TagChange)):
             eid = _id(item.entity)
             e = post.entities.get(eid)
             if isinstance(item, packets.FullEntity) and eid not in pre.entities:
-                return Reason.GENERATED
+                if e and e.zone in (Zone.PLAY, Zone.GRAVEYARD) and e.kind == CardType.ENCHANTMENT:
+                    return _Skip(Reason.GENERATED, "block.new_enchantment")
+                return _Skip(Reason.GENERATED, "block.new_entity")
             if e and e.zone in (Zone.PLAY, Zone.SECRET, Zone.GRAVEYARD):
                 if swing and e.kind == CardType.WEAPON and e.owner == actor.owner:
                     continue
                 if reason := _mechanic(e):
-                    return reason
+                    return _Skip(reason, f"block.{reason.value}")
             if isinstance(item, packets.TagChange) and item.tag == T.ZONE and item.value == Zone.SECRET:
-                return Reason.SECRET
-    return Reason.TRIGGER if trigger else None
+                return _Skip(Reason.SECRET, "block.secret")
+    return _Skip(Reason.TRIGGER, "block.unknown_trigger") if trigger else None
 
 
 def _participants(cp):
@@ -409,13 +424,26 @@ def _participants(cp):
     return owner, opponents[0] if len(opponents) == 1 else 0
 
 
-def _scope(cp, me, other):
+def _attachment_detail(cp: Checkpoint, entity: Entity) -> str:
+    if entity.tag(T.AURA):
+        return "board.aura"
+    attached = entity.tag(T.ATTACHED)
+    if not attached:
+        return "board.unbound_enchantment"
+    if attached == cp.source:
+        return "board.attached_to_source"
+    if attached == cp.target:
+        return "board.attached_to_target"
+    return "board.other_attachment"
+
+
+def _scope(cp, me, other) -> _Skip | None:
     if cp.reason:
-        return cp.reason
+        return _Skip(cp.reason, cp.reason_detail or "checkpoint.unspecified")
     if len(cp.pre.players) != 2:
-        return Reason.FORMAT
+        return _Skip(Reason.FORMAT, "state.player_count")
     if not me or not other:
-        return Reason.MISSING
+        return _Skip(Reason.MISSING, "state.participants")
     actor = cp.pre.entities.get(cp.source)
     combat = cp.kind == "ATTACK"
     participants = {0, cp.source, cp.target}
@@ -427,13 +455,13 @@ def _scope(cp, me, other):
         for snap in (cp.pre, cp.post):
             hero = snap.hero(owner)
             if not hero or not hero.tag(T.HEALTH) or not snap.player(owner):
-                return Reason.MISSING
+                return _Skip(Reason.MISSING, "state.hero_or_player")
         for entity in cp.pre.zone(owner, Zone.PLAY) + cp.pre.zone(owner, Zone.SECRET):
             if entity.kind == CardType.WEAPON and not entity.tag(T.AURA):
                 if combat and owner == me and actor.kind == CardType.HERO and any(
                     entity.tag(t) for t in (T.LIFESTEAL, T.WINDFURY, T.DEATHRATTLE, T.POISONOUS)
                 ):
-                    return Reason.WEAPON
+                    return _Skip(Reason.WEAPON, "board.weapon_keyword")
                 continue
             if cp.kind in {"ATTACK", "PLAY", "TURN"} and entity.zone == Zone.PLAY and not entity.tag(T.AURA):
                 # Static attachments away from participants do not fire. New effects
@@ -441,65 +469,67 @@ def _scope(cp, me, other):
                 if entity.kind == CardType.ENCHANTMENT and entity.tag(T.ATTACHED) not in participants:
                     continue
             if reason := _mechanic(entity):
-                return reason
+                detail = _attachment_detail(cp, entity) if reason == Reason.ENCHANTMENT else f"board.{reason.value}"
+                return _Skip(reason, detail)
         for unit in cp.pre.board(owner):
             if not unit.card_id or unit.hp <= 0:
-                return Reason.MISSING
+                return _Skip(Reason.MISSING, "board.incomplete_minion")
             if cp.kind == "TURN":
                 if unit.tag(T.FROZEN):
-                    return Reason.KEYWORD
+                    return _Skip(Reason.KEYWORD, "board.frozen")
                 continue
             if (unit.tag(T.DEATHRATTLE) and (unit.card_id not in DEATHRATTLES or owner == other)
                     and (not combat or unit.eid in cp.post.graveyard())):
-                return Reason.DEATHRATTLE
+                return _Skip(Reason.DEATHRATTLE,
+                             "board.friendly_deathrattle" if owner == me else "board.opposing_deathrattle")
     if cp.kind == "TURN":
         player = cp.pre.player(me)
         if player.tag(T.RESOURCES) >= 10 and player.tag(T.MAXRESOURCES) > 10:
-            return Reason.CAP
+            return _Skip(Reason.CAP, "turn.mana_cap")
         if player.tag(T.OVERLOAD_OWED) or player.tag(T.OVERLOAD_LOCKED):
-            return Reason.OVERLOAD
+            return _Skip(Reason.OVERLOAD, "turn.overload")
         if not cp.pre.zone(me, Zone.DECK) and not cp.pre.player(me).tag(T.FATIGUE):
             # No visible deck may mean an incomplete log. A separate top-level
             # FATIGUE packet is verified on its own, never charged twice.
             if not cp.post.player(me).tag(T.FATIGUE) and not cp.post.hero(me).tag(T.FATIGUE):
-                return Reason.TURN
+                return _Skip(Reason.TURN, "turn.unconfirmed_fatigue")
         return None
     if cp.kind == "FATIGUE":
         if cp.pre.zone(me, Zone.DECK):
-            return Reason.MISSING
+            return _Skip(Reason.MISSING, "state.nonempty_deck")
         return None
     if not actor or not actor.card_id:
-        return Reason.HIDDEN
+        return _Skip(Reason.HIDDEN, "actor.unrevealed")
     if reason := _mechanic(actor):
-        return reason
+        return _Skip(reason, f"actor.{reason.value}")
     if cp.kind == "ATTACK":
         if actor.kind == CardType.HERO:
             if actor.eid != cp.pre.hero(me).eid or cp.pre.weapon(me)[1] <= 0:
-                return Reason.WEAPON
+                return _Skip(Reason.WEAPON, "actor.unconfirmed_weapon")
             if actor.tag(T.ATK) not in (0, cp.pre.weapon(me)[0]):
-                return Reason.ENCHANTMENT
+                return _Skip(Reason.ENCHANTMENT, "actor.modified_attack")
         elif actor.kind != CardType.MINION or actor.zone != Zone.PLAY:
-            return Reason.CARD
+            return _Skip(Reason.CARD, "actor.invalid_attacker")
         if cp.target not in {cp.pre.hero(other).eid, *(e.eid for e in cp.pre.board(other))}:
-            return Reason.TARGET
+            return _Skip(Reason.TARGET, "actor.attack_target")
     elif actor.zone != Zone.HAND:
-        return Reason.CARD
+        return _Skip(Reason.CARD, "actor.not_in_hand")
     elif actor.card_id not in SPELLS:
         if actor.kind != CardType.MINION or actor.hp <= 0:
-            return Reason.CARD
+            return _Skip(Reason.CARD, "actor.unsupported_play")
         if actor.tag(T.COMBO):
-            return Reason.TRIGGER
+            return _Skip(Reason.TRIGGER, "actor.combo")
         if actor.tag(T.BATTLECRY) and actor.card_id != DRAW_MINION:
-            return Reason.TRIGGER
+            return _Skip(Reason.TRIGGER, "actor.battlecry")
         if actor.tag(T.DEATHRATTLE) and actor.card_id not in DEATHRATTLES:
-            return Reason.DEATHRATTLE
+            return _Skip(Reason.DEATHRATTLE, "actor.deathrattle")
         if cp.position is None and cp.pre.board(me):
             # Opponent placement is not always logged. Never infer it from the answer.
-            return Reason.POSITION
+            return _Skip(Reason.POSITION, "actor.placement")
         # A supported minion play must have a complete, observed entry in play.
         played = cp.post.entities.get(cp.source)
         if not played or played.zone != Zone.PLAY:
-            return Reason.MISSING
+            return _Skip(Reason.MISSING, "actor.minion_not_in_play")
     else:
         # Resolve targets from the pre-state only. A missing or stale target must
         # not be interpreted as a successful targeted play from the post-state.
@@ -508,22 +538,22 @@ def _scope(cp, me, other):
         effects = SPELLS[actor.card_id][2]
         if "direct_damage" in effects:
             if cp.target not in targets or ("minion_only" in effects and cp.target == cp.pre.hero(other).eid):
-                return Reason.TARGET
+                return _Skip(Reason.TARGET, "actor.damage_target")
         elif "buff" in effects:
             if cp.target not in friendly_targets:
-                return Reason.TARGET
+                return _Skip(Reason.TARGET, "actor.buff_target")
         elif "aoe" in effects:
             if cp.target:
-                return Reason.TARGET
+                return _Skip(Reason.TARGET, "actor.aoe_target")
         # A spell must leave hand within its own PLAY resolution. Do not accept
         # truncated/early-closing blocks as a completed cast.
         played = cp.post.entities.get(cp.source)
         if not played or played.zone == Zone.HAND:
-            return Reason.MISSING
+            return _Skip(Reason.MISSING, "actor.unconfirmed_cast")
     drawn = {e.eid for e in cp.post.zone(me, Zone.HAND)
              if (old := cp.pre.entities.get(e.eid)) and old.zone == Zone.DECK}
     if drawn != {eid for eid, cid in cp.tape.draws if cid}:
-        return Reason.DRAW
+        return _Skip(Reason.DRAW, "state.unobserved_draw")
     return None
 
 
@@ -718,7 +748,7 @@ def parse_powerlog(lines: Iterable[str]) -> Replay:
     return result
 
 
-def verify_replay(replay: Replay) -> dict:
+def verify_replay(replay: Replay, *, include_skip_details: bool = False) -> dict:
     rows = []
     skips = Counter()
     divergences = []
@@ -729,10 +759,12 @@ def verify_replay(replay: Replay) -> dict:
         row = {"checkpoint": index, "game": cp.game, "packet": cp.packet, "turn": cp.pre.turn,
                "kind": cp.kind, "player": me, "entity_id": cp.source,
                "card_id": actor.card_id if actor else "", "target": cp.target}
-        reason = _scope(cp, me, other)
-        if reason:
+        if skip := _scope(cp, me, other):
+            reason = skip.reason
             skips[reason.value] += 1
             row.update(status="SKIPPED_OUT_OF_SCOPE", reason=reason.value)
+            if include_skip_details:
+                row["skip_detail"] = skip.detail
             # A generated follow-up invalidates the full step. Report the
             # narrower swing counter separately, without granting coverage.
             if (reason == Reason.GENERATED and cp.kind == "ATTACK" and me and other

@@ -6,6 +6,7 @@ from hearthstone.enums import GameTag as T
 from hslog.export import EntityTreeExporter
 
 from app.game.replay_diff import ShadowExporter, parse_powerlog, verify_powerlog, verify_replay
+from scripts import diagnose_replay_coverage as coverage
 from scripts import verify_powerlog_diff as cli
 
 
@@ -414,3 +415,150 @@ def test_turn_fatigue_damage_hits_armor_before_health():
     assert result(lines)["matched"] == 1
     lines.pop()
     assert result(lines)["divergences"][0]["fields"] == {"actor.hp": {"predicted": 28, "actual": 29}}
+
+
+def assert_skip_detail(lines, reason, detail):
+    default = result(lines)
+    detailed = verify_replay(parse_powerlog(lines), include_skip_details=True)
+    assert default["skipped_out_of_scope"] == {reason: 1}
+    assert all("skip_detail" not in row for row in default["checkpoints"])
+    skipped, = (row for row in detailed["checkpoints"] if row["status"] == "SKIPPED_OUT_OF_SCOPE")
+    assert skipped["reason"] == reason
+    assert skipped.pop("skip_detail") == detail
+    assert detailed == default
+
+
+@pytest.mark.parametrize(("attached", "aura", "detail"), [
+    (8, 0, "board.attached_to_source"),
+    (9, 0, "board.attached_to_target"),
+    (0, 0, "board.unbound_enchantment"),
+    (4, 1, "board.aura"),
+])
+def test_play_skip_detail_for_enchantments(attached, aura, detail):
+    lines = opening() + entity(8, "CS2_029", kind="SPELL", zone="HAND", COST=4)
+    lines += entity(9, "ENEMY", 2, ATK=1, HEALTH=7, ZONE_POSITION=1)
+    lines += entity(10, "BUFF", kind="ENCHANTMENT", ATTACHED=attached, AURA=aura)
+    lines += block("PLAY", 8, 9, change(2, "RESOURCES_USED", 5),
+                   change(9, "DAMAGE", 6), change(8, "ZONE", "GRAVEYARD"))
+    assert_skip_detail(lines, "aura_or_enchantment", detail)
+
+
+def test_generated_entity_skip_detail_precedes_board_aura():
+    lines = opening() + entity(7, "AURA", ATK=1, HEALTH=2, AURA=1)
+    lines += entity(8, "RANDOM", kind="SPELL", zone="HAND")
+    lines += block("PLAY", 8, 0, *entity(9, "TOKEN", ATK=3, HEALTH=3))
+    assert_skip_detail(lines, "generated_or_transformed", "block.new_entity")
+
+
+@pytest.mark.parametrize(("owner", "detail"), [
+    (1, "board.friendly_deathrattle"),
+    (2, "board.opposing_deathrattle"),
+])
+def test_board_deathrattle_skip_detail(owner, detail):
+    lines = opening() + entity(7, "UNKNOWN_DR", owner, ATK=1, HEALTH=2, DEATHRATTLE=1)
+    lines += entity(8, "CS2_029", kind="SPELL", zone="HAND", COST=4)
+    lines += block("PLAY", 8, 5, change(2, "RESOURCES_USED", 5),
+                   change(5, "DAMAGE", 7), change(8, "ZONE", "GRAVEYARD"))
+    assert_skip_detail(lines, "unsupported_deathrattle", detail)
+
+
+def test_actor_deathrattle_skip_detail_leaves_match_and_divergence_unchanged():
+    lines = opening() + entity(8, "UNKNOWN_DR", zone="HAND", ATK=1, HEALTH=2, COST=2, DEATHRATTLE=1)
+    lines += block("PLAY", 8, 0, change(2, "RESOURCES_USED", 3), change(8, "ZONE", "PLAY"))
+    lines += opening() + strike(5) + entity(7, "OTHER", ATK=1, HEALTH=2, ZONE_POSITION=2)
+    lines += block("ATTACK", 7, 5, change(5, "DAMAGE", 6))
+    assert [row["status"] for row in result(lines)["checkpoints"]] == [
+        "SKIPPED_OUT_OF_SCOPE", "DIVERGENCE", "MATCH",
+    ]
+    assert_skip_detail(lines, "unsupported_deathrattle", "actor.deathrattle")
+
+
+def generated_play(zone):
+    lines = opening() + entity(6, "CAST", kind="SPELL", zone="HAND")
+    return lines + block("PLAY", 6, 0, *entity(7, "PRIVATE_TOKEN", 2, "ENCHANTMENT", zone))
+
+
+def test_turn_full_entity_is_separate_from_action_generation():
+    lines = opening() + [change(2, "CURRENT_PLAYER", 0), change(3, "CURRENT_PLAYER", 1), change(1, "TURN", 4)]
+    lines += entity(6, "", 2, zone="DECK") + [change(1, "STEP", "MAIN_ACTION")]
+    assert_skip_detail(lines, "generated_or_transformed", "turn.full_entity")
+
+
+def test_coverage_pools_checkpoints_and_exports_only_counts(tmp_path, capsys):
+    first, second, out = (tmp_path / name for name in ("private-a.log", "private-b.log", "counts.json"))
+    first.write_text("".join(opening() + strike() + generated_play("PLAY")
+                             + generated_play("HAND") + generated_play("DECK")), encoding="utf-8")
+    second.write_text("".join(opening() + strike(5) + generated_play("PLAY")), encoding="utf-8")
+    args = ["--input", str(first), "--input", str(second), "--output", str(out)]
+    assert coverage.main(args) == 1
+    raw = out.read_text(encoding="utf-8")
+    report = json.loads(raw)
+    assert [r["in_scope"] for r in report["inputs"]] == [1, 1]
+    assert report["total_checkpoints"] == 6 and report["coverage_rate"] == 2 / 6
+    assert report["divergence_count"] == 1 and report["consistency_rate"] == 1 / 2
+    assert report["by_kind"]["ATTACK"]["in_scope"] == report["actions"]["in_scope"] == 2
+    assert report["by_kind"]["PLAY"]["coverage_rate"] == 0
+    assert report["by_kind"]["PLAY"]["consistency_rate"] is None
+    assert report["by_kind"]["FATIGUE"]["coverage_rate"] is None
+    assert report["skipped_out_of_scope"] == {"generated_or_transformed": 4}
+    assert report["blockers"] == [
+        {"kind": "PLAY", "reason": "generated_or_transformed", "detail": detail, "count": 2, "input_count": n}
+        for detail, n in (("block.new_enchantment", 2), ("block.new_entity", 1))
+    ]
+    captured = capsys.readouterr()
+    assert not captured.err and json.loads(captured.out)["coverage_rate"] == 2 / 6
+    for private in ("private-", "SOLDIER", "PRIVATE_TOKEN", "GameAccountId", "entity_id", "card_id", "packet"):
+        assert private not in raw + captured.out
+
+
+@pytest.mark.parametrize("bad", [[], generated_play("PLAY")], ids=["parse-error", "zero-scope"])
+def test_coverage_does_not_hide_unusable_input_behind_good_log(tmp_path, bad):
+    a, b, out = (tmp_path / name for name in ("a.log", "b.log", "coverage.json"))
+    a.write_text("".join(opening() + strike()), encoding="utf-8")
+    b.write_text("".join(bad), encoding="utf-8")
+    assert coverage.main(["--input", str(a), "--input", str(b), "--output", str(out)]) == 2
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["parse_errors"] == (0 if bad else 1)
+    assert report["in_scope"] == 1 and report["inputs"][1]["in_scope"] == 0
+
+
+def test_coverage_export_error_precedes_divergence_and_redacts_details(tmp_path, capsys):
+    source, out = tmp_path / "private.log", tmp_path / "report.json"
+    lines = opening() + [change("UNKNOWN HUMAN PLAYER", "RESOURCES", 3)] + opening() + strike(5)
+    source.write_text("".join(lines), encoding="utf-8")
+    assert coverage.main(["--input", str(source), "--output", str(out)]) == 2
+    raw = out.read_text(encoding="utf-8")
+    report = json.loads(raw)
+    assert report["export_errors"] == report["divergence_count"] == report["in_scope"] == 1
+    captured = capsys.readouterr()
+    for private in ("private.log", "UNKNOWN HUMAN PLAYER", "MissingPlayerData", "GameAccountId"):
+        assert private not in raw + captured.out + captured.err
+
+
+def test_coverage_rejects_alias_duplicate_and_never_overwrites(tmp_path, capsys):
+    source = tmp_path / "private-source.log"
+    source.write_text("".join(opening() + strike()), encoding="utf-8")
+    out = tmp_path / "private-report.json"
+    args = ["--input", str(source), "--output", str(out)]
+    alias = tmp_path / "subdir"
+    alias.mkdir()
+    with pytest.raises(SystemExit) as error:
+        coverage.main(args + ["--input", str(alias / ".." / source.name)])
+    assert error.value.code == 2 and not out.exists()
+    assert coverage.main(args) == 0
+    saved = out.read_bytes()
+    with pytest.raises(SystemExit) as error:
+        coverage.main(args)
+    assert error.value.code == 2 and out.read_bytes() == saved
+    assert "private-" not in capsys.readouterr().err
+
+
+def test_coverage_separates_partial_weapon_failures(tmp_path):
+    source, out = tmp_path / "power.log", tmp_path / "coverage.json"
+    lines = opening() + strike() + opening() + entity(6, "BLADE", kind="WEAPON", DURABILITY=2, ATK=3)
+    lines += block("ATTACK", 4, 5, change(5, "DAMAGE", 4), *entity(7, "TOKEN", ATK=1, HEALTH=1))
+    source.write_text("".join(lines), encoding="utf-8")
+    assert coverage.main(["--input", str(source), "--output", str(out)]) == 1
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["partial_weapon_checks"] == report["partial_weapon_failures"] == 1
+    assert report["in_scope"] == report["matched"] == report["skipped_count"] == 1
