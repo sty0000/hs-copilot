@@ -18,6 +18,6 @@
 
 - [ ] Backend and frontend CI passed.
 - [ ] Code Review completed.
-- [ ] Security Review completed.
+- Security Review (if required, requested or triggered) — record the result here, otherwise mark `N/A`.
 - [ ] Rechecked the target branch, head commit, comments and outstanding findings before squash merge.
 - [ ] Both CI jobs passed on the squash commit and local `main` is up to date.
