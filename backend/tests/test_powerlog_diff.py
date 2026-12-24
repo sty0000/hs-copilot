@@ -562,3 +562,197 @@ def test_coverage_separates_partial_weapon_failures(tmp_path):
     report = json.loads(out.read_text(encoding="utf-8"))
     assert report["partial_weapon_checks"] == report["partial_weapon_failures"] == 1
     assert report["in_scope"] == report["matched"] == report["skipped_count"] == 1
+
+
+@pytest.mark.parametrize("damage,status", [(4, "MATCH"), (5, "DIVERGENCE")])
+def test_static_buff_uses_observed_attack_once(damage, status):
+    lines = opening() + entity(7, "ICC_210e", kind="ENCHANTMENT", ATTACHED=6) + strike(damage)
+    report = result(lines)
+    assert report["checkpoints"][0]["status"] == status
+    if status == "DIVERGENCE":
+        assert report["divergences"][0]["fields"] == {"opponent.hp": {"predicted": 26, "actual": 25}}
+
+
+def test_stacked_static_buffs_on_both_combatants():
+    lines = opening() + entity(6, "SOLDIER", ATK=9, HEALTH=12, ZONE_POSITION=1)
+    lines += entity(7, "WALL", 2, ATK=6, HEALTH=10, ZONE_POSITION=1)
+    lines += entity(8, "BE_013t2e2", kind="ENCHANTMENT", ATTACHED=6)
+    lines += entity(9, "RLK_814e", kind="ENCHANTMENT", ATTACHED=6)
+    lines += entity(10, "BE_013t2e1", 2, "ENCHANTMENT", ATTACHED=7)
+    lines += entity(11, "CS2_087e", 2, "ENCHANTMENT", ATTACHED=7)
+    lines += block("ATTACK", 6, 7, change(7, "DAMAGE", 9), change(6, "DAMAGE", 6))
+    assert result(lines)["matched"] == 1
+
+
+@pytest.mark.parametrize("buff,health", [("CS2_004e", 7), ("ULD_191e", 6)])
+def test_direct_damage_static_health_buff_survival_and_death(buff, health):
+    lines = opening() + entity(8, "CS2_029", kind="SPELL", zone="HAND", COST=4)
+    lines += entity(9, "ENEMY", 2, ATK=1, HEALTH=health, ZONE_POSITION=1)
+    lines += entity(10, buff, 2, "ENCHANTMENT", ATTACHED=9)
+    deaths = []
+    if health == 6:
+        deaths = block("DEATHS", 1, 0, change(9, "ZONE", "GRAVEYARD"),
+                       change(10, "ZONE", "REMOVEDFROMGAME"))
+    lines += block("PLAY", 8, 9, change(2, "RESOURCES_USED", 5), change(9, "DAMAGE", 6),
+                   change(8, "ZONE", "GRAVEYARD"), *deaths)
+    assert result(lines)["matched"] == 1
+
+
+@pytest.mark.parametrize("effect", [
+    change(8, "ZONE", "REMOVEDFROMGAME"), change(8, "ATTACHED", 7),
+])
+def test_static_buff_cannot_leave_or_move_from_surviving_attacker(effect):
+    lines = opening() + entity(6, "SOLDIER", ATK=3, HEALTH=5, ZONE_POSITION=1)
+    lines += entity(7, "OTHER", ATK=2, HEALTH=4, ZONE_POSITION=2)
+    lines += entity(8, "ICC_210e", kind="ENCHANTMENT", ATTACHED=6)
+    lines += block("ATTACK", 6, 5, change(5, "DAMAGE", 4), effect)
+    assert result(lines)["skipped_out_of_scope"] == {"aura_or_enchantment": 1}
+
+
+@pytest.mark.parametrize("extra", [
+    entity(8, "RLK_814e", kind="ENCHANTMENT", ATTACHED=6, AURA=1),
+    entity(8, "UNKNOWN_BUFF", kind="ENCHANTMENT", ATTACHED=6),
+])
+def test_static_buff_does_not_mask_dynamic_or_unknown_effects(extra):
+    lines = opening() + entity(7, "ICC_210e", kind="ENCHANTMENT", ATTACHED=6) + extra + strike()
+    assert result(lines)["skipped_out_of_scope"] == {"aura_or_enchantment": 1}
+
+
+@pytest.mark.parametrize("stats", [{"HEALTH": 5}, {"ATK": 1, "HEALTH": 5}, {"ATK": 3, "HEALTH": 2}])
+def test_static_buffs_require_observed_stats_covering_total_gain(stats):
+    lines = opening() + entity(6, "SOLDIER", ZONE_POSITION=1, **stats)
+    lines += entity(7, "ICC_210e", kind="ENCHANTMENT", ATTACHED=6)
+    lines += entity(8, "RLK_814e", kind="ENCHANTMENT", ATTACHED=6)
+    lines += block("ATTACK", 6, 5, change(5, "DAMAGE", 4))
+    assert result(lines)["skipped_out_of_scope"] == {"aura_or_enchantment": 1}
+
+
+@pytest.mark.parametrize("mutation", [[], [change(8, "ATTACHED", 6), change(8, "ATTACHED", 7)]])
+def test_death_cleanup_allows_hide_but_not_transient_reattachment(mutation):
+    lines = opening() + entity(6, "SOLDIER", ATK=4, HEALTH=5, ZONE_POSITION=1)
+    lines += entity(7, "WALL", 2, ATK=2, HEALTH=4, ZONE_POSITION=1)
+    lines += entity(8, "ULD_191e", 2, "ENCHANTMENT", ATTACHED=7) + tags(**{"1037": 1})
+    cleanup = block("DEATHS", 1, 0, change(7, "ZONE", "GRAVEYARD"), change(8, 1234, 5),
+                    record("HIDE_ENTITY - Entity=8 tag=ZONE value=PLAY"), change(8, "ZONE", "REMOVEDFROMGAME"))
+    lines += block("ATTACK", 6, 7, change(6, "DAMAGE", 2), change(7, "DAMAGE", 4), *mutation, *cleanup)
+    if mutation:
+        assert_skip_detail(lines, "aura_or_enchantment", "block.enchantment_change")
+    else:
+        assert result(lines)["matched"] == 1
+        # A wrong lethal outcome must still fail the independent simulation.
+        lines[lines.index(record("    tag=ATK value=4"))] = record("    tag=ATK value=3")
+        assert "deaths" in result(lines)["divergences"][0]["fields"]
+
+
+@pytest.mark.parametrize("flags", [
+    {"TAG_ONE_TURN_EFFECT": 1}, {"TAG_SCRIPT_DATA_NUM_1": 1}, {"DEATHRATTLE": 1}, {"1037": 2},
+])
+def test_known_stat_buff_with_nonstatic_tags_is_out_of_scope(flags):
+    lines = opening() + entity(7, "ICC_210e", kind="ENCHANTMENT", ATTACHED=6, **flags) + strike()
+    assert_skip_detail(lines, "aura_or_enchantment", "board.attached_to_source")
+
+
+def aura_board():
+    return opening() + entity(7, "BOT_039", ATK=1, HEALTH=7, AURA=1, ZONE_POSITION=2)
+
+
+def test_inactive_deathrattle_aura_allows_combat_spell_and_turn():
+    assert result(aura_board() + strike())["matched"] == 1
+    assert result(aura_board() + strike(5))["divergence_count"] == 1
+    spell = aura_board() + entity(8, "CS2_029", kind="SPELL", zone="HAND", COST=4)
+    spell += block("PLAY", 8, 5, change(2, "RESOURCES_USED", 5),
+                   change(5, "DAMAGE", 7), change(8, "ZONE", "GRAVEYARD"))
+    assert result(spell)["matched"] == 1
+    turn = aura_board() + entity(8, "", 2, zone="DECK")
+    turn += [change(2, "CURRENT_PLAYER", 0), change(3, "CURRENT_PLAYER", 1), change(1, "TURN", 4),
+             change(3, "RESOURCES", 5), change(8, "ZONE", "HAND"), change(1, "STEP", "MAIN_ACTION")]
+    assert result(turn)["matched"] == 1
+
+
+@pytest.mark.parametrize("extra", [
+    entity(8, "EX1_029", ATK=2, HEALTH=1),
+    entity(8, "UNKNOWN", 2, ATK=2, HEALTH=1, DEATHRATTLE=1),
+    entity(8, "OTHER_AURA", 2, ATK=1, HEALTH=3, AURA=1),
+    entity(8, "BLADE", kind="WEAPON", DURABILITY=2, ATK=3, DEATHRATTLE=1),
+])
+def test_aura_remains_excluded_with_other_effects_in_play(extra):
+    assert_skip_detail(aura_board() + extra + strike(), "aura_or_enchantment", "board.aura")
+
+
+def test_aura_rejects_direct_participation_and_incoming_deathrattle():
+    attack = aura_board() + block("ATTACK", 7, 5, change(5, "DAMAGE", 2))
+    assert_skip_detail(attack, "aura_or_enchantment", "board.aura")
+    play = aura_board() + entity(8, "EX1_029", zone="HAND", ATK=2, HEALTH=1, COST=1, DEATHRATTLE=1)
+    play += block("PLAY", 8, 0, change(2, "RESOURCES_USED", 2), change(8, "ZONE", "PLAY"))
+    assert_skip_detail(play, "aura_or_enchantment", "block.aura_interaction")
+
+
+@pytest.mark.parametrize("kind", ["ATTACK", "TURN"])
+def test_aura_rejects_transient_public_deathrattle(kind):
+    lines = aura_board() + entity(8, "OTHER", 2, ATK=1, HEALTH=2)
+    changes = [change(8, "DEATHRATTLE", 1), change(8, "DEATHRATTLE", 0)]
+    if kind == "ATTACK":
+        lines += strike()[:-1] + changes + [record("BLOCK_END")]
+        detail = "block.aura_interaction"
+    else:
+        lines += [change(2, "CURRENT_PLAYER", 0), change(3, "CURRENT_PLAYER", 1),
+                  change(1, "TURN", 4), *changes, change(1, "STEP", "MAIN_ACTION")]
+        detail = "turn.aura_interaction"
+    assert_skip_detail(lines, "aura_or_enchantment", detail)
+
+
+def test_aura_turn_only_accepts_refresh_changes():
+    lines = aura_board() + entity(8, "", 2, zone="DECK")
+    lines += [change(2, "CURRENT_PLAYER", 0), change(3, "CURRENT_PLAYER", 1),
+              change(1, "TURN", 4), change(3, "RESOURCES", 5), change(8, "ZONE", "HAND"),
+              change(7, "NUM_TURNS_IN_PLAY", 2), change(1, "STEP", "MAIN_ACTION")]
+    assert result(lines)["matched"] == 1
+    lines.insert(-1, change(7, "AURA", 0))
+    assert_skip_detail(lines, "aura_or_enchantment", "turn.aura_interaction")
+
+
+def test_missing_attachment_controller_cannot_bypass_scope():
+    lines = opening() + entity(7, "ICC_210e", 0, "ENCHANTMENT", ATTACHED=6) + strike()
+    assert_skip_detail(lines, "aura_or_enchantment", "board.unknown_controller")
+
+
+def test_incoming_temporary_attachment_cannot_vanish_on_cleanup():
+    lines = opening() + entity(7, "ICC_210e", kind="ENCHANTMENT", ATTACHED=6)
+    lines += entity(8, "OTHER", ATK=2, HEALTH=4, ZONE_POSITION=2)
+    lines += entity(9, "UNKNOWN_BUFF", kind="ENCHANTMENT", ATTACHED=8)
+    lines += strike()[:-1] + [change(9, "ATTACHED", 6), change(9, "ZONE", "REMOVEDFROMGAME"), record("BLOCK_END")]
+    assert_skip_detail(lines, "aura_or_enchantment", "block.enchantment_change")
+
+
+def test_aura_checks_transient_effects_after_entering_play():
+    lines = aura_board() + entity(8, "CS2_029", kind="SPELL", zone="HAND", COST=4)
+    lines += block("PLAY", 8, 5, change(2, "RESOURCES_USED", 5), change(5, "DAMAGE", 7),
+                   change(8, "ZONE", "PLAY"), change(8, "DEATHRATTLE", 1),
+                   change(8, "DEATHRATTLE", 0), change(8, "ZONE", "GRAVEYARD"))
+    assert_skip_detail(lines, "aura_or_enchantment", "block.aura_interaction")
+
+
+def test_aura_rejects_transient_other_aura_and_turn_deactivation():
+    combat = aura_board() + strike()[:-1] + [change(6, "AURA", 1), change(6, "AURA", 0), record("BLOCK_END")]
+    assert_skip_detail(combat, "aura_or_enchantment", "block.aura_interaction")
+    turn = aura_board() + entity(8, "", 2, zone="DECK")
+    turn += [change(2, "CURRENT_PLAYER", 0), change(3, "CURRENT_PLAYER", 1),
+             change(1, "TURN", 4), change(3, "RESOURCES", 5), change(8, "ZONE", "HAND"),
+             change(7, "AURA", 0), change(7, "AURA", 1), change(1, "STEP", "MAIN_ACTION")]
+    assert_skip_detail(turn, "aura_or_enchantment", "turn.aura_interaction")
+
+
+def test_hidden_tags_behind_aura_do_not_change_scope():
+    lines = aura_board() + entity(8, "", 2, zone="HAND")
+    lines += strike()[:-1] + [change(8, "DEATHRATTLE", 1), change(8, "AURA", 1), record("BLOCK_END")]
+    assert result(lines)["matched"] == 1
+
+
+@pytest.mark.parametrize("zone", ["PLAY", "HAND", "DECK"])
+def test_untagged_deathrattle_only_matters_during_public_entry(zone):
+    lines = aura_board() + entity(8, "EX1_029", 2, zone="SETASIDE", ATK=2, HEALTH=1)
+    lines += strike()[:-1] + [change(8, "ZONE", zone), change(8, "ZONE", "REMOVEDFROMGAME"), record("BLOCK_END")]
+    if zone == "PLAY":
+        assert_skip_detail(lines, "aura_or_enchantment", "block.aura_interaction")
+    else:
+        assert result(lines)["matched"] == 1
