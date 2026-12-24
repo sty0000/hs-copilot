@@ -19,6 +19,7 @@ from hslog.player import PlayerReference, coerce_to_entity_id
 from .engine import Action, Card, GameState, advance_turn, apply_action, legal_actions
 from .powerlog import KEYWORDS, LOG_RECORD, PARSE_ERRORS, initial_tags
 from .replay_plays import DEFERRED_DEATHRATTLES, GENERATORS, TRANSFORM_TAGS, FixedPlay, fixed_play
+from .replay_powers import PowerStep, power_step
 
 
 class OutOfScopeReason(str, Enum):
@@ -50,6 +51,7 @@ ACTIONS = {BlockType.ATTACK, BlockType.PLAY, BlockType.FATIGUE}
 # Small, explicit effects from the classic rules subset. Never infer damage or
 # cost from the actual outcome of the block being checked.
 SPELLS = {
+    "CORE_CS1_130": (1, 3, {"direct_damage", "minion_only"}),
     "CS2_029": (4, 6, {"direct_damage"}), "CS1_130": (1, 3, {"direct_damage", "minion_only"}),
     "CS2_057": (3, 4, {"direct_damage", "minion_only"}), "EX1_400": (1, 1, {"aoe", "aoe_all_minions"}),
     "CS2_093": (3, 2, {"aoe", "aoe_enemies"}), "CS2_087": (1, 0, {"buff"}),
@@ -181,6 +183,8 @@ class Checkpoint:
     reason_detail: str | None = None
     play: FixedPlay | None = None
     created: int | None = None
+    power: PowerStep | None = None
+    opponent_draw: bool = False
 
 
 def _id(ref) -> int:
@@ -405,12 +409,15 @@ class ShadowExporter(EntityTreeExporter):
         target = _id(packet.target)
         play = fixed_play(pre, actor, target, self.position) if packet.type == BlockType.PLAY else None
         created = _public_creation(packet, pre, post, play) if play and (play.token or play.enchantment) else None
-        skip = _block_reason(packet, pre, post, play, created) or self.effect_skip
+        power = power_step(packet, pre, post) if packet.type == BlockType.PLAY else None
+        opponent_draw = _hoarder_trigger(packet, pre, post)
+        skip = None if power else _block_reason(packet, pre, post, play, created, opponent_draw)
+        skip = skip or self.effect_skip
         self.checkpoints.append(Checkpoint(
             self.game_number, packet.packet_id, BlockType(packet.type).name, source, target,
             pre, post, OutcomeTape(tuple(draws.items())), position=self.position,
             reason=skip.reason if skip else None, reason_detail=skip.detail if skip else None,
-            play=play, created=created,
+            play=play, created=created, power=power, opponent_draw=opponent_draw,
         ))
         self.position = None
 
@@ -525,7 +532,70 @@ def _play_interaction(item, before: Entity, entering: bool) -> bool:
     ))
 
 
-def _block_reason(block, pre, post, play=None, created=None) -> _Skip | None:
+def _hoarder_trigger(block, pre, post) -> bool:
+    """Recognize one opposing Loot Hoarder draw without reading the drawn card."""
+    source = pre.entities.get(_id(block.entity))
+    target = pre.entities.get(_id(block.target))
+    if (not source or not target or target.zone != Zone.PLAY
+            or target.card_id not in {"CORE_EX1_096", "EX1_096"}):
+        return False
+    owner = target.owner
+    if (owner == source.owner or target.kind != CardType.MINION
+            or not target.tag(T.DEATHRATTLE) or target.tag(T.SILENCED)
+            or any(target.tag(t) for t in DEATHRATTLE_TAGS[1:])
+            or len(pre.zone(owner, Zone.HAND)) >= 10 or target.eid not in post.graveyard()):
+        return False
+    if block.type == BlockType.PLAY:
+        if (source.kind != CardType.SPELL or source.card_id not in {"CS1_130", "CORE_CS1_130"}
+                or any(e.card_id in {"NEW1_020", "CORE_NEW1_020"} for e in pre.board(source.owner))
+                or any(target.tag(t) for t in (T.ELUSIVE, T.CANT_BE_TARGETED_BY_SPELLS, T.CANT_BE_TARGETED))):
+            return False
+    elif block.type != BlockType.ATTACK or source.kind != CardType.MINION or _has_deathrattle(source):
+        return False
+    steps = list(_nested(block))
+    triggers = [p for p in steps if isinstance(p, packets.Block) and p.type == BlockType.TRIGGER]
+    if (len(triggers) != 1 or _id(triggers[0].entity) != target.eid
+            or not any(isinstance(p, packets.Block) and p.type == BlockType.DEATHS for p in steps)):
+        return False
+    # Only a single, stable DECK -> HAND transition under that trigger is evidence.
+    moved = []
+    died = power = False
+    for item in steps:
+        if item is triggers[0] and not died:
+            return False
+        if isinstance(item, (packets.SubSpell, packets.HideEntity, packets.ShowEntity, packets.FullEntity)):
+            return False
+        if isinstance(item, packets.Block):
+            if item.type == BlockType.POWER:
+                if power or block.type != BlockType.PLAY or _id(item.entity) != source.eid or item not in block.packets:
+                    return False
+                power = True
+            elif item.type not in (BlockType.DEATHS, BlockType.TRIGGER):
+                return False
+        if not isinstance(item, packets.TagChange):
+            continue
+        eid = _id(item.entity)
+        if item.tag in (T.CONTROLLER, T.CARDTYPE, T.SILENCED, T.COPIED_FROM_ENTITY_ID,
+                        *DEATHRATTLE_TAGS, *TRANSFORM_TAGS):
+            return False
+        if item.tag != T.ZONE:
+            continue
+        if eid == target.eid:
+            if died or item.value != Zone.GRAVEYARD:
+                return False
+            died = True
+        elif eid == source.eid and item.value in (Zone.GRAVEYARD, Zone.PLAY):
+            continue
+        elif item.value == Zone.HAND and item in triggers[0].packets:
+            moved.append(eid)
+        else:
+            return False
+    return (power == (block.type == BlockType.PLAY) and len(moved) == 1
+            and moved[0] in {e.eid for e in pre.zone(owner, Zone.DECK)}
+            and moved[0] in {e.eid for e in post.zone(owner, Zone.HAND)})
+
+
+def _block_reason(block, pre, post, play=None, created=None, opponent_draw=False) -> _Skip | None:
     if not block.ended or getattr(block, "implicit_end", False):
         return _Skip(Reason.INCOMPLETE, "block.incomplete")
     trigger = False
@@ -544,6 +614,8 @@ def _block_reason(block, pre, post, play=None, created=None) -> _Skip | None:
                 return _Skip(Reason.TRIGGER, "block.nested_action")
             if item.type == BlockType.TRIGGER:
                 source = pre.entities.get(_id(item.entity))
+                if opponent_draw and _id(item.entity) == _id(block.target):
+                    continue
                 if swing and source and (source.eid in pre.players or source.kind == CardType.WEAPON):
                     continue  # Still inspect every child for generated cards and effects.
                 if not source or source.card_id not in DEATHRATTLES | {"NEW1_020", DRAW_MINION}:
@@ -617,7 +689,7 @@ def _fixed_minion_stats(cp: Checkpoint, buff: Entity) -> bool:
     if cp.kind == "PLAY":
         actor = cp.pre.entities.get(cp.source)
         direct = actor and actor.card_id in SPELLS and "direct_damage" in SPELLS[actor.card_id][2]
-        if attached != cp.target or not (direct or (cp.play and cp.play.enchantment)):
+        if attached != cp.target or not (direct or cp.power or (cp.play and cp.play.enchantment)):
             return False
     elif cp.kind != "ATTACK" or attached not in (cp.source, cp.target):
         return False
@@ -689,6 +761,15 @@ def _scope(cp, me, other) -> _Skip | None:
     actor = cp.pre.entities.get(cp.source)
     combat = cp.kind == "ATTACK"
     if cp.kind == "PLAY" and actor:
+        if actor.card_id == "CORE_CS1_130" and not cp.opponent_draw:
+            return _Skip(Reason.CARD, "actor.unsupported_play")
+        if cp.opponent_draw:
+            cast = cp.post.entities.get(cp.source)
+            if (not cast or cast.kind != CardType.SPELL or cast.zone != Zone.GRAVEYARD
+                    or cast.owner != me or cast.card_id != actor.card_id):
+                return _Skip(Reason.MISSING, "actor.unconfirmed_cast")
+        if actor.kind == CardType.HERO_POWER and not cp.power:
+            return _Skip(Reason.CARD, "actor.unsupported_power")
         if actor.card_id in GENERATORS and (not cp.play or not cp.created):
             return _Skip(Reason.GENERATED, "block.unconfirmed_creation")
         if actor.card_id in DEFERRED_DEATHRATTLES and not cp.play:
@@ -747,7 +828,12 @@ def _scope(cp, me, other) -> _Skip | None:
                 if unit.tag(T.FROZEN):
                     return _Skip(Reason.KEYWORD, "board.frozen")
                 continue
-            if (not cp.play and unit.tag(T.DEATHRATTLE) and (unit.card_id not in DEATHRATTLES or owner == other)
+            if cp.opponent_draw and unit.eid == cp.target:
+                continue
+            if (owner == other and unit.card_id in {"CORE_EX1_096", "EX1_096"}
+                    and unit.eid in cp.post.graveyard()):
+                return _Skip(Reason.DEATHRATTLE, "board.opposing_deathrattle")
+            if (not cp.play and not cp.power and unit.tag(T.DEATHRATTLE) and (unit.card_id not in DEATHRATTLES or owner == other)
                     and (not combat or unit.eid in cp.post.graveyard())):
                 return _Skip(Reason.DEATHRATTLE,
                              "board.friendly_deathrattle" if owner == me else "board.opposing_deathrattle")
@@ -781,6 +867,8 @@ def _scope(cp, me, other) -> _Skip | None:
             return _Skip(Reason.CARD, "actor.invalid_attacker")
         if cp.target not in {cp.pre.hero(other).eid, *(e.eid for e in cp.pre.board(other))}:
             return _Skip(Reason.TARGET, "actor.attack_target")
+    elif cp.power:
+        return None
     elif actor.zone != Zone.HAND:
         return _Skip(Reason.CARD, "actor.not_in_hand")
     elif cp.play:
@@ -883,6 +971,9 @@ def _simulate(cp, me, other):
         fatigue=player.tag(T.FATIGUE) or hero.tag(T.FATIGUE),
     )
     target = "enemy_hero" if cp.target == enemy.eid else str(cp.target) if cp.target else None
+    if cp.power:
+        cp.power.resolve(state, pre)
+        return state, cp.power.legal
     if cp.kind == "TURN":
         return advance_turn(state), True
     if cp.kind == "ATTACK" and cp.source == hero.eid:
@@ -930,6 +1021,14 @@ def _differences(cp, me, other):
             check(f"{side}.hp", predicted, actual)
 
     check("legal_action", legal, True)
+    if cp.power or cp.opponent_draw:
+        # Predict the draw from simulated death, not from the observed zone change.
+        count = int(cp.opponent_draw and all(c.card_id != str(cp.target) for c in after.opponent_board))
+        check("opponent.deck_size", after.opponent_deck_size - count, len(cp.post.zone(other, Zone.DECK)))
+        check("opponent.hand_size", len(cp.pre.zone(other, Zone.HAND)) + count, len(cp.post.zone(other, Zone.HAND)))
+        check("actor.hand_size", len(after.hand), len(cp.post.zone(me, Zone.HAND)))
+    if cp.power:
+        check("actor.power_ready", False, not cp.post.entities[cp.source].tag(T.EXHAUSTED))
     if cp.play:
         check("actor.hand_size", len(after.hand), len(cp.post.zone(me, Zone.HAND)))
         for zone in (Zone.DECK, Zone.HAND):

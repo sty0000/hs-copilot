@@ -84,6 +84,59 @@ def test_one_hp_divergence_is_not_masked_or_carried_forward():
     assert report["checkpoints"][1]["status"] == "MATCH"
 
 
+def opposing_hoarder(*, spell=False, extra=(), draw=None, attack=2, flags=None, source=7):
+    lines = opening() + entity(7, "CORE_EX1_096", 2, ATK=2, HEALTH=1, DEATHRATTLE=1, **(flags or {}))
+    lines += entity(9, "PRIVATE_ID", 2, zone="DECK")
+    if spell:
+        lines += entity(6, "CORE_CS1_130", kind="SPELL", zone="HAND", COST=1)
+        hit = [change(6, "ZONE", "GRAVEYARD"), change(2, "RESOURCES_USED", 2),
+               *block("POWER", 6, 7, change(7, "DAMAGE", 3))]
+    else:
+        lines += entity(6, "SOLDIER", ATK=attack, HEALTH=4)
+        hit = [change(7, "DAMAGE", attack), change(6, "DAMAGE", 2)]
+    trigger = block("TRIGGER", source, 0, *(draw if draw is not None else [change(9, "ZONE", "HAND")]))
+    return lines + block("PLAY" if spell else "ATTACK", 6, 7, *hit,
+                         *block("DEATHS", 1, 0, change(7, "ZONE", "GRAVEYARD"), *trigger, *extra))
+
+
+@pytest.mark.parametrize("spell", [True, False])
+def test_opposing_hoarder_draw_counts_only(spell):
+    lines = opposing_hoarder(spell=spell)
+    report = result(lines)
+    assert report["matched"] == 1
+    assert "PRIVATE_ID" not in json.dumps(report)
+    assert result([line.replace("PRIVATE_ID", "") for line in lines]) == report
+    assert result(lines[:-1] + [change(5, "DAMAGE", 2), lines[-1]])["divergence_count"] == 1
+
+
+@pytest.mark.parametrize("args", [
+    {"draw": []}, {"draw": [change(9, "ZONE", "GRAVEYARD")]}, {"source": 6},
+    {"extra": block("TRIGGER", 7, 0)}, {"flags": {"SILENCED": 1}},
+    {"extra": [change(7, "CONTROLLER", 1), change(7, "CONTROLLER", 2)]},
+    {"extra": [change(9, "ZONE", "DECK"), change(9, "ZONE", "HAND")]},
+])
+def test_unknown_or_repeated_hoarder_resolution_is_excluded(args):
+    assert result(opposing_hoarder(**args))["in_scope"] == 0
+
+
+def test_hoarder_without_keyword_cannot_bypass_draw_evidence():
+    lines = opening() + entity(6, "SOLDIER", ATK=2, HEALTH=4)
+    lines += entity(7, "CORE_EX1_096", 2, ATK=2, HEALTH=1)
+    lines += block("ATTACK", 6, 7, change(6, "DAMAGE", 2), change(7, "ZONE", "GRAVEYARD"))
+    assert result(lines)["skipped_count"] == 1
+
+
+def test_core_smite_requires_legal_target_and_graveyard():
+    lines = opening() + entity(6, "CORE_CS1_130", kind="SPELL", zone="HAND", COST=1)
+    lines += entity(7, "ELUSIVE", 2, ATK=2, HEALTH=4, ELUSIVE=1)
+    lines += block("PLAY", 6, 7, change(2, "RESOURCES_USED", 2), change(6, "ZONE", "GRAVEYARD"),
+                   change(7, "DAMAGE", 3))
+    assert result(lines)["skipped_count"] == 1
+    lines = opposing_hoarder(spell=True)
+    lines[lines.index(change(6, "ZONE", "GRAVEYARD"))] = change(6, "ZONE", "PLAY")
+    assert result(lines)["skipped_count"] == 1
+
+
 def test_deaths_and_chained_trigger_resolve_only_once_after_outer_end():
     lines = opening() + entity(6, "EX1_029", ATK=2, HEALTH=1, DEATHRATTLE=1)
     lines += entity(7, "WALL", 2, ATK=1, HEALTH=2, TAUNT=1)
