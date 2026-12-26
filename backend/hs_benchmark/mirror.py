@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from itertools import pairwise
 
 from app.game import Action, GameState
-from app.sandbox.arena import AgentDecision, StrategyAgent, predefined_decks, run_mirrored_tournament
+from app.sandbox.arena import (
+    AgentDecision, StrategyAgent, action_index, predefined_decks, run_mirrored_tournament,
+)
 
 Chooser = Callable[[str, GameState], Action | None]
 GameKey = tuple[str, int, str]  # deck, match seed, candidate seat
@@ -22,11 +24,9 @@ class _Candidate:
         action = self.choose(self.name, state)
         if action is None:
             action = Action("pass")
-        for index, legal in enumerate(legal_actions):
-            if (action.kind, action.card_id, action.target, action.attack) == (
-                legal.kind, legal.card_id, legal.target, legal.attack
-            ):
-                return AgentDecision(index)
+        index = action_index(state, action, legal_actions)
+        if index is not None:
+            return AgentDecision(index)
         raise ValueError(f"{self.name} chose an illegal sandbox action")
 
 

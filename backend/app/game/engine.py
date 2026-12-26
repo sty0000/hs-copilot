@@ -84,6 +84,8 @@ class Card:
     deathrattle_enemy_hero_damage: int = 0
     deathrattle_draw: int = 0
     coverage: CardCoverage = CardCoverage.EXACT
+    instance_id: str | None = None
+    position_known: bool = True
 
     def __post_init__(self) -> None:
         try:
@@ -142,6 +144,8 @@ class GameState:
 
     def copy(self) -> "GameState":
         def clone_cards(cards: list[Card]) -> list[Card]:
+            # This runs on every search edge. Copy mutable fields without the
+            # per-field reflection cost of dataclasses.replace in the hot loop.
             return [Card(
                 card_id=card.card_id, name=card.name, cost=card.cost, attack=card.attack,
                 health=card.health, tags=set(card.tags), effects=set(card.effects),
@@ -152,7 +156,7 @@ class GameState:
                 can_attack_face=card.can_attack_face,
                 deathrattle_enemy_hero_damage=card.deathrattle_enemy_hero_damage,
                 deathrattle_draw=card.deathrattle_draw,
-                coverage=card.coverage,
+                coverage=card.coverage, instance_id=card.instance_id, position_known=card.position_known,
             ) for card in cards]
 
         return replace(self, hand=clone_cards(self.hand), board=clone_cards(self.board),
@@ -163,6 +167,16 @@ class GameState:
                        own_drawn_cards=list(self.own_drawn_cards))
 
 
+@dataclass(frozen=True, slots=True)
+class ActionRef:
+    """A public card in the position immediately before this action."""
+    instance_id: str | None
+    controller: str
+    zone: str
+    position: int
+    position_known: bool = True
+
+
 @dataclass(slots=True)
 class Action:
     kind: str
@@ -170,6 +184,17 @@ class Action:
     target: str | None = None
     attack: int = 0
     description: str = ""
+    source_ref: ActionRef | None = None
+    target_ref: ActionRef | None = None
+
+    def public_dict(self) -> dict[str, Any]:
+        result = {"kind": self.kind, "description": self.description,
+                  "card_id": self.card_id, "target": self.target}
+        for key, ref in (("source_ref", self.source_ref), ("target_ref", self.target_ref)):
+            if ref is not None:
+                result[key] = {"instance_id": ref.instance_id, "controller": ref.controller,
+                               "zone": ref.zone, "position": ref.position if ref.position_known else None}
+        return result
 
 
 @dataclass(slots=True)
@@ -275,6 +300,11 @@ def card_from_payload(data: dict[str, Any]) -> Card:
     ``can_attack``; retain those conventions without duplicating coverage logic.
     """
     card = card_from_json(data)
+    if data.get("instance_id") is not None:
+        raw_id = data["instance_id"]
+        if type(raw_id) not in (int, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(raw_id)):
+            raise ValueError("invalid instance_id")
+        card.instance_id = str(raw_id)
     card.tags.update(str(tag) for tag in data.get("tags", []))
     if data.get("taunt"):
         card.tags.add("Taunt")
@@ -334,13 +364,6 @@ def _remove_one_value(items: list[str], value: str) -> None:
         items.remove(value)
     except ValueError:
         pass
-
-
-def _remove_one_card(cards: list[Card], card_id: str) -> None:
-    for index, card in enumerate(cards):
-        if card.card_id == card_id:
-            cards.pop(index)
-            return
 
 
 class StreamingStateAdapter:
@@ -468,12 +491,54 @@ class StreamingStateAdapter:
             self.state.deck_size = max(0, self._starting_size + self.instances.deck_delta("me"))
         self.state.opponent_deck_size = max(0, 30 + self.instances.deck_delta("opponent"))
 
+    def _order_visible(self, cards: list[Card]) -> None:
+        if not cards:
+            return
+        # A partial packet can temporarily give two entities the same slot.
+        # Keep their identities but never report the fallback order as observed.
+        positions = {card.instance_id: self._entity_tags.get(int(card.instance_id), {}).get(T.ZONE_POSITION)
+                     for card in cards if card.instance_id is not None}
+        confirmed = set(positions.values()) == set(range(1, len(cards) + 1))
+        for card in cards:
+            card.position_known = confirmed
+        if confirmed:
+            cards.sort(key=lambda card: positions[card.instance_id])
+
+    def _place_visible(self, eid: int, card_id: str | None, destination: list[Card] | None) -> Card | None:
+        card = self._visible_cards.get(eid)
+        if card is not None:
+            for cards in (self.state.hand, self.state.board, self.state.opponent_board):
+                if cards is not destination and any(item is card for item in cards):
+                    cards[:] = [item for item in cards if item is not card]
+                    self._order_visible(cards)
+        if destination is None or not card_id:
+            self._visible_cards.pop(eid, None)
+            return None
+        if card is None:
+            card = self._visible_cards[eid] = Card(card_id, card_id, instance_id=str(eid),
+                                                   coverage=CardCoverage.PARTIAL_PROXY)
+        if not any(item is card for item in destination):
+            destination.append(card)
+        card.name = card.card_id = card_id
+        self._order_visible(destination)
+        return card
+
     def _move_event(self, event: dict[str, Any], zone: str, source: str | None = None) -> None:
         owner = "me" if event.get("player", event.get("controller")) in {None, "me", "self", 1, "1"} else "opponent"
         cid = str(event.get("card_id") or event.get("cardId") or "")
         origin_hint = "generated" if event.get("generated") else event.get("origin")
         if origin_hint not in ("deck", "generated"):
             origin_hint = None
+        if event.get("entity_id") is None and source in {"HAND", "PLAY"} and cid:
+            copies = [replace(self._visible_cards[item.entity_id], instance_id=None)
+                      for item in self.instances.cards.values()
+                      if item.zone == source and item.controller == owner and item.card_id == cid
+                      and (origin_hint is None or item.origin == origin_hint)
+                      and item.entity_id in self._visible_cards]
+            if any(copy != copies[0] for copy in copies[1:]):
+                # Removing an arbitrary copy would invalidate later explicit actions.
+                self.parse_error = True
+                return
         eid = self.instances.event_id(event.get("entity_id"), owner, cid, source, origin_hint)
         origin = origin_hint or "deck"
         previous = self.instances.cards.get(eid)
@@ -481,6 +546,16 @@ class StreamingStateAdapter:
         # Never identify evidence by matching a missing ID against a hidden slot.
         raw_id = event.get("entity_id")
         explicit = eid > 0 and (type(raw_id) is int or (isinstance(raw_id, str) and raw_id.isdecimal()))
+        if (raw_id is None and previous is None and owner == "me" and source == "HAND"
+                and origin_hint is None and cid):
+            # Some legacy offline fixtures initialize the hand directly. Only
+            # untracked, interchangeable cards may be consumed by definition.
+            legacy = [c for c in self.state.hand if c.card_id == cid]
+            if legacy:
+                if any(c.instance_id is not None or c != legacy[0] for c in legacy):
+                    self.parse_error = True
+                    return
+                self.state.hand.remove(legacy[0])
         if explicit:
             if (origin_hint == "generated" or event.get("creator") or event.get("copied_from_entity_id")
                     or event.get("transformed") or event.get("origin") not in (None, "deck")
@@ -503,25 +578,33 @@ class StreamingStateAdapter:
                         and str(event.get("card_type", "")).upper() != "HERO_POWER")
             self._record_play(item.card_id or "", owner == "me", item.origin == "deck",
                               evidence_id=eid if eligible else None)
-        if owner != "me":
-            card = self._visible_cards.pop(eid, None)
-            if card is not None:
-                self.state.hand[:] = [c for c in self.state.hand if c is not card]
-            return
-        if zone == "HAND" and not was_in_hand and item.card_id:
-            if source == "DECK" and item.origin == "deck":
+        previous_card = self._visible_cards.get(eid)
+        kind = str(event.get("card_type", previous_card.card_type if previous_card else "")).upper()
+        destination = None
+        if owner == "me" and zone == "HAND" and item.card_id:
+            destination = self.state.hand
+            if not was_in_hand and source == "DECK" and item.origin == "deck":
                 self.state.own_drawn_cards.append(item.card_id)
-            card = Card(item.card_id, item.card_id, coverage=CardCoverage.PARTIAL_PROXY)
-            self._visible_cards[eid] = card
-            self.state.hand.append(card)
-        elif zone != "HAND":
-            card = self._visible_cards.pop(eid, None)
-            if card is not None:
-                self.state.hand[:] = [c for c in self.state.hand if c is not card]
-            elif item.card_id and event.get("entity_id") is None:
-                _remove_one_card(self.state.hand, item.card_id)
-            if zone == "DECK" and was_in_hand and item.origin == "deck":
-                _remove_one_value(self.state.own_drawn_cards, item.card_id or "")
+        elif zone == "PLAY" and kind == "MINION" and item.card_id and event.get("zone", "PLAY") == "PLAY":
+            destination = self.state.board if owner == "me" else self.state.opponent_board
+        # Arrival order does not establish a position, even in compact logs.
+        tags = self._entity_tags.setdefault(eid, {})
+        position = event.get("zone_position", event.get("position"))
+        if str(position).isdecimal() and 0 < int(position) <= 10:
+            tags[T.ZONE_POSITION] = int(position)
+        else:
+            tags.pop(T.ZONE_POSITION, None)
+        card = self._place_visible(eid, item.card_id, destination)
+        if card is not None:
+            card.card_type = kind
+            card.is_spell = kind == "SPELL"
+            for key in ("cost", "attack", "health"):
+                if key in event:
+                    setattr(card, key, int(event[key]))
+            if "exhausted" in event:
+                card.can_attack = event["exhausted"] in (False, "0", "false")
+        if owner == "me" and zone == "DECK" and was_in_hand and item.origin == "deck":
+            _remove_one_value(self.state.own_drawn_cards, item.card_id or "")
 
     def _apply_event(self, event: dict[str, Any]) -> bool:
         kind = str(event.get("type", event.get("event", ""))).upper()
@@ -682,6 +765,8 @@ class StreamingStateAdapter:
     def _update_tag(self, eid: int, tag: T, value: int) -> None:
         tags = self._entity_tags.setdefault(eid, {})
         previous_zone = tags.get(T.ZONE)
+        if tag in (T.ZONE, T.CONTROLLER) and tags.get(tag) and tags[tag] != value:
+            tags.pop(T.ZONE_POSITION, None)
         if tag == T.ZONE and previous_zone != value and value in (Zone.HAND, Zone.DECK, Zone.SECRET):
             # This can precede perspective binding. Moving to PLAY alone does
             # not establish that the cached identity was publicly revealed.
@@ -690,6 +775,10 @@ class StreamingStateAdapter:
             self._deck_draws.add(eid)
         if tag == T.CONTROLLER and tags.get(tag) and tags[tag] != value:
             self._non_original.add(eid)
+            if eid in self._concealed_ids or previous_zone in (Zone.HAND, Zone.DECK, Zone.SECRET):
+                # Control alone cannot reveal an identity from a private packet.
+                self._entity_cards.pop(eid, None)
+                self._concealed_ids.add(eid)
         if value and tag in (T.CREATOR, T.COPIED_FROM_ENTITY_ID, T.TRANSFORMED_FROM_CARD,
                              T.PENDING_TRANSFORM_TO_CARD, T.TRANSFORM, T.TIMES_BEEN_TRANSFORMED,
                              T.REAL_TIME_TRANSFORM):
@@ -784,19 +873,9 @@ class StreamingStateAdapter:
                 else:
                     self.state.opponent_health, self.state.opponent_armor = hp, tags.get(T.ARMOR, 0)
 
-        card = self._visible_cards.get(eid)
-        if card is not None and (destination is None or not any(item is card for item in destination)):
-            for cards in (self.state.hand, self.state.board, self.state.opponent_board):
-                if cards is not destination:
-                    cards[:] = [item for item in cards if item is not card]
-        if destination is None:
-            self._visible_cards.pop(eid, None)
-            return
+        card = self._place_visible(eid, card_id, destination)
         if card is None:
-            card = self._visible_cards[eid] = Card(card_id, card_id, coverage=CardCoverage.PARTIAL_PROXY)
-        if not any(item is card for item in destination):
-            destination.append(card)
-        card.name = card.card_id = card_id
+            return
         card.card_type = getattr(kind, "name", "")
         card.is_spell = kind == CardType.SPELL
         card.cost = tags.get(T.COST, 0)
@@ -1012,12 +1091,19 @@ def _armed(state: GameState) -> bool:
             and state.hero_weapon_attack > 0 and state.hero_weapon_durability > 0)
 
 
-def _damage_targets(state: GameState, *, minion_only: bool = False) -> Iterable[Card]:
-    yield from state.opponent_board
+_Choice = tuple[Card, ActionRef, str]
+
+
+def _can_damage_ally(card: Card, minion_only: bool) -> bool:
+    return minion_only or bool(card.deathrattle_enemy_hero_damage or card.deathrattle_draw)
+
+
+def _damage_targets(enemies: list[_Choice], allies: list[_Choice], *, minion_only: bool = False) -> Iterable[_Choice]:
+    yield from enemies
     # Preserve the existing face-spell/power action space except for friendly deathrattles.
-    for card in state.board:
-        if minion_only or card.deathrattle_enemy_hero_damage or card.deathrattle_draw:
-            yield card
+    for choice in allies:
+        if _can_damage_ally(choice[0], minion_only):
+            yield choice
 
 
 def _board_full_for(state: GameState, card: Card) -> bool:
@@ -1026,89 +1112,161 @@ def _board_full_for(state: GameState, card: Card) -> bool:
 
 
 def legal_actions(state: GameState) -> list[Action]:
+    from collections import Counter
+
     actions = [Action("pass", description="结束回合")]
-    taunts = [card for card in state.opponent_board if card.taunt]
-    for card in state.hand:
+    visible = [*state.hand, *state.board, *state.opponent_board]
+    identities = Counter(c.instance_id for c in visible if c.instance_id is not None)
+    names = Counter(c.name for c in visible)
+
+    def choices(cards: list[Card], side: str, zone: str, label: str) -> list[_Choice]:
+        result = []
+        local_names = Counter(c.name for c in cards)
+        for index, card in enumerate(cards, 1):
+            if card.instance_id is not None and identities[card.instance_id] != 1:
+                continue
+            if not card.position_known and local_names[card.name] > 1:
+                continue
+            ref = ActionRef(card.instance_id, side, zone, index, card.position_known)
+            name = card.name
+            if names[name] > 1:
+                position = f"第{index}张" if card.position_known else ""
+                name = f"{name}（{label}{position}）"
+            result.append((card, ref, name))
+        return result
+
+    allies = choices(state.board, "me", "PLAY", "我方")
+    enemies = choices(state.opponent_board, "opponent", "PLAY", "对方")
+    # Unaddressable taunts still block other attacks.
+    taunted = any(c.taunt for c in state.opponent_board)
+    defenders = [choice for choice in enemies if choice[0].taunt] if taunted else enemies
+    for card, source, name in choices(state.hand, "me", "HAND", "手牌"):
         if card.cost > state.mana or _board_full_for(state, card):
             continue
-        if "direct_damage" in card.effects:
+        play = Action("play", card.card_id, description=f"使用 {name}", source_ref=source)
+        if "aoe" in card.effects:
+            play.target = "enemy_board"
+            actions.append(play)
+            continue
+        if "single_removal" in card.effects:
+            targets = enemies
+        elif "direct_damage" in card.effects:
             minion_only = "minion_only" in card.effects
             if not minion_only:
-                actions.append(Action("play", card.card_id, "enemy_hero", description=f"使用 {card.name} → 敌方英雄"))
-            actions.extend(Action("play", card.card_id, target.card_id, description=f"使用 {card.name} → {target.name}")
-                           for target in _damage_targets(state, minion_only=minion_only))
-        elif "single_removal" in card.effects or "aoe" in card.effects:
-            actions.append(Action("play", card.card_id, "enemy_board", description=f"使用 {card.name}"))
+                actions.append(replace(play, target="enemy_hero", description=f"使用 {name} → 敌方英雄"))
+            targets = _damage_targets(enemies, allies, minion_only=minion_only)
         elif "buff" in card.effects:
-            for target in state.board:
-                actions.append(Action("play", card.card_id, target.card_id, description=f"使用 {card.name} → {target.name}"))
+            targets = allies
         else:
-            actions.append(Action("play", card.card_id, description=f"使用 {card.name}"))
-    if (
-        state.hero_power_available
-        and state.hero_power_damage > 0
-        and state.mana >= state.hero_power_cost
-    ):
-        actions.append(Action("hero_power", target="enemy_hero", attack=state.hero_power_damage, description="使用英雄技能 → 敌方英雄"))
-        actions.extend(
-            Action("hero_power", target=target.card_id, attack=state.hero_power_damage, description=f"使用英雄技能 → {target.name}")
-            for target in _damage_targets(state)
-        )
+            actions.append(play)
+            continue
+        for target, ref, label in targets:
+            actions.append(Action("play", card.card_id, target.card_id, description=f"使用 {name} → {label}",
+                                  source_ref=source, target_ref=ref))
+    if state.hero_power_available and state.hero_power_damage > 0 and state.mana >= state.hero_power_cost:
+        actions.append(Action("hero_power", target="enemy_hero", attack=state.hero_power_damage,
+                              description="使用英雄技能 → 敌方英雄"))
+        for target, ref, label in _damage_targets(enemies, allies):
+            actions.append(Action("hero_power", target=target.card_id, attack=state.hero_power_damage,
+                                  description=f"使用英雄技能 → {label}", target_ref=ref))
     if _armed(state):
-        for target in taunts or [*state.opponent_board, None]:
-            actions.append(Action("hero_attack", target=target.card_id if target else "enemy_hero",
-                                  attack=state.hero_weapon_attack, description=f"英雄攻击 → {target.name if target else '敌方英雄'}"))
-    for card in state.board:
+        for target, ref, label in defenders:
+            actions.append(Action("hero_attack", target=target.card_id, attack=state.hero_weapon_attack,
+                                  description=f"英雄攻击 → {label}", target_ref=ref))
+        if not taunted:
+            actions.append(Action("hero_attack", target="enemy_hero", attack=state.hero_weapon_attack,
+                                  description="英雄攻击 → 敌方英雄"))
+    for card, source, name in allies:
         if card.attack > 0 and card.can_attack and card.attacks_remaining > 0:
-            targets = taunts or state.opponent_board
-            if card.can_attack_face and not taunts:
-                targets = [*targets, None]
-            for target in targets:
-                target_id = target.card_id if target else "enemy_hero"
-                actions.append(Action("attack", card.card_id, target_id, card.attack,
-                                      f"{card.name} 攻击 {target.name if target else '英雄'}"))
+            for target, ref, label in defenders:
+                actions.append(Action("attack", card.card_id, target.card_id, card.attack,
+                                      f"{name} 攻击 {label}", source, ref))
+            if card.can_attack_face and not taunted:
+                actions.append(Action("attack", card.card_id, "enemy_hero", card.attack,
+                                      f"{name} 攻击 英雄", source))
     return actions
 
 
-def _action_key(action: Action) -> tuple[str, str | None, str | None]:
-    return action.kind, action.card_id, action.target
+def _action_key(action: Action) -> tuple[Any, ...]:
+    return action.kind, action.card_id, action.target, action.source_ref, action.target_ref
+
+
+def _equivalent(cards: Iterable[Card], card_id: str) -> bool:
+    """Legacy IDs may collapse copies only when every gameplay field agrees."""
+    copies = (c for c in cards if c.card_id == card_id)
+    first = next(copies, None)
+    return first is not None and all(replace(c, instance_id=first.instance_id) == first for c in copies)
+
+
+def resolve_action(state: GameState, action: Action) -> Action | None:
+    """Bind a caller's action to this exact step, ignoring only display and attack previews."""
+    if not isinstance(action, Action):
+        return None
+    for ref in (action.source_ref, action.target_ref):
+        if ref is not None and (not isinstance(ref, ActionRef) or type(ref.position) is not int
+                                or type(ref.position_known) is not bool):
+            return None
+    if action.source_ref is None and action.card_id is not None:
+        cards = state.hand if action.kind == "play" else state.board
+        if not _equivalent(cards, action.card_id):
+            return None
+    matches = []
+    for candidate in legal_actions(state):
+        if candidate.kind != action.kind or candidate.card_id != action.card_id:
+            continue
+        if action.source_ref is not None and action.source_ref != candidate.source_ref:
+            continue
+        if action.target_ref is not None and action.target_ref != candidate.target_ref:
+            continue
+        if candidate.target != action.target:
+            # Legacy all-enemy spells may omit the target or name the enemy hero.
+            if not (candidate.kind == "play" and candidate.target == "enemy_board"
+                    and candidate.target_ref is None and action.target in (None, "enemy_hero")):
+                continue
+        matches.append(candidate)
+    if not matches:
+        return None
+    choice = matches[0]
+    if action.target_ref is None:
+        ref = choice.target_ref
+        if ref is None:
+            if any(a.target_ref is not None for a in matches):
+                return None
+        else:
+            if any(a.target_ref is None for a in matches):
+                return None
+            # Check both raw boards. A matching copy with uncertain position or a
+            # conflicting ID cannot silently redirect a legacy spell to the other side.
+            effects = state.hand[choice.source_ref.position - 1].effects if choice.kind == "play" else set()
+            if choice.kind == "hero_power" or "direct_damage" in effects:
+                if (any(c.card_id == choice.target for c in state.opponent_board)
+                        and any(c.card_id == choice.target and _can_damage_ally(c, "minion_only" in effects)
+                                for c in state.board)):
+                    return None
+            board = state.board if ref.controller == "me" else state.opponent_board
+            if not _equivalent(board, choice.target):
+                return None
+    return choice
 
 
 def _is_legal_action(state: GameState, action: Action) -> bool:
-    if action.kind == "pass":
-        return action.card_id is None and action.target is None
-    if action.kind == "play" and action.card_id is not None:
-        card = next((candidate for candidate in state.hand if candidate.card_id == action.card_id), None)
-        if card is None or card.cost > state.mana or _board_full_for(state, card):
-            return False
-        if "single_removal" in card.effects:
-            valid_targets = {enemy.card_id for enemy in state.opponent_board}
-            return action.target in valid_targets or action.target == "enemy_board"
-        if "aoe" in card.effects:
-            # Some legacy callers represent an all-enemy spell as face-targeted
-            # even though the resolver applies its effect globally.
-            return action.target in {None, "enemy_board", "enemy_hero"}
-    return _action_key(action) in {_action_key(candidate) for candidate in legal_actions(state)}
+    return resolve_action(state, action) is not None
 
 
 def apply_action(state: GameState, action: Action) -> GameState:
-    if not isinstance(action, Action) or not _is_legal_action(state, action):
-        return state.copy()
+    legal = resolve_action(state, action)
+    return _apply_resolved(state, legal) if legal is not None else state.copy()
+
+
+def _apply_resolved(state: GameState, action: Action) -> GameState:
+    """Only for actions generated from this state. Positions index the pre-action lists."""
     next_state = state.copy()
-    if action.kind == "play" and action.card_id:
-        card = next((candidate for candidate in next_state.hand if candidate.card_id == action.card_id), None)
-        if card is None or card.cost > next_state.mana or _board_full_for(next_state, card):
-            return next_state
-        # Replay can receive arbitrary actions, including ones absent from legal_actions().
-        damage_target = None
-        if "direct_damage" in card.effects and "aoe" not in card.effects:
-            minion_only = "minion_only" in card.effects
-            if action.target != "enemy_hero":
-                targets = _damage_targets(next_state, minion_only=minion_only)
-                damage_target = next((t for t in targets if t.card_id == action.target), None)
-            if minion_only and damage_target is None:
-                return next_state
-        next_state.hand.remove(card)
+    target = None
+    if action.target_ref is not None:
+        board = next_state.board if action.target_ref.controller == "me" else next_state.opponent_board
+        target = board[action.target_ref.position - 1]
+    if action.kind == "play":
+        card = next_state.hand.pop(action.source_ref.position - 1)
         next_state.mana -= card.cost
         is_spell = card.is_spell or card.card_type == "SPELL" or (
             not card.card_type and bool(card.effects & {"direct_damage", "aoe", "draw", "heal", "single_removal", "buff"})
@@ -1122,16 +1280,14 @@ def apply_action(state: GameState, action: Action) -> GameState:
                     _deal_minion_damage(ally, damage, "Poisonous" in card.tags)
             if "aoe_enemies" in card.effects:
                 _deal_hero_damage(next_state, damage)
-        elif "single_removal" in card.effects and action.target:
-            next_state.opponent_board = [enemy for enemy in next_state.opponent_board if enemy.card_id != action.target]
+        elif "single_removal" in card.effects:
+            next_state.opponent_board.pop(action.target_ref.position - 1)
         elif "direct_damage" in card.effects:
             damage = max(card.damage, card.attack, 1) + _spell_damage_bonus(next_state)
-            if action.target == "enemy_hero":
+            if target is None:
                 damage = _deal_hero_damage(next_state, damage)
-            elif damage_target is not None:
-                damage = _deal_minion_damage(damage_target, damage, "Poisonous" in card.tags)
             else:
-                damage = 0
+                damage = _deal_minion_damage(target, damage, "Poisonous" in card.tags)
             if "Lifesteal" in card.tags:
                 next_state.hero_health = min(30, next_state.hero_health + damage)
         elif "draw" in card.effects:
@@ -1143,10 +1299,8 @@ def apply_action(state: GameState, action: Action) -> GameState:
         elif "heal" in card.effects:
             next_state.hero_health = min(30, next_state.hero_health + max(1, card.damage or card.health or 2))
         elif "buff" in card.effects:
-            target = next((minion for minion in next_state.board if minion.card_id == action.target), None)
-            if target:
-                target.attack += card.buff_attack or card.attack
-                target.health += card.buff_health or card.health
+            target.attack += card.buff_attack or card.attack
+            target.health += card.buff_health or card.health
         elif is_spell:
             pass
         else:
@@ -1160,69 +1314,47 @@ def apply_action(state: GameState, action: Action) -> GameState:
             _trigger_wild_pyromancer(next_state)
             return next_state
     elif action.kind == "hero_power":
-        if (not next_state.hero_power_available or next_state.mana < next_state.hero_power_cost
-                or action.target is None):
-            return next_state
         next_state.mana -= next_state.hero_power_cost
         next_state.hero_power_available = False
-        if action.target == "enemy_hero":
+        if target is None:
             _deal_hero_damage(next_state, next_state.hero_power_damage)
         else:
-            target = next((t for t in _damage_targets(next_state) if t.card_id == action.target), None)
-            if target:
-                _deal_minion_damage(target, next_state.hero_power_damage)
+            _deal_minion_damage(target, next_state.hero_power_damage)
     elif action.kind == "hero_attack":
-        if not _armed(next_state):
-            return next_state
-        defender = next((c for c in next_state.opponent_board if c.card_id == action.target), None)
-        if any(c.taunt for c in next_state.opponent_board) and not (defender and defender.taunt):
-            return next_state
-        if action.target == "enemy_hero":
+        if target is None:
             _deal_hero_damage(next_state, next_state.hero_weapon_attack)
-        elif defender:
-            _deal_minion_damage(defender, next_state.hero_weapon_attack)
-            _deal_hero_damage(next_state, defender.attack, friendly=True)
         else:
-            return next_state
+            _deal_minion_damage(target, next_state.hero_weapon_attack)
+            _deal_hero_damage(next_state, target.attack, friendly=True)
         next_state.hero_weapon_durability -= 1
         if not next_state.hero_weapon_durability:
             next_state.hero_weapon_attack = 0
         next_state.hero_attacks_remaining -= 1
         next_state.hero_can_attack = next_state.hero_attacks_remaining > 0
     elif action.kind == "attack":
-        attacker = next((card for card in next_state.board if card.card_id == action.card_id), None)
-        taunts = [card for card in next_state.opponent_board if card.taunt]
-        if not attacker or attacker.attack <= 0 or not attacker.can_attack or attacker.attacks_remaining <= 0:
-            return next_state
-        if action.target == "enemy_hero":
-            if taunts or not attacker.can_attack_face:
-                return next_state
-            attacker.attacks_remaining -= 1
-            attacker.can_attack = attacker.attacks_remaining > 0
-            attacker.can_attack_face = attacker.attacks_remaining > 0
+        attacker = next_state.board[action.source_ref.position - 1]
+        attacker.attacks_remaining -= 1
+        attacker.can_attack = attacker.attacks_remaining > 0
+        attacker.can_attack_face = attacker.can_attack_face and attacker.can_attack
+        if target is None:
             dealt = _deal_hero_damage(next_state, attacker.attack)
-            if "Lifesteal" in attacker.tags:
-                next_state.hero_health = min(30, next_state.hero_health + dealt)
         else:
-            defender = next((card for card in next_state.opponent_board if card.card_id == action.target), None)
-            if defender is None or (taunts and not defender.taunt):
-                return next_state
-            attacker.attacks_remaining -= 1
-            attacker.can_attack = attacker.attacks_remaining > 0
-            attacker.can_attack_face = attacker.can_attack_face and attacker.can_attack
-            dealt = _deal_minion_damage(defender, attacker.attack, "Poisonous" in attacker.tags)
-            _deal_minion_damage(attacker, defender.attack, "Poisonous" in defender.tags)
-            if "Lifesteal" in attacker.tags:
-                next_state.hero_health = min(30, next_state.hero_health + dealt)
+            dealt = _deal_minion_damage(target, attacker.attack, "Poisonous" in attacker.tags)
+            _deal_minion_damage(attacker, target.attack, "Poisonous" in target.tags)
+        if "Lifesteal" in attacker.tags:
+            next_state.hero_health = min(30, next_state.hero_health + dealt)
     _remove_dead_minions(next_state)
     return next_state
 
 
 def _state_signature(state: GameState) -> tuple[Any, ...]:
     def cards(items: list[Card]) -> tuple[tuple[Any, ...], ...]:
-        return tuple(sorted(
+        values = tuple(
             (
                 card.card_id,
+                card.instance_id,
+                card.position_known,
+                card.name,
                 card.cost,
                 card.attack,
                 card.health,
@@ -1243,7 +1375,12 @@ def _state_signature(state: GameState) -> tuple[Any, ...]:
                 card.coverage.value,
             )
             for card in items
-        ))
+        )
+        # Old puzzles without duplicate definitions or IDs can still share
+        # equivalent search nodes. Otherwise position is part of the action.
+        if any(c.instance_id is not None for c in items) or len({c.card_id for c in items}) != len(items):
+            return values
+        return tuple(sorted(values))
 
     return (
         state.turn,
@@ -1267,7 +1404,7 @@ def _state_signature(state: GameState) -> tuple[Any, ...]:
 
 
 def state_signature(state: GameState) -> tuple[Any, ...]:
-    """公开的、置换无关的残局搜索状态签名。"""
+    """保留已知实例、同名牌与牌库顺序的残局搜索状态签名。"""
     return _state_signature(state)
 
 
@@ -1318,7 +1455,7 @@ def _advance_action(state: GameState, action: Action) -> GameState | None:
     """Resolve a generated legal action. Pass ends the line without advancing the turn."""
     if action.kind == "pass":
         return state
-    updated = apply_action(state, action)
+    updated = _apply_resolved(state, action)
     return updated if updated != state else None
 
 
@@ -1331,9 +1468,7 @@ def replay_turn(state: GameState, actions: Iterable[Action]) -> GameState | None
             return None
         if not can_act(current) or not isinstance(action, Action):
             return None
-        # External callers may omit the display name and attack preview.
-        key = _action_key(action)
-        legal = next((a for a in legal_actions(current) if _action_key(a) == key), None)
+        legal = resolve_action(current, action)
         if legal is None:
             return None
         updated = _advance_action(current, legal)
@@ -1419,7 +1554,7 @@ def _lethal_first(
         return 0, []
     best_damage = 0
     best_actions: list[Action] = []
-    visited: set[tuple[int, tuple[str, ...], tuple[str, ...]]] = set()
+    visited: set[tuple[Any, ...]] = set()
     nodes = 0
 
     def visit(current: GameState, actions: list[Action]) -> None:
@@ -1436,20 +1571,19 @@ def _lethal_first(
             best_damage, best_actions = damage, actions
         if not can_act(current):
             return
-        hand_key = tuple(sorted(card.card_id for card in current.hand))
-        board_key = tuple(sorted(f"{card.card_id}:{card.health}:{card.can_attack}:{','.join(sorted(card.tags))}" for card in current.board))
-        enemy_key = tuple(sorted(f"{card.card_id}:{card.health}:{','.join(sorted(card.tags))}" for card in current.opponent_board))
-        key = (current.mana, hand_key, board_key, enemy_key, current.opponent_health,
-               current.opponent_armor, current.hero_weapon_durability, current.hero_attacks_remaining)
+        key = _state_signature(current)
         if key in visited:
             return
         visited.add(key)
         options = [action for action in legal_actions(current) if action.kind != "pass"]
-        options.sort(key=lambda action: (
-            0 if action.kind == "attack" and action.target == "enemy_hero" else
-            0 if action.kind == "play" and next(("direct_damage" in c.effects or "Charge" in c.tags for c in current.hand if c.card_id == action.card_id), False) else 1,
-            -action.attack,
-        ))
+        def priority(action: Action) -> tuple[bool, int]:
+            direct = action.kind == "attack" and action.target == "enemy_hero"
+            if action.kind == "play" and action.source_ref is not None:
+                source = current.hand[action.source_ref.position - 1]
+                direct = "direct_damage" in source.effects or "Charge" in source.tags
+            return not direct, -action.attack
+
+        options.sort(key=priority)
         for action in options:
             updated = _advance_action(current, action)
             if updated is None:
@@ -1500,11 +1634,11 @@ def plan_routes(
         if lethal_state is not None:
             candidates.insert(0, (lethal_state, lethal_actions))
     routes: list[Route] = []
-    seen: set[tuple[str, ...]] = set()
+    seen: set[tuple[Any, ...]] = set()
     for final, actions in candidates:
         if not actions:
             continue
-        signature = tuple(action.description for action in actions)
+        signature = tuple(_action_key(action) for action in actions)
         if signature in seen:
             continue
         seen.add(signature)

@@ -1,18 +1,50 @@
 from __future__ import annotations
 
 import json
+import random
 
 import pytest
 
-from app.game import Card, GameState, legal_actions
+from app.game import Action, Card, GameState, legal_actions
 from app.game.risk_eval import phi
 from app.sandbox.arena import (
     CVaRAgent,
     GatedLLMAgent,
     StrategyAgent,
+    _legal_index,
+    _opening_state,
+    predefined_decks,
     run_mirrored_tournament,
 )
 from app.sandbox.match import run_match
+
+
+def test_mirror_openings_preserve_definitions_without_seed_or_draw_position():
+    deck_name = "快攻"
+    expected = [card.card_id for card in predefined_decks()[deck_name]]
+    by_seat = []
+    for second in (False, True):
+        mappings = []
+        for seed in (371413, 946367):
+            order = expected.copy()
+            random.Random(f"{seed}:{deck_name}").shuffle(order)
+            state = _opening_state(deck_name, seed, second_player=second)
+            cards = state.hand + state.deck
+            assert [card.card_id for card in cards] == order
+            assert all(card.instance_id and str(seed) not in card.instance_id for card in cards)
+            mappings.append({card.card_id: card.instance_id for card in cards})
+        assert mappings[0] == mappings[1]
+        by_seat.append(set(mappings[0].values()))
+    assert by_seat[0].isdisjoint(by_seat[1])
+
+
+def test_strategy_and_route_choose_second_hand_copy():
+    state = GameState(hand=[Card("x", "x", attack=1, health=1), Card("x", "x", attack=5, health=2)])
+    actions = legal_actions(state)
+    second = [i for i, action in enumerate(actions) if action.kind == "play"][1]
+    assert StrategyAgent("节奏").select_action(state, actions).action_index == second
+    assert _legal_index(state, actions[second], actions) == second
+    assert actions[_legal_index(state, Action("play", "x"), actions)].kind == "pass"
 
 
 def test_mini_hs_refreshes_old_minion_but_preserves_summoning_sickness():

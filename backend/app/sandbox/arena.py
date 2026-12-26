@@ -5,11 +5,12 @@ import json
 import math
 import random
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
 
 from app.game import Action, Card, GameState, Route, legal_actions, plan_routes
+from app.game.engine import resolve_action
 from app.game.risk_eval import LinearValue
 from app.game.scenario_eval import _builtin_value_model, _default_value_model, evaluate_routes_with_cvar
 from app.llm.gating import gate_and_rerank
@@ -77,47 +78,27 @@ _DECK_TEMPLATES: dict[str, tuple[Card, ...]] = {
 }
 
 
-def _copy_card(card: Card, card_id: str | None = None) -> Card:
-    return Card(
-        card_id=card.card_id if card_id is None else card_id,
-        name=card.name,
-        cost=card.cost,
-        attack=card.attack,
-        health=card.health,
-        tags=set(card.tags),
-        effects=set(card.effects),
-        card_class=card.card_class,
-        damage=card.damage,
-        spell_damage=card.spell_damage,
-        can_attack=card.can_attack,
-        attacks_remaining=card.attacks_remaining,
-        card_type=card.card_type,
-        buff_attack=card.buff_attack,
-        buff_health=card.buff_health,
-        is_spell=card.is_spell,
-        can_attack_face=card.can_attack_face,
-    )
-
-
 def predefined_decks() -> dict[str, list[Card]]:
     """Return fresh instances of four deterministic 20-card Mini-HS decks."""
     return {
-        name: [_copy_card(card) for card in cards]
+        name: [replace(card, tags=set(card.tags), effects=set(card.effects)) for card in cards]
         for name, cards in _DECK_TEMPLATES.items()
     }
 
 
-def _legal_index(route_action: Action | None, legal: Sequence[Action]) -> int:
-    if not legal:
-        return 0
-    if route_action is None:
-        return next((i for i, action in enumerate(legal) if action.kind == "pass"), 0)
-    for index, action in enumerate(legal):
-        if (
-            action.kind == route_action.kind
-            and action.card_id == route_action.card_id
-            and action.target == route_action.target
-        ):
+def action_index(state: GameState, choice: Action, legal: Sequence[Action]) -> int | None:
+    """Use the engine's legacy ambiguity checks before mapping a choice to its index."""
+    bound = resolve_action(state, choice)
+    if bound is None or bound.attack != choice.attack:
+        return None
+    return next((i for i, action in enumerate(legal)
+                 if action == replace(bound, description=action.description)), None)
+
+
+def _legal_index(state: GameState, route_action: Action | None, legal: Sequence[Action]) -> int:
+    if route_action is not None:
+        index = action_index(state, route_action, legal)
+        if index is not None:
             return index
     return next((i for i, action in enumerate(legal) if action.kind == "pass"), 0)
 
@@ -176,7 +157,7 @@ class CVaRAgent:
         best_index = max(anchors, key=lambda index: (anchors[index].j_risk, -index))
         route = routes[best_index]
         action = route.actions[0] if route.actions else None
-        index = _legal_index(action, legal_actions)
+        index = _legal_index(state, action, legal_actions)
         return AgentDecision(
             index,
             (time.perf_counter() - started) * 1000,
@@ -296,7 +277,7 @@ class GatedLLMAgent:
             )
         chosen_route = routes[chosen] if isinstance(chosen, int) and 0 <= chosen < len(routes) else routes[0]
         route_action = chosen_route.actions[0] if chosen_route.actions else None
-        action_index = _legal_index(route_action, legal_actions)
+        action_index = _legal_index(state, route_action, legal_actions)
         usage = result.get("token_usage") or {}
         return AgentDecision(
             action_index,
@@ -311,19 +292,20 @@ class GatedLLMAgent:
 def _opening_state(deck_name: str, match_seed: int, *, second_player: bool) -> GameState:
     rng = random.Random(f"{match_seed}:{deck_name}")
     deck = predefined_decks()[deck_name]
-    rng.shuffle(deck)
-    opening = [_copy_card(card) for card in deck[:3]]
-    remaining = [
-        _copy_card(card, f"{deck_name}-{match_seed}-{index}-{card.card_id}")
-        for index, card in enumerate(deck[3:], start=3)
-    ]
+    # Identify copies independently of the private shuffle and of the other seat.
     side = "B" if second_player else "A"
+    copies: dict[str, int] = {}
+    for card in deck:
+        copies[card.card_id] = copies.get(card.card_id, 0) + 1
+        card.instance_id = f"{side}:{card.card_id}:{copies[card.card_id]}"
+    rng.shuffle(deck)
+    opening, remaining = deck[:3], deck[3:]
     return GameState(
         turn=1,
         mana=1,
         hero_health=30,
         opponent_health=30,
-        hand=[_copy_card(card, f"{deck_name}-{match_seed}-{side}-hand-{i}-{card.card_id}") for i, card in enumerate(opening)],
+        hand=opening,
         deck=remaining,
         deck_size=len(remaining),
         hero_power_damage=1,

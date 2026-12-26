@@ -1,7 +1,38 @@
+from dataclasses import replace
+
 import pytest
 
-from app.game import Action, legal_actions
+from app.game import Action, Card, GameState, legal_actions
+from app.game.engine import ActionRef
 from hs_benchmark import mirror
+
+
+def test_mirror_rejects_wrong_seat_and_stale_reference_even_for_unique_play():
+    source = ActionRef("A:x:1", "me", "HAND", 1)
+    state = GameState(hand=[Card("x", "x", instance_id="A:x:1")])
+    play = Action("play", "x", source_ref=source)
+    legal = [Action("pass"), play]
+    for stale in (replace(source, instance_id="B:x:1"), replace(source, position=2)):
+        candidate = mirror._Candidate("beam", lambda *_: replace(play, source_ref=stale))
+        with pytest.raises(ValueError, match="illegal sandbox action"):
+            candidate.select_action(state, legal)
+    legacy = mirror._Candidate("beam", lambda *_: Action("play", "x"))
+    assert legacy.select_action(state, legal).action_index == 1
+
+
+def test_mirror_selects_exact_copy_and_target_or_rejects_ambiguity():
+    state = GameState(
+        hand=[Card("bolt", "bolt", damage=n, effects={"direct_damage"}) for n in (1, 2)],
+        opponent_board=[Card("x", "x", health=n) for n in (1, 2)],
+    )
+    legal = legal_actions(state)
+    matches = [i for i, action in enumerate(legal) if action.target == "x"]
+    assert len(matches) == 4
+    chosen = mirror._Candidate("beam", lambda *_: legal[matches[-1]])
+    assert chosen.select_action(state, legal).action_index == matches[-1]
+    ambiguous = mirror._Candidate("beam", lambda *_: Action("play", "bolt", "x"))
+    with pytest.raises(ValueError, match="illegal sandbox action"):
+        ambiguous.select_action(state, legal)
 
 
 def test_same_policy_same_results_in_real_arena():

@@ -75,13 +75,15 @@ def test_game_over_during_search_stops_both_solvers_and_beam(monkeypatch):
         Card("a", "A", attack=1, health=1), Card("b", "B", attack=1, health=1),
     ])
 
+    resolve = engine._apply_resolved
+
     def finish_after_action(current, action):
         assert not current.game_over
-        updated = apply_action(current, action)
+        updated = resolve(current, action)
         updated.game_over = True
         return updated
 
-    monkeypatch.setattr(engine, "apply_action", finish_after_action)
+    monkeypatch.setattr(engine, "_apply_resolved", finish_after_action)
     assert not solve_lethal(state).feasible
     assert engine._lethal_first(state, "节奏", float("inf"))[0] == 1
     routes = plan_routes(state)
@@ -98,7 +100,7 @@ def test_replay_rejects_invalid_target_and_ineffective_transition(monkeypatch):
     assert engine.replay_turn(state, [stop, hit]) is None
     assert engine.replay_turn(state, [Action("attack", "a", "missing")]) is None
     assert engine.replay_turn(state, [hit, hit]) is None
-    monkeypatch.setattr(engine, "apply_action", lambda state, action: state.copy())
+    monkeypatch.setattr(engine, "_apply_resolved", lambda state, action: state.copy())
     assert engine.replay_turn(state, [hit]) is None
     assert [r.actions for r in plan_routes(state, depth=1)] == [[stop]]
 

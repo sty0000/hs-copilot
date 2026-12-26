@@ -62,6 +62,113 @@ def test_real_hslog_stream_projects_only_confirmed_public_entities():
     assert not adapter.parse_error
 
 
+def test_visible_instances_follow_confirmed_positions_and_control_only():
+    adapter = StreamingStateAdapter()
+    for line in [*opening(), *local_action(),
+                 *entity(7, "SAME", ZONE="PLAY", CONTROLLER=1, CARDTYPE="MINION",
+                         HEALTH=3, EXHAUSTED=1, ZONE_POSITION=2),
+                 *entity(8, "SAME", ZONE="PLAY", CONTROLLER=1, CARDTYPE="MINION", HEALTH=1)]:
+        adapter.apply(line)
+    board = adapter.state.opponent_board
+    assert not any(card.position_known for card in board)
+    adapter.apply(record("TAG_CHANGE Entity=8 tag=ZONE_POSITION value=2"))
+    assert not any(card.position_known for card in board)
+    adapter.apply(record("TAG_CHANGE Entity=8 tag=ZONE_POSITION value=1"))
+    assert all(card.position_known for card in board)
+    assert [(c.instance_id, c.health, c.can_attack) for c in board] == [("8", 1, True), ("7", 3, False)]
+    adapter.apply(record("TAG_CHANGE Entity=8 tag=CONTROLLER value=2"))
+    assert [c.instance_id for c in board] == ["7"]
+    assert not board[0].position_known
+    assert [c.instance_id for c in adapter.state.board] == ["8"]
+    assert not adapter.state.board[0].position_known
+    adapter.apply(record("TAG_CHANGE Entity=8 tag=ZONE value=HAND"))
+    assert not adapter.state.board
+    assert [c.instance_id for c in adapter.state.hand] == ["6", "8"]
+    adapter.apply(record("TAG_CHANGE Entity=6 tag=ZONE_POSITION value=2"))
+    adapter.apply(record("TAG_CHANGE Entity=8 tag=ZONE_POSITION value=1"))
+    assert [c.instance_id for c in adapter.state.hand] == ["8", "6"]
+    adapter.apply(record("TAG_CHANGE Entity=8 tag=CONTROLLER value=1"))
+    assert [c.instance_id for c in adapter.state.hand] == ["6"]
+    assert adapter.instances.cards[8].card_id is None
+    assert not adapter.parse_error
+
+
+def test_compact_same_name_instances_follow_the_selected_copy_back_to_hand():
+    adapter = StreamingStateAdapter()
+    adapter.apply("DRAW entity_id=10 card_id=A cost=3 card_type=MINION")
+    adapter.apply("DRAW entity_id=11 card_id=A cost=1 card_type=MINION")
+    assert [(c.instance_id, c.cost) for c in adapter.state.hand] == [("10", 3), ("11", 1)]
+    adapter.apply("PLAY_CARD entity_id=11 card_id=A")
+    assert [c.instance_id for c in adapter.state.hand] == ["10"]
+    assert [c.instance_id for c in adapter.state.board] == ["11"]
+    adapter.apply("BOUNCE entity_id=11 card_id=A cost=0")
+    assert not adapter.state.board
+    assert [(c.instance_id, c.cost) for c in adapter.state.hand] == [("10", 3), ("11", 0)]
+    adapter.apply("PLAY_CARD entity_id=11 card_id=A player=opponent card_type=MINION")
+    assert [c.instance_id for c in adapter.state.opponent_board] == ["11"]
+    adapter.apply("BOUNCE entity_id=11 player=opponent card_id=PRIVATE")
+    assert not adapter.state.opponent_board
+    assert [c.instance_id for c in adapter.state.hand] == ["10"]
+    assert "PRIVATE" not in str(adapter.events)
+
+
+@pytest.mark.parametrize("move_first", [False, True])
+def test_control_change_does_not_reveal_a_cached_hidden_card(move_first):
+    adapter = StreamingStateAdapter()
+    for line in [*opening(), *local_action()]:
+        adapter.apply(line)
+    if move_first:
+        adapter.apply(record("TAG_CHANGE Entity=4 tag=ZONE value=PLAY"))
+    adapter.apply(record("TAG_CHANGE Entity=4 tag=CONTROLLER value=2"))
+    assert [c.instance_id for c in adapter.state.hand] == ["6"]
+    assert "ENEMY_HIDDEN" not in json.dumps(state_snapshot(adapter, LogModeAdapter()))
+    adapter.apply(record("SHOW_ENTITY - Updating Entity=4 CardID=REVEALED"))
+    assert [(c.instance_id, c.card_id) for c in adapter.state.hand + adapter.state.board] == [
+        ("6", "OWN"), ("4", "REVEALED"),
+    ]
+
+
+def test_compact_play_without_identity_cannot_pick_between_different_costs():
+    adapter = StreamingStateAdapter()
+    adapter.apply("DRAW entity_id=10 card_id=A cost=3")
+    adapter.apply("DRAW entity_id=11 card_id=A cost=1")
+    adapter.apply("PLAY_CARD card_id=A")
+    assert adapter.parse_error and adapter.action_player == "unknown"
+    assert [c.instance_id for c in adapter.state.hand] == ["10", "11"]
+
+
+def test_unobserved_generated_play_does_not_consume_same_name_deck_copy():
+    adapter = StreamingStateAdapter()
+    adapter.apply("DRAW entity_id=10 card_id=A")
+    adapter.apply("PLAY_CARD card_id=A generated=1 card_type=MINION")
+    assert [c.instance_id for c in adapter.state.hand] == ["10"]
+    assert adapter.instances.cards[10].zone == "HAND"
+    assert adapter.state.board[0].instance_id != "10"
+
+
+def test_legacy_offline_hand_rejects_non_equivalent_copies():
+    from app.game import Card
+
+    adapter = StreamingStateAdapter()
+    adapter.state.hand = [Card("A", "A", cost=1), Card("A", "A", cost=2)]
+    adapter.apply("PLAY_CARD card_id=A")
+    assert adapter.parse_error and not adapter.state.own_played_cards
+    assert [c.cost for c in adapter.state.hand] == [1, 2]
+
+
+def test_compact_position_requires_explicit_consistent_evidence():
+    adapter = StreamingStateAdapter()
+    adapter.apply("DRAW entity_id=10 card_id=A zone_position=2")
+    assert not adapter.state.hand[0].position_known
+    adapter.apply("DRAW entity_id=11 card_id=A zone_position=1")
+    assert [c.instance_id for c in adapter.state.hand] == ["11", "10"]
+    assert all(c.position_known for c in adapter.state.hand)
+    adapter.apply("PLAY_CARD entity_id=11 card_id=A card_type=MINION")
+    assert not adapter.state.board[0].position_known
+    adapter.apply("BOUNCE entity_id=11 card_id=A")
+    assert all(not c.position_known for c in adapter.state.hand)
+
+
 def test_hidden_hand_age_survives_late_perspective_confirmation():
     adapter = StreamingStateAdapter()
     for line in [*opening(), record("TAG_CHANGE Entity=1 tag=TURN value=5"), *local_action()]:

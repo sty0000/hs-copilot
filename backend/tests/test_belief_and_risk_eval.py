@@ -92,6 +92,17 @@ def test_dag_signature_is_order_invariant_and_lethal_preprunes():
     assert solution.explored_nodes == 0
 
 
+def test_signature_tracks_instance_positions_and_independent_copies():
+    a = Card("x", "X", instance_id="1")
+    b = Card("x", "X", instance_id="2")
+    first, second = GameState(board=[a, b]), GameState(board=[b, a])
+    assert state_signature(first) != state_signature(second)
+    assert state_signature(first) == state_signature(first.copy())
+    second = first.copy()
+    second.board[0].position_known = False
+    assert state_signature(second) != state_signature(first)
+
+
 def test_state_signature_preserves_known_deck_order():
     first = GameState(deck=[Card("top", "Top"), Card("next", "Next")])
     second = GameState(deck=[Card("next", "Next"), Card("top", "Top")])

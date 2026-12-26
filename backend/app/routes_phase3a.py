@@ -574,6 +574,7 @@ def add_phase3a_routes(
                     "die_next_turn_probability": route.die_next_turn_probability,
                     "risk": anchors_summary.get(index),
                     "actions": [action.description for action in route.actions],
+                    "action_details": [action.public_dict() for action in route.actions],
                 }
                 for index, route in enumerate(routes)
             ],
@@ -788,6 +789,8 @@ def state_from_payload(payload: dict[str, Any]) -> GameState:
             raise ValueError(f"{zone} must be an array of card IDs")
         return list(values)
 
+    instances: set[str] = set()
+
     def cards(zone: str) -> list[Card]:
         items = payload.get(zone, [])
         if not isinstance(items, list):
@@ -796,7 +799,12 @@ def state_from_payload(payload: dict[str, Any]) -> GameState:
         for item in items:
             if not isinstance(item, dict):
                 raise ValueError("expected a card object")
-            result.append(card_from_payload(item))
+            card = card_from_payload(item)
+            if card.instance_id is not None:
+                if card.instance_id in instances:
+                    raise ValueError("duplicate instance_id")
+                instances.add(card.instance_id)
+            result.append(card)
         return result
 
     return GameState(
