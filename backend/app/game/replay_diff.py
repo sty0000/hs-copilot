@@ -456,9 +456,9 @@ def _buff_removal_packet(item, end: Entity | None) -> bool:
     return False
 
 
-def _stat_metadata(effect: Entity) -> bool:
-    # Only the observed opaque (1037, 1) marker is allowed alongside known metadata.
-    return all(not v or k in BUFF_METADATA or (k, v) == (1037, 1) for k, v in effect.tags.items())
+def _stat_metadata(effect: Entity, *, marker: int = 1) -> bool:
+    # Gate the opaque marker per rule. It never supplies a predicted stat.
+    return all(not v or k in BUFF_METADATA or (k, v) == (1037, marker) for k, v in effect.tags.items())
 
 
 def _public_creation(block, pre, post, play: FixedPlay) -> int | None:
@@ -468,7 +468,7 @@ def _public_creation(block, pre, post, play: FixedPlay) -> int | None:
         return None
     eid, = fresh
     created = post.entities[eid]
-    source, target = _id(block.entity), _id(block.target)
+    source, target = _id(block.entity), play.weapon_id or _id(block.target)
     powers = [item for item in block.packets if isinstance(item, packets.Block) and item.type == BlockType.POWER]
     if len(powers) != 1 or _id(powers[0].entity) != source:
         return None
@@ -483,7 +483,7 @@ def _public_creation(block, pre, post, play: FixedPlay) -> int | None:
                 or T.ATK not in created.tags or not created.tag(T.HEALTH) or not created.tag(T.ZONE_POSITION)):
             return None
     elif (created.kind != CardType.ENCHANTMENT or created.tag(T.ATTACHED) != target
-          or not _stat_metadata(created)):
+          or not _stat_metadata(created, marker=2 if play.weapon_id else 1)):
         return None
 
     full = revealed = False
@@ -637,6 +637,22 @@ def _block_reason(block, pre, post, play=None, created=None, opponent_draw=False
             if eid == created:
                 continue
             before, e = pre.entities.get(eid), post.entities.get(eid)
+            if play and play.weapon_id:
+                if isinstance(item, packets.TagChange) and item.tag == T.CURRENT_PLAYER:
+                    return _Skip(Reason.TURN, "block.changed_player")
+                if before and before.kind == CardType.HERO:
+                    # No refresh, freeze, exhaustion or attack consumption is
+                    # part of this effect, even if later reversed in the block.
+                    if (before != pre.hero(actor.owner) or not isinstance(item, packets.TagChange)
+                            or (item.tag != T.ATK and (item.tag, item.value) != (479, 3))):
+                        return _Skip(Reason.WEAPON, "block.changed_hero")
+                    continue
+            if play and play.weapon_id and eid == play.weapon_id:
+                if (not isinstance(item, packets.TagChange)
+                        or (item.tag not in (T.ATK, T.HEALTH, T.DURABILITY, T.DAMAGE, T.LAST_AFFECTED_BY)
+                            and (item.tag, item.value) not in ((479, 3), (4741, 2)))):
+                    return _Skip(Reason.WEAPON, "block.changed_weapon")
+                continue
             if (play and before and (eid == actor.eid or (before.zone == Zone.PLAY and before.kind == CardType.MINION))
                     and _play_interaction(item, before, eid == actor.eid)):
                 return _Skip(Reason.TRIGGER, "block.play_interaction")
@@ -792,7 +808,7 @@ def _scope(cp, me, other) -> _Skip | None:
         if actor.card_id in DEFERRED_DEATHRATTLES and not cp.play:
             return _Skip(Reason.DEATHRATTLE, "actor.deathrattle")
     if cp.play:
-        expected_zone = Zone.GRAVEYARD if cp.play.draw else Zone.PLAY
+        expected_zone = Zone.GRAVEYARD if actor.kind == CardType.SPELL else Zone.PLAY
         played = cp.post.entities.get(cp.source)
         if (not played or played.zone != expected_zone or played.owner != me
                 or played.card_id != actor.card_id or played.kind != actor.kind):
@@ -956,6 +972,8 @@ def _card(e: Entity) -> Card:
         card.effects = effects.copy()
         card.damage = damage
         card.buff_attack = 3 if cid == "CS2_087" else 0
+    elif cid in GENERATORS and GENERATORS[cid].weapon_attack:
+        card.card_type = "SPELL"
     elif cid in GENERATORS and GENERATORS[cid].draw:
         card.card_type = "SPELL"
         card.effects = {"draw"}
@@ -1017,6 +1035,7 @@ def _simulate(cp, me, other):
         after.board.insert(cp.position, after.board.pop())
     if legal and cp.play:
         cp.play.resolve(after.board, cp.source, cp.target)
+        after.hero_weapon_attack += cp.play.weapon_attack
     return after, legal
 
 
@@ -1050,7 +1069,17 @@ def _differences(cp, me, other):
         check("actor.hand_size", len(after.hand), len(cp.post.zone(me, Zone.HAND)))
         for zone in (Zone.DECK, Zone.HAND):
             check(f"opponent.{zone.name.lower()}_size", len(cp.pre.zone(other, zone)), len(cp.post.zone(other, zone)))
-        if not cp.play.draw:
+        if cp.play.weapon_id:
+            check("actor.hero_attack", cp.pre.hero(me).tag(T.ATK) + cp.play.weapon_attack,
+                  cp.post.hero(me).tag(T.ATK))
+            before = cp.pre.entities[cp.play.weapon_id]
+            observed = cp.post.entities[cp.play.weapon_id]
+            check("actor.weapon_damage", before.tag(T.DAMAGE), observed.tag(T.DAMAGE))
+            # Snapshot.weapon() prefers DURABILITY, so compare both sources
+            # independently when the log supplies redundant maximums.
+            for tag in (T.HEALTH, T.DURABILITY):
+                check(f"actor.weapon_max_{tag.name.lower()}", before.tags.get(tag), observed.tags.get(tag))
+        elif not cp.play.draw:
             check("actor.position", (cp.position or 0) + 1, cp.post.entities[cp.source].tag(T.ZONE_POSITION))
     if cp.kind == "TURN":
         check("turn", after.turn, cp.post.turn)
