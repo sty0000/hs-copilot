@@ -1,4 +1,10 @@
 const path = require('path')
+const { pathToFileURL } = require('url')
+
+function rendererUrl({ isPackaged, dev, appPath }, route) {
+  if (!isPackaged && dev === '1') return `http://127.0.0.1:5173/#/${route}`
+  return pathToFileURL(path.join(appPath, 'dist', 'index.html')).href + '#/' + route
+}
 
 function getPythonExecutable({ isPackaged, resourceRoot }) {
   return isPackaged
@@ -20,4 +26,4 @@ function getRuntimeDirectories({ isPackaged, userDataPath, projectRoot }) {
   }
 }
 
-module.exports = { getPythonExecutable, getRuntimeDirectories }
+module.exports = { getPythonExecutable, getRuntimeDirectories, rendererUrl }

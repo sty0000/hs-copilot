@@ -3,6 +3,7 @@ const analyzeListeners = new Map()
 let nextListenerId = 0
 
 contextBridge.exposeInMainWorld('hsCopilot', {
+  importCards: (body) => ipcRenderer.invoke('import-cards', body),
   openDashboard: () => ipcRenderer.send('open-dashboard'),
   toggleOverlay: () => ipcRenderer.send('toggle-overlay'),
   minimizeOverlay: () => ipcRenderer.send('minimize-overlay'),

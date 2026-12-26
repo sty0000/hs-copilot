@@ -6,6 +6,14 @@ import runtimePaths from '../electron/runtime-paths.cjs'
 const { getPythonExecutable, getRuntimeDirectories } = runtimePaths
 
 describe('Electron runtime directories', () => {
+  it('ignores HS_DEV in a packaged app even for non-ASCII paths with fragments', () => {
+    const options = { dev: '1', appPath: path.resolve('用户 #1/app.asar') }
+    const url = runtimePaths.rendererUrl({ ...options, isPackaged: true }, 'dashboard')
+    expect(url).toMatch(/^file:.*%20%231\/app\.asar\/dist\/index\.html#\/dashboard$/)
+    expect(runtimePaths.rendererUrl({ ...options, isPackaged: false }, 'dashboard'))
+      .toBe('http://127.0.0.1:5173/#/dashboard')
+  })
+
   it('resolves the bundled embeddable Python for packaged builds', () => {
     expect(getPythonExecutable({ isPackaged: true, resourceRoot: 'C:/package/resources' }))
       .toBe(path.join('C:/package/resources', 'python', 'python.exe'))

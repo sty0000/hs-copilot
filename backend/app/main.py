@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shutil
 from contextlib import asynccontextmanager, suppress
-from pathlib import Path
 from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -14,7 +12,6 @@ from pydantic import BaseModel, Field
 from app.game import StreamingStateAdapter, anti_lethal, monte_carlo_outs, plan_routes
 from app.knowledge import DATABASE_PATH, KnowledgeStore, ensure_data_dir, get_database_path
 from app.knowledge.secrets import SecretEncryptionError
-from app.knowledge.paths import TEMPLATE_DATABASE_PATH
 from app.llm import AsyncDAG, DAGNode, LLMEndpoint, LLMRequest, LLMRouter, schedule_game_over_review
 from app.llm.llama_manager import LlamaServerManager
 from app.logs import HearthstoneLogWatcher, LogModeAdapter
@@ -35,8 +32,6 @@ async def lifespan(app: FastAPI):
     global store
     database_path = get_database_path() if os.environ.get("HS_COPILOT_DATA_DIR") else DATABASE_PATH
     ensure_data_dir(database_path.parent)
-    if database_path != TEMPLATE_DATABASE_PATH and not database_path.exists() and TEMPLATE_DATABASE_PATH.exists():
-        shutil.copy2(TEMPLATE_DATABASE_PATH, database_path)
     store = KnowledgeStore(database_path)
     store.seed_defaults()
     for endpoint_data in store.load_llm_endpoints():

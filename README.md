@@ -102,7 +102,11 @@ Decks.log 中的 Finding Game With Deck 记录提供本局套牌代码，收藏�
 
 代码以可运行的离线核心为第一优先级，包含：增量日志状态机、SQLite/FTS5 知识库、轻量效果标签模拟器、多路线搜索、贝叶斯式读牌、反斩杀/赌斩杀、竞技场动态评分、Deckstring 适配、透明 asyncio DAG、OpenAI-Compatible Router、离线沙盒、训练数据切分和 Electron 双窗口 UI 骨架。
 
-SQLite 唯一运行时数据库为 `backend/data/hs-copilot.db`；该库已包含简中卡牌数据，应用启动时直接打开它。
+开发环境默认使用 `backend/data/hs-copilot.db`，可通过后端环境变量 `HS_COPILOT_DATA_DIR` 指定独立目录。打包版使用 Electron 用户目录下的 `data`，首次运行建立空卡库，升级沿用用户数据。控制台的「导入本地卡表」接受单语言 HearthstoneJSON 数组。请选用可信文件并填入对应补丁版本。同 ID 更新，未涉及的牌保留。没有可用卡表时只能记数量，无法给出逐张精确概率。
+
+### 本地分发检查
+
+构建前需有 Git、项目 `.venv`、已安装的前端依赖与准备好的 Windows x64 CPython 3.13 嵌入式运行时。在仓库根目录运行 `.\scripts\build-exe.ps1 -StageOnly`，只构建界面并在新目录准备资源。检查输出目录中的 `files.txt` 清单。完整构建省略 `-StageOnly`，需要 Electron Builder 的本地工具与对应 Electron 资源，只生成本地文件。不要分发旧目录或开发数据。
 
 ## 目录
 

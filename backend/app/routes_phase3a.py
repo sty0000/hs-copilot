@@ -5,7 +5,7 @@ import re
 import sqlite3
 from typing import Any
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 from app.analysis_state import AnalysisTicket
@@ -18,6 +18,7 @@ from app.game.public_threats import explain_threats, public_threats
 from app.knowledge.paths import get_database_path
 from app.game.scenario_eval import evaluate_routes_with_cvar
 from app.knowledge import KnowledgeStore
+from app.knowledge.import_cards import import_local_cards
 from app.llm import (
     AsyncSummaryQueue,
     ContextAssembler,
@@ -235,6 +236,25 @@ def add_phase3a_routes(
         db: KnowledgeStore = get_store()
         cards = db.search_cards(q, limit)
         return {"cards": cards, "returned": len(cards), "total": db.connection.execute("SELECT COUNT(*) FROM cards").fetchone()[0]}
+
+    @app.post("/api/knowledge/cards/import")
+    async def import_card_table(request: Request) -> dict[str, Any]:
+        # Packaged file:// pages use a dashboard-only IPC bridge. CORS also
+        # allows null for other endpoints, which includes sandboxed web pages.
+        if (request.headers.get("x-card-import") != "local"
+                or request.headers.get("origin") not in (None, "http://127.0.0.1:5173", "http://localhost:5173")):
+            raise HTTPException(status_code=403, detail="请从本地卡表导入入口操作")
+        if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            raise HTTPException(status_code=415, detail="需要 JSON 格式")
+        try:
+            payload = await request.json()
+            return import_local_cards(get_store(), payload)
+        except (json.JSONDecodeError, UnicodeError, OverflowError, RecursionError) as exc:
+            raise HTTPException(status_code=422, detail="卡表内容无效") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except sqlite3.Error as exc:
+            raise HTTPException(status_code=500, detail="无法写入本地卡库") from exc
 
     @app.get("/api/knowledge/archetypes")
     async def get_archetypes() -> dict[str, Any]:
