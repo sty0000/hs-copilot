@@ -352,10 +352,15 @@ class StreamingStateAdapter:
         self.mode_epoch = 0
         self.state_revision = 0
         self.log_health: str | None = None
+        self.log_valid_until: float | None = None
         self.reset()
 
     def reset(self, match_id: str | None = None) -> None:
-        self.state = GameState(match_id=match_id)
+        # Offline puzzles may default to our turn. A live session never can.
+        self.state = GameState(match_id=match_id, current_player="unknown")
+        self._turn_evidence = "unknown"
+        self._turn_entity: int | None = None
+        self._flag_ahead = False
         self._observed_state: GameState | None = None
         self._observed_extra: tuple = ()
         self._loaded_ids: tuple[str, ...] = ()
@@ -388,8 +393,10 @@ class StreamingStateAdapter:
 
     def sync_revision(self) -> int:
         """Observe a batch atomically. Wall time and analysis output are not game changes."""
+        if self.log_health == "live" and self.log_valid_until is not None and time.time() >= self.log_valid_until:
+            self.log_health = "stale"
         extra = (
-            self.mode_epoch, self.parse_error, self.awaiting_player, self.log_health, self._loaded_ids,
+            self.mode_epoch, self.parse_error, self.awaiting_player, self.action_player, self.log_health, self._loaded_ids,
             self.counters.enemy_fatigue, tuple(self.completed_steps[-20:]), self.opponent_evidence(),
             tuple((slot, tuple(sorted(excluded))) for slot, excluded in self.counters.secrets.items()),
             tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn)
@@ -405,6 +412,12 @@ class StreamingStateAdapter:
     @property
     def awaiting_player(self) -> bool:
         return self._spectating or (self._hslog_parser is not None and self._my_player_id is None)
+
+    @property
+    def action_player(self) -> str:
+        if self.awaiting_player or self.parse_error or self.state.game_over:
+            return "unknown"
+        return self._turn_evidence if self.state.current_player == self._turn_evidence else "unknown"
 
     def apply(self, event: dict[str, Any] | str, log_name: str = "Power.log") -> GameState:
         if isinstance(event, str) and log_name.lower() == "power.log":
@@ -513,10 +526,14 @@ class StreamingStateAdapter:
     def _apply_event(self, event: dict[str, Any]) -> bool:
         kind = str(event.get("type", event.get("event", ""))).upper()
         if kind in {"TURN_START", "BEGIN_TURN", "TURN_BEGIN"}:
+            if self._hslog_parser is not None:
+                return False
             self.state.turn = int(event.get("turn", self.state.turn + 1))
             self.counters.start_turn(self.state.turn)
             self.state.mana = min(self.state.turn, 10)
-            self.state.current_player = str(event.get("player", "me"))
+            player = str(event.get("player", ""))
+            self._turn_evidence = {"me": "me", "self": "me", "opponent": "opponent"}.get(player, "unknown")
+            self.state.current_player = self._turn_evidence
         elif kind in {"PLAY_CARD", "CARD_PLAYED"}:
             if (event.get("player", event.get("controller")) not in {None, "me", "self", 1, "1"}
                     and (event.get("visible", True) not in (True, "true", "1")
@@ -679,10 +696,21 @@ class StreamingStateAdapter:
             self._non_original.add(eid)
             if tag in (T.CREATOR, T.COPIED_FROM_ENTITY_ID):
                 self._opponent_plays.pop(eid, None)
+        if tag == T.CURRENT_PLAYER and eid in self._player_entities and value == 1:
+            if self._turn_entity is not None and eid != self._turn_entity:
+                self._flag_ahead = True
+            self._turn_entity = eid
         tags[tag] = value
         if tag == T.ZONE and previous_zone != value:
             self._entered_turn[eid] = self.state.turn
         if tag == T.TURN and eid == self._game_entity:
+            # TURN and the two CURRENT_PLAYER updates may cross poll boundaries.
+            # A completed switch can precede TURN. Otherwise wait for fresh proof.
+            if value != self.state.turn:
+                if not self._flag_ahead or value != self.state.turn + 1:
+                    self._turn_entity = None
+                    self.state.current_player = self._turn_evidence = "unknown"
+                self._flag_ahead = False
             self.state.turn = max(1, int(value))
             self.counters.start_turn(self.state.turn)
         elif tag == T.STATE and eid == self._game_entity and value == State.COMPLETE:
@@ -699,8 +727,13 @@ class StreamingStateAdapter:
         tags = self._entity_tags.get(eid, {})
         if eid in self._player_entities:
             own = self._player_entities[eid] == self._my_player_id
-            if tags.get(T.CURRENT_PLAYER):
-                self.state.current_player = "me" if own else "opponent"
+            # The two flags can change in either order, even across polls.
+            active = [entity for entity in self._player_entities
+                      if self._entity_tags.get(entity, {}).get(T.CURRENT_PLAYER) == 1]
+            self._turn_evidence = "unknown"
+            if active == [self._turn_entity]:
+                self._turn_evidence = "me" if self._player_entities[active[0]] == self._my_player_id else "opponent"
+            self.state.current_player = self._turn_evidence
             if T.FATIGUE in tags:
                 if own:
                     self.state.fatigue = max(0, tags[T.FATIGUE])
@@ -1276,6 +1309,40 @@ def _damage_upper_bound(state: GameState) -> int:
     return total
 
 
+def can_act(state: GameState) -> bool:
+    return (state.current_player == "me" and not state.game_over
+            and state.hero_health > 0 and state.opponent_health > 0)
+
+
+def _advance_action(state: GameState, action: Action) -> GameState | None:
+    """Resolve a generated legal action. Pass ends the line without advancing the turn."""
+    if action.kind == "pass":
+        return state
+    updated = apply_action(state, action)
+    return updated if updated != state else None
+
+
+def replay_turn(state: GameState, actions: Iterable[Action]) -> GameState | None:
+    """Return the final position for an executable nonempty line, or None."""
+    current = state
+    previous = None
+    for action in actions:
+        if previous is not None and previous.kind == "pass":
+            return None
+        if not can_act(current) or not isinstance(action, Action):
+            return None
+        # External callers may omit the display name and attack preview.
+        key = _action_key(action)
+        legal = next((a for a in legal_actions(current) if _action_key(a) == key), None)
+        if legal is None:
+            return None
+        updated = _advance_action(current, legal)
+        if updated is None:
+            return None
+        current, previous = updated, legal
+    return current if previous is not None else None
+
+
 def solve_lethal(
     state: GameState,
     max_solutions: int = 20,
@@ -1287,7 +1354,7 @@ def solve_lethal(
     initial_health = state.opponent_health
     coverage = _state_card_coverage(state)
     upper_bound = _damage_upper_bound(state)
-    if coverage is not CardCoverage.EXACT or state.secrets or state.game_over or state.current_player != "me":
+    if coverage is not CardCoverage.EXACT or state.secrets or not can_act(state):
         # Proxies can estimate damage but cannot certify lethal.
         return PuzzleSolution(False, max_damage=min(upper_bound, max(0, initial_health - 1)),
                               damage=min(upper_bound, max(0, initial_health - 1)),
@@ -1311,6 +1378,8 @@ def solve_lethal(
         if current.opponent_health <= 0:
             solutions.append((actions, initial_mana - current.mana))
             return
+        if not can_act(current):
+            return
         signature = _state_signature(current)
         if signature in visited:
             deduplicated += 1
@@ -1320,8 +1389,8 @@ def solve_lethal(
         for action in legal_actions(current):
             if action.kind == "pass":
                 continue
-            updated = apply_action(current, action)
-            if _state_signature(updated) != signature:
+            updated = _advance_action(current, action)
+            if updated is not None and _state_signature(updated) != signature:
                 visit(updated, [*actions, action])
 
     visit(state, [])
@@ -1346,6 +1415,8 @@ def _lethal_first(
     deadline: float,
     max_nodes: int = 4000,
 ) -> tuple[float, list[Action]]:
+    if not can_act(state):
+        return 0, []
     best_damage = 0
     best_actions: list[Action] = []
     visited: set[tuple[int, tuple[str, ...], tuple[str, ...]]] = set()
@@ -1353,7 +1424,7 @@ def _lethal_first(
 
     def visit(current: GameState, actions: list[Action]) -> None:
         nonlocal best_damage, best_actions, nodes
-        if nodes >= max_nodes or time.perf_counter() > deadline:
+        if current.hero_health <= 0 or nodes >= max_nodes or time.perf_counter() > deadline:
             return
         nodes += 1
         damage = state.opponent_health - current.opponent_health
@@ -1363,6 +1434,8 @@ def _lethal_first(
             return
         if damage > best_damage:
             best_damage, best_actions = damage, actions
+        if not can_act(current):
+            return
         hand_key = tuple(sorted(card.card_id for card in current.hand))
         board_key = tuple(sorted(f"{card.card_id}:{card.health}:{card.can_attack}:{','.join(sorted(card.tags))}" for card in current.board))
         enemy_key = tuple(sorted(f"{card.card_id}:{card.health}:{','.join(sorted(card.tags))}" for card in current.opponent_board))
@@ -1378,7 +1451,9 @@ def _lethal_first(
             -action.attack,
         ))
         for action in options:
-            updated = apply_action(current, action)
+            updated = _advance_action(current, action)
+            if updated is None:
+                continue
             if (updated.mana == current.mana and updated.opponent_health == current.opponent_health
                     and updated.opponent_armor == current.opponent_armor and updated.opponent_board == current.opponent_board):
                 continue
@@ -1386,6 +1461,7 @@ def _lethal_first(
 
     visit(state, [])
     return best_damage, best_actions
+
 
 def plan_routes(
     state: GameState,
@@ -1396,34 +1472,38 @@ def plan_routes(
 ) -> list[Route]:
     if max_routes < 1:
         raise ValueError("max_routes must be positive")
+    if not can_act(state):
+        return []
     max_routes = min(max_routes, 5)
     start = time.perf_counter()
     deadline = start + 0.22
     lethal_damage, lethal_actions = _lethal_first(state, strategy, deadline)
-    exact = (_state_card_coverage(state) is CardCoverage.EXACT and not state.secrets
-             and not state.game_over and state.current_player == "me")
+    exact = _state_card_coverage(state) is CardCoverage.EXACT and not state.secrets
     candidates: list[tuple[GameState, list[Action]]] = [(state, [])]
     for _ in range(depth):
         expanded: list[tuple[GameState, list[Action]]] = []
         for current, actions in candidates:
-            if current.opponent_health <= 0:
+            if not can_act(current) or (actions and actions[-1].kind == "pass"):
                 expanded.append((current, actions))
                 continue
             for action in legal_actions(current):
-                next_state = apply_action(current, action)
-                expanded.append((next_state, [*actions, action]))
-        expanded.sort(key=lambda pair: (pair[0].opponent_health <= 0, evaluate_state(pair[0], strategy)), reverse=True)
+                next_state = _advance_action(current, action)
+                if next_state is not None:
+                    expanded.append((next_state, [*actions, action]))
+        expanded.sort(key=lambda pair: (pair[0].opponent_health <= 0 < pair[0].hero_health,
+                                        evaluate_state(pair[0], strategy)), reverse=True)
         candidates = expanded[:max(1, beam_width)]
         if time.perf_counter() > deadline:
             break
     if lethal_actions:
-        lethal_state = state
-        for action in lethal_actions:
-            lethal_state = apply_action(lethal_state, action)
-        candidates.insert(0, (lethal_state, lethal_actions))
+        lethal_state = replay_turn(state, lethal_actions)
+        if lethal_state is not None:
+            candidates.insert(0, (lethal_state, lethal_actions))
     routes: list[Route] = []
     seen: set[tuple[str, ...]] = set()
     for final, actions in candidates:
+        if not actions:
+            continue
         signature = tuple(action.description for action in actions)
         if signature in seen:
             continue

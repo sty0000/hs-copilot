@@ -44,6 +44,10 @@ class LiveLogs:
     async def poll(self) -> int:
         async with self._lock:
             events = await self.watcher.poll_once()
+            # Expire requests even if a delayed poll brings fresh events with
+            # the same visible position as the previous batch.
+            if self.adapter.log_valid_until is not None and time.time() >= self.adapter.log_valid_until:
+                self.adapter.sync_revision()
             if self._session != self.watcher.active_session or self.watcher.power_reset:
                 self.adapter.reset()
                 if self._session != self.watcher.active_session:
@@ -76,6 +80,9 @@ class LiveLogs:
                     decks.complete = len(decks.card_ids) == len(decks.dbf_ids)
                 self.adapter.sync_deck_size(decks.card_ids if decks.complete else [])
             self.adapter.log_health = self.status()["status"]
+            self.adapter.log_valid_until = (
+                self.last_event_at + STALE_AFTER_SECONDS if self.last_event_at is not None else None
+            )
             self.adapter.sync_revision()
             if self.adapter.log_health != "live" or self.adapter.state.game_over:
                 self.adapter.last_gated_summary = None

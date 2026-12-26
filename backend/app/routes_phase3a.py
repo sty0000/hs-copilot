@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from copy import deepcopy
 from typing import Any
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -13,7 +12,7 @@ from app.analysis_state import AnalysisTicket
 from app.core.contracts import CardCoverage, DeckPosterior
 from app.deck import DeckCodec, build_deck, decode_deckstring
 from app.arena import tiered_arena_picks
-from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_json, card_from_payload, hand_probability, plan_routes
+from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, can_act, card_from_json, card_from_payload, hand_probability, plan_routes
 from app.game.bayesian_threats import ThreatProfile, build_threat_matrix
 from app.game.public_threats import explain_threats, public_threats
 from app.knowledge.paths import get_database_path
@@ -87,7 +86,7 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
         "board": [card.card_id for card in state.board],
         "opponent_board": [card.card_id for card in state.opponent_board],
         "match_id": state.match_id, "tracker_only": adapter.tracker_only,
-        "state_revision": revision,
+        "state_revision": revision, "current_player": adapter.action_player,
         "analysis_request_id": adapter.active_analysis.analysis_request_id if adapter.active_analysis else None,
         "played_cards": own_played, "completed_steps": adapter.completed_steps[-20:],
         "live_tracker": {
@@ -373,14 +372,9 @@ def add_phase3a_routes(
     @app.post("/api/llm/analysis/mode", dependencies=[coach])
     async def analysis_mode(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
         payload = request.get("state", {})
-        try:
-            ticket = AnalysisTicket.begin(adapter, payload, request.get("analysis_request_id"))
-            state = ticket.live_copy(adapter) if ticket.live else state_from_payload(payload)
-        except (ValueError, TypeError) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        state.game_mode = mode_adapter.state.mode
-        state.ranked_deck_id = mode_adapter.state.decks.ranked_deck_id
+        ticket, state = begin_analysis(adapter, mode_adapter, payload, request.get("analysis_request_id"))
         context = ContextAssembler(get_store()).assemble(state, strategy=str(request.get("strategy", "节奏")), deck_ids=request.get("deck_ids", []), notes=str(request.get("notes", "")))
+        ticket.require_routes(context["numeric_results"]["routes"])
         db = get_store()
         bindings = db.llm_bindings()
         local_endpoint = request.get("local_endpoint") or bindings.get("local_endpoint") or "llama-local"
@@ -462,10 +456,7 @@ def add_phase3a_routes(
             else:
                 threat_weights_by_line = None
             payload = request.get("state", {})
-            ticket = AnalysisTicket.begin(adapter, payload, request.get("analysis_request_id"))
-            state = ticket.live_copy(adapter) if ticket.live else state_from_payload(payload, live=adapter.state)
-            state.game_mode = mode_adapter.state.mode
-            state.ranked_deck_id = mode_adapter.state.decks.ranked_deck_id
+            ticket, state = begin_analysis(adapter, mode_adapter, payload, request.get("analysis_request_id"))
             db = get_store()
             bindings = db.llm_bindings()
 
@@ -500,6 +491,7 @@ def add_phase3a_routes(
 
             endpoint = str(request.get("endpoint") or bindings.get("local_endpoint") or "llama-local")
             routes = plan_routes(state, str(request.get("strategy", "节奏")), max_routes=top_k)
+            ticket.require_routes(routes)
             observed = None
             if ticket.live and risk_by_line is None and threat_matrix is None:
                 observed = public_threats(db, adapter.opponent_evidence(), state.opponent_deck_size,
@@ -769,32 +761,42 @@ def add_phase3a_routes(
             return
 
 
-def state_from_payload(payload: dict[str, Any], *, live: GameState | None = None) -> GameState:
+def begin_analysis(adapter: StreamingStateAdapter, modes: LogModeAdapter, payload: dict[str, Any],
+                   request_id: str | None) -> tuple[AnalysisTicket, GameState]:
+    try:
+        ticket = AnalysisTicket.begin(adapter, payload, request_id)
+        if ticket.live:
+            state = ticket.live_copy(adapter)
+            state.game_mode = modes.state.mode
+            state.ranked_deck_id = modes.state.decks.ranked_deck_id
+        else:
+            state = state_from_payload(payload)
+            if not can_act(state):
+                raise ValueError("局面已结束或当前无法确认己方行动")
+        return ticket, state
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def state_from_payload(payload: dict[str, Any]) -> GameState:
     if not isinstance(payload, dict):
         raise ValueError("state must be an object")
-    played = payload.get("played_cards", [])
-    if not isinstance(played, list) or not all(isinstance(card, str) for card in played):
-        raise ValueError("played_cards must be an array of card IDs")
+
+    def ids(zone: str) -> list[str]:
+        values = payload.get(zone, [])
+        if not isinstance(values, list) or not all(isinstance(card, str) for card in values):
+            raise ValueError(f"{zone} must be an array of card IDs")
+        return list(values)
 
     def cards(zone: str) -> list[Card]:
         items = payload.get(zone, [])
         if not isinstance(items, list):
             raise ValueError("expected a card array")
-        # /api/state uses compact IDs. Resolve against the same visible zone
-        # only, preserving effects, damage and duplicate IDs in board order.
-        if items and isinstance(items[0], str) and live is not None and zone != "deck":
-            current = getattr(live, zone)
-            if items != [card.card_id for card in current]:
-                raise ValueError("stale overlay snapshot, refresh /api/state")
-            return deepcopy(current)
         result: list[Card] = []
         for item in items:
             if not isinstance(item, dict):
                 raise ValueError("expected a card object")
-            card = card_from_payload(item)
-            card.can_attack = bool(item.get("can_attack", True))
-            card.can_attack_face = bool(item.get("can_attack_face", True))
-            result.append(card)
+            result.append(card_from_payload(item))
         return result
 
     return GameState(
@@ -802,7 +804,17 @@ def state_from_payload(payload: dict[str, Any], *, live: GameState | None = None
         mana=int(payload.get("mana", 1)),
         hero_health=int(payload.get("hero_health", 30)),
         opponent_health=int(payload.get("opponent_health", 30)),
-        played_cards=list(played),
+        current_player=payload.get("current_player", "me"),
+        game_over=bool(payload.get("game_over", False)),
+        game_mode=str(payload.get("game_mode", "unknown")),
+        ranked_deck_id=payload.get("ranked_deck_id"),
+        fatigue=int(payload.get("fatigue", 0)),
+        max_mana=int(payload["max_mana"]) if payload.get("max_mana") is not None else None,
+        secrets=ids("secrets"),
+        played_cards=ids("played_cards"),
+        own_played_cards=ids("own_played_cards"),
+        opponent_played_cards=ids("opponent_played_cards"),
+        own_drawn_cards=ids("own_drawn_cards"),
         hero_armor=int(payload.get("hero_armor", 0)),
         opponent_armor=int(payload.get("opponent_armor", 0)),
         hero_weapon_attack=int(payload.get("hero_weapon_attack", 0)),
@@ -822,4 +834,5 @@ def state_from_payload(payload: dict[str, Any], *, live: GameState | None = None
         hero_power_damage=int(payload.get("hero_power_damage", 0)),
         match_id=str(payload.get("match_id")) if payload.get("match_id") is not None else None,
         my_hero_attack=int(payload.get("my_hero_attack", 0)),
+        opponent_hero_attack=int(payload.get("opponent_hero_attack", 0)),
     )

@@ -7,6 +7,12 @@ from app.game.engine import Action, GameState, Route, legal_actions
 from hs_benchmark import ablation as ab
 
 
+@pytest.mark.parametrize("attrs", [{"game_over": True}, {"current_player": "opponent"}, {"current_player": "unknown"}])
+def test_independent_replay_rejects_non_decisions(attrs):
+    with pytest.raises(ValueError, match="invalid action"):
+        ab._replay(GameState(**attrs), [legal_actions(GameState())[0]])
+
+
 def test_fixed_suite_has_no_imputed_model_results(tmp_path):
     output = tmp_path / "scores.json"
     prompts = tmp_path / "requests.json"
@@ -97,19 +103,22 @@ def test_reject_illegal_empty_and_post_turn_lines():
             ab._replay(state, line)
 
 
-def test_routes_remove_post_pass_actions_and_keep_verified_lethal(monkeypatch):
+def test_routes_detect_planner_regressions_and_keep_verified_lethal(monkeypatch):
     state = GameState(opponent_health=1, hero_power_available=True, hero_power_damage=1, mana=2)
     end, lethal = legal_actions(state)
     candidates = [Route("unusable", [end, lethal], 99), Route("end", [end, end], 1),
                   Route("attack", [lethal], 0)]
     monkeypatch.setattr(ab, "plan_routes", lambda *args, **kwargs: candidates)
+    with pytest.raises(ValueError, match="after pass"):
+        ab._routes(state)
+    candidates[:] = [Route("end", [end], 1), Route("attack", [lethal], 0)]
     routes = ab._routes(state)
-    assert [r.actions for r in routes] == [[end], [lethal]]
+    assert routes == candidates
     risks = {0: SimpleNamespace(j_risk=10), 1: SimpleNamespace(j_risk=0)}
     assert ab._risk_choice(state, routes, risks) == 1
     assert ab.choose("beam", state) == end
     assert ab.choose("cvar", state) == lethal
-    candidates[:] = candidates[:1]
+    candidates.clear()
     with pytest.raises(ValueError, match="no usable"):
         ab._routes(state)
 

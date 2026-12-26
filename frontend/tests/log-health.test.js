@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { canAnalyze, LogHealth, logState } from '../src/logHealth'
 
 const logs = { connected: true, status: 'live', last_event_at: 1000, stale_after_seconds: 30 }
+const live = { log_status: logs, current_player: 'me', hero_health: 30, opponent_health: 1, state_revision: 0 }
 const render = (online, status) => renderToStaticMarkup(React.createElement(LogHealth, { online, logs: status }))
 
 describe('Power.log freshness', () => {
@@ -21,24 +22,31 @@ describe('Power.log freshness', () => {
   })
 
   it('disables analysis at the deadline even when snapshots keep arriving', () => {
-    expect(canAnalyze({ log_status: logs })).toBe(true)
+    expect(canAnalyze(live)).toBe(true)
     vi.advanceTimersByTime(30_000)
     expect(logState(logs)).toBe('stale')
-    expect(canAnalyze({ log_status: logs })).toBe(false)
+    expect(canAnalyze(live)).toBe(false)
     expect(render(true, logs)).toContain('日志已停滞')
-    expect(canAnalyze({ log_status: { ...logs, last_event_at: 1030 } })).toBe(true)
+    expect(canAnalyze({ ...live, log_status: { ...logs, last_event_at: 1030 } })).toBe(true)
   })
 
   it.each(['waiting', 'disconnected', 'error', 'stale'])('blocks shortcuts and suggestions when %s', status => {
     const log_status = { ...logs, status }
-    expect(canAnalyze({ log_status })).toBe(false)
+    expect(canAnalyze({ ...live, log_status })).toBe(false)
     expect(render(true, log_status)).toContain('战术建议已暂停')
   })
 
   it('fails closed without a live game or a timestamp', () => {
     expect(canAnalyze({})).toBe(false)
-    expect(canAnalyze({ log_status: { ...logs, last_event_at: null } })).toBe(false)
-    expect(canAnalyze({ log_status: logs, game_over: true })).toBe(false)
-    expect(canAnalyze({ log_status: { ...logs, connected: false } })).toBe(false)
+    expect(canAnalyze({ ...live, log_status: { ...logs, last_event_at: null } })).toBe(false)
+    expect(canAnalyze({ ...live, log_status: { ...logs, connected: false } })).toBe(false)
+  })
+
+  it.each([
+    { current_player: 'unknown' }, { current_player: 'opponent' }, { current_player: undefined },
+    { hero_health: 0 }, { opponent_health: -1 }, { hero_health: undefined }, { opponent_health: '30' },
+    { game_over: true }, { tracker_only: true }, { state_revision: undefined },
+  ])('requires a stamped, playable own turn for %j', change => {
+    expect(canAnalyze({ ...live, ...change })).toBe(false)
   })
 })
