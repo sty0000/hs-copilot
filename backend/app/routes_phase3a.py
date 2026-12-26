@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from app.analysis_state import AnalysisTicket
 from app.core.contracts import DeckPosterior
 from app.deck import DeckCodec, build_deck, decode_deckstring
+from app.deck.preview import preview_deck
 from app.arena import tiered_arena_picks
 from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, can_act, card_from_json, card_from_payload, hand_probability, plan_routes
 from app.game.bayesian_threats import ThreatProfile, build_threat_matrix
@@ -319,6 +320,16 @@ def add_phase3a_routes(
     @app.get("/api/deck/remaining")
     async def deck_remaining(draws: int = Query(default=3, ge=1, le=100)) -> dict[str, Any]:
         return remaining_deck(adapter, mode_adapter, draws)
+
+    @app.post("/api/deck/preview")
+    async def preview_deck_code(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Look up public card faces without selecting, saving or simulating the deck."""
+        if set(request) != {"deckstring"} or not isinstance(request["deckstring"], str):
+            raise HTTPException(status_code=422, detail="请仅提供一个套牌码")
+        try:
+            return preview_deck(request["deckstring"], get_store())
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/deck/validate")
     async def validate_deck(request: dict[str, Any] = Body(...)) -> dict[str, Any]:

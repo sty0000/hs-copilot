@@ -7,6 +7,7 @@ import { CoachPanel } from './Coach'
 import { MatchHistory } from './MatchHistory'
 import { notifyTrackerMode, subscribeTrackerMode, trackerModeSnapshot, useTrackerMode } from './TrackerMode'
 import { StartupDiagnostics } from './StartupDiagnostics'
+import { DeckPreview } from './DeckPreview'
 import { canAnalyze, LogHealth, logState, turnPause, type LiveState } from './logHealth'
 import './styles.css'
 
@@ -578,6 +579,7 @@ export function Dashboard() {
     </>}>
       <div className="brand"><Sparkles size={20} /><span>HS//COPILOT <em>CONTROL CENTER</em></span></div>
     </StartupDiagnostics>
+    <DeckPreview api={API} />
     {status && <div className="statusline">{status}</div>}
     <div className="dashboard-grid tracker-tools">
       <article><div className="card-title"><Search /> 查牌与速记</div><div className="searchbox"><Search size={15} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索卡牌名称、效果…" /></div>{cards.slice(0, 3).map(card => <div className="list-row" key={card.card_id}><strong>{card.name}</strong><small>{card.text}</small></div>)}<form className="note-form" onSubmit={addNote}><input value={note.title} onChange={event => setNote({ ...note, title: event.target.value })} placeholder="速记标题" required /><textarea value={note.body} onChange={event => setNote({ ...note, body: event.target.value })} placeholder="机制或复盘结论" required /><button className="ghost-btn">保存速记</button></form></article>
