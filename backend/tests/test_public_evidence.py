@@ -91,6 +91,46 @@ def test_cancelled_play_does_not_authorize_a_later_unrevealed_transition():
     assert not adapter.state.opponent_board and not adapter.opponent_evidence()
 
 
+def replay_minion(adapter):
+    for line in [
+        record("BLOCK_START BlockType=PLAY Entity=8 EffectCardId= EffectIndex=-1 Target=0 SubOption=-1"),
+        record("SHOW_ENTITY - Updating Entity=8 CardID=PUBLIC"),
+        record("    tag=CARDTYPE value=MINION"), change("ZONE", "PLAY"), record("BLOCK_END"),
+    ]:
+        adapter.consume_power_line(line)
+    assert not adapter.parse_error
+    assert [card.card_id for card in adapter.state.opponent_board] == ["PUBLIC"]
+
+
+def test_hslog_bounced_minion_is_played_twice_but_only_observed_once():
+    adapter = public_play(end="PLAY", kind="MINION")
+    assert adapter.opponent_evidence() == ("PUBLIC",)
+    adapter.consume_power_line(change("ZONE", "HAND"))
+    assert not adapter.state.opponent_board
+    replay_minion(adapter)
+    assert adapter.state.opponent_played_cards == ["PUBLIC", "PUBLIC"]
+    assert adapter.opponent_evidence() == ("PUBLIC",)
+
+
+def test_hslog_cancelled_play_requires_a_new_reveal_and_completed_play():
+    adapter = public_play(end="HAND", kind="MINION")
+    assert not adapter.state.opponent_played_cards and not adapter.opponent_evidence()
+    replay_minion(adapter)
+    assert adapter.state.opponent_played_cards == ["PUBLIC"]
+    assert adapter.opponent_evidence() == ("PUBLIC",)
+
+
+def test_hslog_stolen_card_becomes_public_but_is_not_an_opponent_deck_sample():
+    adapter = StreamingStateAdapter()
+    for line in [*opening(), *local_action(), *entity(8, "PUBLIC", CONTROLLER=2, ZONE="DECK"),
+                 change("ZONE", "HAND"), change("CONTROLLER", 1)]:
+        adapter.consume_power_line(line)
+    assert not adapter.instances.cards[8].card_id
+    replay_minion(adapter)
+    assert adapter.state.opponent_played_cards == ["PUBLIC"]
+    assert not adapter.opponent_evidence()
+
+
 def test_public_summon_from_deck_enters_board_but_is_not_played():
     adapter = StreamingStateAdapter()
     for line in [*opening(), *local_action(), *entity(8, "PRIVATE", CONTROLLER=1, ZONE="DECK"),

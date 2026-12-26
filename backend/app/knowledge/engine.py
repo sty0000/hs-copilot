@@ -205,17 +205,23 @@ class KnowledgeStore:
 
     def resolve_deck_ids(self, dbf_ids: list[int]) -> list[str]:
         """Map the active deck only. Missing or ambiguous matches invalidate the whole list."""
-        if not dbf_ids or len(dbf_ids) > 100:
+        if not dbf_ids or len(dbf_ids) > 100 or any(type(key) is not int or not 0 < key < 2**31 for key in dbf_ids):
             return []
-        marks = ",".join("?" for _ in dbf_ids)
-        matches = {}
-        for row in self.connection.execute(
-            f"SELECT dbf_id, card_id FROM cards WHERE dbf_id IN ({marks})", dbf_ids
-        ):
-            if row["dbf_id"] in matches:
-                return []
-            matches[row["dbf_id"]] = row["card_id"]
-        return [matches[k] for k in dbf_ids] if all(k in matches for k in dbf_ids) else []
+        matches = self.deck_id_matches(dbf_ids)
+        return [matches[k][0] for k in dbf_ids] if all(len(matches[k]) == 1 for k in dbf_ids) else []
+
+    def deck_id_matches(self, dbf_ids: Iterable[int]) -> dict[int, list[str]]:
+        """Batch public catalog lookups across reference decks, preserving conflicts."""
+        matches = {key: [] for key in dbf_ids}
+        keys = sorted(matches)
+        for start in range(0, len(keys), 900):
+            group = keys[start:start + 900]
+            marks = ",".join("?" for _ in group)
+            for row in self.connection.execute(
+                f"SELECT dbf_id, card_id FROM cards WHERE dbf_id IN ({marks})", group
+            ):
+                matches[row["dbf_id"]].append(row["card_id"])
+        return matches
 
     def get_public_cards_by_ids(self, card_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
         """Read compact public card-face fields for a batch of card IDs."""

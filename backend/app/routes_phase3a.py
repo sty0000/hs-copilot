@@ -15,7 +15,7 @@ from app.deck import DeckCodec, build_deck, decode_deckstring
 from app.arena import tiered_arena_picks
 from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, can_act, card_from_json, card_from_payload, hand_probability, plan_routes
 from app.game.bayesian_threats import ThreatProfile, build_threat_matrix
-from app.game.public_threats import explain_threats, public_threats
+from app.game.public_threats import assess_threats, explain_threats
 from app.knowledge.paths import get_database_path
 from app.game.scenario_eval import evaluate_routes_with_cvar
 from app.knowledge import KnowledgeStore
@@ -496,9 +496,14 @@ def add_phase3a_routes(
             routes = plan_routes(state, str(request.get("strategy", "节奏")), max_routes=top_k)
             ticket.require_routes(routes)
             observed = None
+            threat_diagnostics = None
             if ticket.live and risk_by_line is None and threat_matrix is None:
-                observed = public_threats(db, adapter.opponent_evidence(), state.opponent_deck_size,
-                                          get_database_path().with_name("threat_decks.json"))
+                evidence = adapter.live_evidence
+                observed, threat_diagnostics = assess_threats(
+                    db, adapter.opponent_evidence(), state.opponent_deck_size,
+                    get_database_path().with_name("threat_decks.json"),
+                    {} if evidence.invalid else evidence.metadata,
+                )
             if risk_by_line is None:
                 if tier3_card_ids or observed:
                     risk_by_line = evaluate_routes_with_cvar(
@@ -560,6 +565,8 @@ def add_phase3a_routes(
         result["threat_explanation"] = explanation
         if ticket.live:
             result["live_evidence"] = state.live_evidence
+            if threat_diagnostics is not None:
+                result["threat_diagnostics"] = threat_diagnostics
             adapter.last_gated_summary = {
                 **stamp, "match_id": state.match_id,
                 "candidate_coverage": candidate_coverage,
