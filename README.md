@@ -11,27 +11,30 @@
 
 ## 快速开始
 
-Windows PowerShell：
+Windows x64 源码版建议使用 Python 3.13 与 Node.js 22。首次安装在仓库根目录打开 PowerShell，以下步骤可能联网下载依赖和 Electron 运行时。
 
 ```powershell
-Set-ExecutionPolicy -Scope Process Bypass
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+npm.cmd --prefix frontend ci
+node frontend/node_modules/electron/install.js
+```
+
+日常启动只需执行下列命令。脚本预检虚拟环境、构建工具与本地 Electron，构建前端后加载 `frontend/dist/index.html`。Electron 启动后端，监听 `http://127.0.0.1:8765`。此流程不需要 Vite 开发服务器或本地模型。
+
+```powershell
 .\start.ps1
 ```
 
-后端默认运行在 `http://127.0.0.1:8765`，前端 Vite 开发服务器运行在 `http://127.0.0.1:5173`。Electron 窗口会连接本地后端。
+启动失败时按缺失项补装依赖。已有独立 Electron 时可将 `ELECTRON_OVERRIDE_DIST_PATH` 指向对应版本的 `electron.exe` 所在目录。控制台提示服务断开时，检查 8765 端口是否被其他实例占用，查看应用日志目录的 `electron.log` 和 `backend.log`。卡表为空时，在「知识库与速记」中使用「导入本地卡表」，选择可信的单语言 HearthstoneJSON 数组。导入后立即重新匹配本局牌码，映射不全时不显示精确概率。
 
-首次准备依赖（可选）：
+源码版默认将数据保存在 `backend/data`，应用日志保存在 `runtime/logs`。需要隔离环境时，启动前分别设置 `HS_COPILOT_DATA_DIR` 与 `HS_COPILOT_LOG_DIR`，使用本地可写的绝对目录。打包版始终使用 Electron 的用户目录 `userData` 下的 `data` 和 `logs`。这两个写入目录应与只读的游戏日志目录 `HS_LOGS_DIR` 分开。
 
-```powershell
-py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
-npm --prefix frontend install
-```
-
-仅运行离线测试：
+开发测试另需安装测试依赖。
 
 ```powershell
 $env:PYTHONPATH = "backend"
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements-dev.txt
 .\.venv\Scripts\python.exe -m pytest backend\tests -q
 ```
 
@@ -47,7 +50,7 @@ $env:PYTHONPATH = "backend"
 例如：
 
 ```powershell
-$env:HS_LOGS_DIR = 'D:\ProgramFIles\Hearthstone\Logs'
+$env:HS_LOGS_DIR = Join-Path ${env:ProgramFiles(x86)} 'Hearthstone\Logs'
 ```
 
 服务启动后，每 0.5 秒自动增量读取日志。`POST /api/logs/poll` 与后台任务共用同一读取位置，手动轮询不会重复消费事件。

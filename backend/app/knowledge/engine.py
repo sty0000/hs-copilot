@@ -174,6 +174,35 @@ class KnowledgeStore:
             )
         self.connection.commit()
 
+    def catalog_diagnostics(self, dbf_ids: list[int], card_ids: list[str]) -> dict[str, Any]:
+        """Count mapped copies without returning the deck, file names or raw catalog rows."""
+        db = self.connection
+        keys = dbf_ids or card_ids
+        # The dashboard polls while idle. Reuse a single snapshot until either
+        # this connection or another connection commits a change.
+        stamp = (db.total_changes, db.execute("PRAGMA data_version").fetchone()[0],
+                 bool(dbf_ids), tuple(keys))
+        if getattr(self, "_catalog_stamp", None) != stamp:
+            total, low, high = db.execute(
+                "SELECT COUNT(*), MIN(COALESCE(patch, '')), MAX(COALESCE(patch, '')) FROM cards"
+            ).fetchone()
+            counts = {}
+            if keys:
+                column = "dbf_id" if dbf_ids else "card_id"
+                marks = ",".join("?" for _ in keys)
+                counts = dict(db.execute(
+                    f"SELECT {column}, COUNT(*) FROM cards WHERE {column} IN ({marks}) GROUP BY {column}",
+                    keys,
+                ))
+            self._catalog_summary = {
+                "catalog": {"total": total, "patch": (low or None) if low == high else None, "mixed": low != high},
+                "mapped": sum(counts.get(key) == 1 for key in keys),
+                "missing": sum(key not in counts for key in keys),
+                "ambiguous": sum(counts.get(key, 0) > 1 for key in keys),
+            }
+            self._catalog_stamp = stamp
+        return self._catalog_summary.copy()
+
     def resolve_deck_ids(self, dbf_ids: list[int]) -> list[str]:
         """Map the active deck only. Missing or ambiguous matches invalidate the whole list."""
         if not dbf_ids or len(dbf_ids) > 100:

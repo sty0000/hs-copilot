@@ -70,6 +70,7 @@ class DecksLogParser:
                 if (len(heroes) == 1 and sum(n for _, n in cards) in {30, 40}
                         and all(0 < dbf < 2**31 and n > 0 for dbf, n in cards)):
                     self.state.dbf_ids = [dbf for dbf, n in cards for _ in range(n)]
+                    self.state.expected_size = len(self.state.dbf_ids)
             return self.state
         try:
             data = json.loads(text)
@@ -95,6 +96,7 @@ class DecksLogParser:
                 self.state.dbf_ids = []
                 self.state.listing_open = False
                 self.state.card_ids = ids
+                self.state.expected_size = len(ids) if len(ids) in (30, 40) else None
                 self.state.complete = bool(ids)
             return self.state
         match = re.search(r"(?:selected|active|current)[_ ]?deck(?:id)?\s*[=:]\s*[\"']?([\w-]+)", text, re.I)
@@ -206,6 +208,12 @@ class LogModeAdapter:
         self.decks = DecksLogParser()
         self.arena = ArenaLogParser()
         self.state = LogModeState()
+
+    def reset_deck(self) -> None:
+        self.decks = DecksLogParser()
+        self.state.decks = self.decks.state
+        if self.state.mode == MODE_RANKED:
+            self.state.mode = MODE_UNKNOWN
 
     def apply(self, log_name: str, line: str) -> LogModeState:
         if log_name.lower() == "decks.log":

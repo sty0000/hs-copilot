@@ -18,6 +18,7 @@ function runtimeDirectories() {
     isPackaged: app.isPackaged,
     userDataPath: app.getPath('userData'),
     projectRoot: resourceRoot(),
+    env: process.env,
   })
 }
 

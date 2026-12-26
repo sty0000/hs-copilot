@@ -6,6 +6,13 @@ import runtimePaths from '../electron/runtime-paths.cjs'
 const { getPythonExecutable, getRuntimeDirectories } = runtimePaths
 
 describe('Electron runtime directories', () => {
+  it.each(['HS_COPILOT_DATA_DIR', 'HS_COPILOT_LOG_DIR'])('rejects %s inside the game logs', key => {
+    for (const dest of [path.resolve('game'), path.resolve('game/subdir')]) {
+      expect(() => getRuntimeDirectories({ projectRoot: path.resolve('dev'),
+        env: { HS_LOGS_DIR: path.resolve('game'), [key]: dest } })).toThrow('HS_LOGS_DIR')
+    }
+  })
+
   it('ignores HS_DEV in a packaged app even for non-ASCII paths with fragments', () => {
     const options = { dev: '1', appPath: path.resolve('用户 #1/app.asar') }
     const url = runtimePaths.rendererUrl({ ...options, isPackaged: true }, 'dashboard')
@@ -27,11 +34,24 @@ describe('Electron runtime directories', () => {
   it('uses persistent userData directories for packaged builds', () => {
     const directories = getRuntimeDirectories({
       isPackaged: true,
+      env: { HS_COPILOT_LOG_DIR: path.resolve('other-logs'), HS_COPILOT_DATA_DIR: path.resolve('other-data') },
       userDataPath: 'C:/Users/test/AppData/Roaming/HS Copilot',
       projectRoot: 'C:/project',
     })
     expect(directories.logs).toBe(path.join('C:/Users/test/AppData/Roaming/HS Copilot', 'logs'))
     expect(directories.data).toBe(path.join('C:/Users/test/AppData/Roaming/HS Copilot', 'data'))
+  })
+
+  it('keeps the selected application paths separate from read-only game logs', () => {
+    const env = { HS_COPILOT_LOG_DIR: path.resolve('应用 日志'), HS_COPILOT_DATA_DIR: path.resolve('数据'), HS_LOGS_DIR: path.resolve('游戏') }
+    const options = { isPackaged: false, projectRoot: path.resolve('dev') }
+    expect(getRuntimeDirectories({ ...options, env })).toEqual({ logs: env.HS_COPILOT_LOG_DIR, data: env.HS_COPILOT_DATA_DIR })
+    expect(getRuntimeDirectories({ ...options, env: { HS_LOGS_DIR: env.HS_LOGS_DIR } }).logs)
+      .toBe(path.join(options.projectRoot, 'runtime', 'logs'))
+  })
+
+  it.each(['HS_COPILOT_LOG_DIR', 'HS_COPILOT_DATA_DIR'])('rejects relative %s instead of using the development default', key => {
+    expect(() => getRuntimeDirectories({ projectRoot: path.resolve('dev'), env: { [key]: './relative' } })).toThrow(key)
   })
 
   it('keeps development logs and database in the project runtime/data directories', () => {

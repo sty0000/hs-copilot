@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 import sys
 from collections.abc import Awaitable, Callable, Iterable
+from typing import BinaryIO
 from pathlib import Path
 
 LOG_NAMES = ("Power.log", "Zone.log", "LoadingScreen.log", "Decks.log", "Arena.log")
@@ -86,6 +88,17 @@ def newest_session(logs_root: str | Path) -> Path | None:
     return max(sessions, key=lambda item: item[0])[1] if sessions else None
 
 
+def _cursor_marker(handle: BinaryIO, end: int) -> bytes:
+    """Detect a rewritten prefix with bounded IO and without retaining log text."""
+    handle.seek(0)
+    marker = hashlib.blake2s(handle.read(min(end, 512)))
+    if end > 512:
+        start = max(512, end - 512)
+        handle.seek(start)
+        marker.update(handle.read(end - start))
+    return marker.digest()
+
+
 class HearthstoneLogWatcher:
     """轮询最新日志会话，只读增量读取并回调原始日志行。"""
 
@@ -105,7 +118,9 @@ class HearthstoneLogWatcher:
         self._offsets: dict[Path, int] = {}
         self.power_mtime: float | None = None
         self.power_reset = False
-        self._power_identity: tuple[int, int] | None = None
+        self.deck_reset = False
+        self._identities: dict[str, tuple[int, int]] = {}
+        self._markers: dict[str, bytes] = {}
         self._stop = asyncio.Event()
 
     @property
@@ -127,6 +142,7 @@ class HearthstoneLogWatcher:
     def _read_events(self) -> list[tuple[str, str, Path]]:
         self.power_mtime = None
         self.power_reset = False
+        self.deck_reset = False
         roots = self.discovered_roots
         events: list[tuple[str, str, Path]] = []
         sessions = [(session, root) for root in roots if (session := newest_session(root))]
@@ -137,6 +153,8 @@ class HearthstoneLogWatcher:
         session, root = max(sessions, key=lambda item: item[0].name)
         if session != self.active_session:
             self._offsets.clear()
+            self._identities.clear()
+            self._markers.clear()
             self.active_session = session
         self.active_root = root
         for name in LOG_NAMES:
@@ -145,10 +163,16 @@ class HearthstoneLogWatcher:
                 with path.open("rb") as handle:
                     stat = os.fstat(handle.fileno())
                     offset = self._offsets.get(path, 0)
-                    if name == "Power.log":
+                    if name in ("Power.log", "Decks.log"):
                         identity = (stat.st_dev, stat.st_ino)
-                        self.power_reset = stat.st_size < offset or identity != self._power_identity
-                        if self.power_reset:
+                        # A truncate followed by a rewrite may already have
+                        # passed our cursor by the next poll, on the same inode.
+                        if (stat.st_size < offset or identity != self._identities.get(name, identity)
+                                or (offset and _cursor_marker(handle, offset) != self._markers[name])):
+                            if name == "Power.log":
+                                self.power_reset = True
+                            else:
+                                self.deck_reset = True
                             offset = 0
                     elif stat.st_size < offset:
                         offset = 0
@@ -156,11 +180,20 @@ class HearthstoneLogWatcher:
                     lines = handle.readlines()
                     # A writer can be halfway through a tag or UTF-8 code point.
                     partial = lines.pop() if lines and not lines[-1].endswith(b"\n") else b""
-                    self._offsets[path] = handle.tell() - len(partial)
+                    end = handle.tell() - len(partial)
+                    if name in ("Power.log", "Decks.log"):
+                        if end != offset or not offset:
+                            self._markers[name] = _cursor_marker(handle, end)
+                        self._identities[name] = identity
+                    self._offsets[path] = end
                 if name == "Power.log":
-                    self._power_identity = identity
                     self.power_mtime = stat.st_mtime
             except OSError:
+                if name == "Decks.log" and name in self._identities:
+                    self.deck_reset = True
+                    self._identities.pop(name)
+                    self._markers.pop(name)
+                    self._offsets.pop(path, None)
                 continue
             for line in lines:
                 events.append((name, line.rstrip(b"\r\n").decode("utf-8", errors="replace"), path))
