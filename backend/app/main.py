@@ -120,6 +120,7 @@ async def diagnostics() -> dict[str, Any]:
     complete = bool(received and deck.complete)
     return {
         "version": app.version, "logs": app.state.logs.status(),
+        "log_discovery": app.state.logs.watcher.discovery,
         "catalog": summary.pop("catalog"),
         "deck": {
             **summary, "received": received, "complete": complete,

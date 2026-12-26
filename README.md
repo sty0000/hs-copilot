@@ -30,7 +30,7 @@ node frontend/node_modules/electron/install.js
 .\start.ps1
 ```
 
-启动失败时按缺失项补装依赖。已有独立 Electron 时可将 `ELECTRON_OVERRIDE_DIST_PATH` 指向对应版本的 `electron.exe` 所在目录。控制台提示服务断开时，检查 8765 端口是否被其他实例占用，查看应用日志目录的 `electron.log` 和 `backend.log`。卡表为空时，在「知识库与速记」中使用「导入本地卡表」，选择可信的单语言 HearthstoneJSON 数组。导入后立即重新匹配本局牌码，映射不全时不显示精确概率。
+启动失败时按缺失项补装依赖。已有独立 Electron 时可将 `ELECTRON_OVERRIDE_DIST_PATH` 指向对应版本的 `electron.exe` 所在目录。控制台提示服务断开时，检查 8765 端口是否被其他实例占用，查看应用日志目录的 `electron.log` 和 `backend.log`。卡表为空时，在控制台顶部的「本地卡库」中使用「导入本地卡表」，选择可信的单语言 HearthstoneJSON 数组。导入后立即重新匹配本局牌码，映射不全时不显示精确概率。
 
 源码版默认将数据保存在 `backend/data`，应用日志保存在 `runtime/logs`。需要隔离环境时，启动前分别设置 `HS_COPILOT_DATA_DIR` 与 `HS_COPILOT_LOG_DIR`，使用本地可写的绝对目录。打包版始终使用 Electron 的用户目录 `userData` 下的 `data` 和 `logs`。这两个写入目录应与只读的游戏日志目录 `HS_LOGS_DIR` 分开。
 
