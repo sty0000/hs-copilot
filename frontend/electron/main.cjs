@@ -2,13 +2,12 @@ const { app, BrowserWindow, globalShortcut, ipcMain } = require('electron')
 const { spawn } = require('child_process')
 const fs = require('fs')
 const path = require('path')
-const { getPythonExecutable, getRuntimeDirectories } = require('./runtime-paths.cjs')
+const { getPythonExecutable, getRuntimeDirectories, rendererUrl } = require('./runtime-paths.cjs')
 
 let overlay
 let dashboard
 let backendProcess
 let overlayInteractive = false
-const isDevelopment = process.env.HS_DEV === '1'
 
 function resourceRoot() {
   return app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..', '..')
@@ -89,8 +88,7 @@ function stopBackend() {
 }
 
 function appUrl(route) {
-  if (isDevelopment) return `http://127.0.0.1:5173/#/${route}`
-  return `file://${path.join(app.getAppPath(), 'dist', 'index.html').replace(/\\/g, '/')}#/${route}`
+  return rendererUrl({ isPackaged: app.isPackaged, dev: process.env.HS_DEV, appPath: app.getAppPath() }, route)
 }
 
 function setOverlayInteraction(ignore) {
@@ -155,6 +153,17 @@ app.whenReady().then(() => {
   globalShortcut.register('Alt+H', toggleOverlay)
   globalShortcut.register('Alt+L', () => setOverlayInteraction(!overlayInteractive))
   globalShortcut.register('Alt+A', () => overlay?.webContents.send('analyze'))
+})
+
+ipcMain.handle('import-cards', async (event, body) => {
+  if (!dashboard || dashboard.isDestroyed() || event.sender !== dashboard.webContents ||
+      event.senderFrame !== dashboard.webContents.mainFrame || event.senderFrame.url !== appUrl('dashboard') ||
+      typeof body !== 'string') throw new Error('Invalid import request')
+  const response = await fetch('http://127.0.0.1:8765/api/knowledge/cards/import', {
+    method: 'POST', body, redirect: 'error',
+    headers: { 'Content-Type': 'application/json', 'X-Card-Import': 'local' },
+  })
+  return { ok: response.ok, result: await response.json() }
 })
 
 ipcMain.on('open-dashboard', () => {

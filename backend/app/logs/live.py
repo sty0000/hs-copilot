@@ -41,6 +41,15 @@ class LiveLogs:
         return {"connected": self._connected, "status": status,
                 "last_event_at": self.last_event_at, "stale_after_seconds": STALE_AFTER_SECONDS}
 
+    def refresh_deck(self) -> None:
+        """Reconcile a queued deck on either input change, without reading new logs."""
+        decks = self.modes.state.decks
+        if decks.dbf_ids and self._resolve_deck:
+            decks.card_ids = self._resolve_deck(decks.dbf_ids)
+            decks.complete = len(decks.card_ids) == len(decks.dbf_ids)
+        self.adapter.sync_deck_size(decks.card_ids if decks.complete else [])
+        self.adapter.sync_revision()
+
     async def poll(self) -> int:
         async with self._lock:
             events = await self.watcher.poll_once()
@@ -72,12 +81,10 @@ class LiveLogs:
                     if name == "Power.log":
                         self.adapter.parse_error = True
                     self._error = True
-            if events:
+            if any(name == "Decks.log" for name, _, _ in events):
+                self.refresh_deck()
+            elif events:
                 decks = self.modes.state.decks
-                if (decks.dbf_ids and not decks.complete and self._resolve_deck
-                        and any(name == "Decks.log" for name, _, _ in events)):
-                    decks.card_ids = self._resolve_deck(decks.dbf_ids)
-                    decks.complete = len(decks.card_ids) == len(decks.dbf_ids)
                 self.adapter.sync_deck_size(decks.card_ids if decks.complete else [])
             self.adapter.log_health = self.status()["status"]
             self.adapter.log_valid_until = (

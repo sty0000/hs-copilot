@@ -9,7 +9,7 @@
     "build": "tsc -b && vite build",
     "electron": "electron electron/main.cjs",
     "test": "vitest run",
-    "package:win": "electron-builder --win portable"
+    "package:win": "powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/build-exe.ps1"
   },
   "dependencies": {
     "@vitejs/plugin-react": "^6.3.1",
@@ -27,67 +27,6 @@
     "electron-builder": "^26.18.0",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
-  },
-  "build": {
-    "appId": "com.hscopilot.desktop",
-    "productName": "HS Copilot",
-    "asar": true,
-    "directories": {
-      "output": "release"
-    },
-    "files": [
-      "dist/**/*",
-      "electron/**/*",
-      "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": "build/icon.ico",
-        "to": "build/icon.ico"
-      },
-      {
-        "from": "../backend",
-        "to": "backend",
-        "filter": [
-          "**/*",
-          "!**/__pycache__/**",
-          "!**/*.pyc",
-          "!tests/**",
-          "!.pytest_cache/**",
-          "!data/cards_zhCN.json",
-          "!data/*.sqlite*",
-          "!requirements-dev.txt"
-        ]
-      },
-      {
-        "from": "../runtime/python-embed",
-        "to": "python",
-        "filter": [
-          "**/*",
-          "!**/__pycache__/**",
-          "!**/*.pyc",
-          "!Lib/site-packages/bin/**"
-        ]
-      },
-      {
-        "from": "../resources",
-        "to": "resources"
-      }
-    ],
-    "win": {
-      "icon": "build/icon.ico",
-      "target": [
-        {
-          "target": "portable",
-          "arch": [
-            "x64"
-          ]
-        }
-      ]
-    },
-    "portable": {
-      "artifactName": "${productName}-${version}-portable.${ext}"
-    }
   },
   "overrides": {
     "tar": "^8.1.4"

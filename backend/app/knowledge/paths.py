@@ -5,7 +5,6 @@ from pathlib import Path
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = BACKEND_ROOT / "data"
-TEMPLATE_DATABASE_PATH = DATA_DIR / "hs-copilot.db"
 
 
 def get_database_path() -> Path:

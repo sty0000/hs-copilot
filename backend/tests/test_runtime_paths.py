@@ -1,8 +1,15 @@
 from __future__ import annotations
 
+import builtins
+import io
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 
 from app import main
+from app.knowledge import paths
 from app.knowledge.engine import KnowledgeStore
 from app.knowledge.paths import get_database_path
 from app.vision.pipeline import get_pipeline_resource_dir
@@ -29,24 +36,49 @@ def test_pipeline_resources_prefer_configured_root_and_fall_back_to_project(monk
     assert project_resources.parent.name == "resources"
 
 
-def test_lifespan_copies_template_database_to_configured_data_directory(monkeypatch, tmp_path):
-    template_db = tmp_path / "template.db"
-    template_store = KnowledgeStore(template_db)
-    try:
-        template_store.seed_defaults()
-        template_store.connection.execute("CREATE TABLE marker(value TEXT NOT NULL)")
-        template_store.connection.execute("INSERT INTO marker(value) VALUES ('template')")
-        template_store.connection.commit()
-    finally:
-        template_store.connection.close()
-
+def test_first_launch_ignores_development_database_and_wal(monkeypatch, tmp_path):
+    template_db = tmp_path / "backend" / "data" / "hs-copilot.db"
+    template_db.parent.mkdir(parents=True)
     target_db = tmp_path / "user-data" / "data" / "hs-copilot.db"
     monkeypatch.setenv("HS_COPILOT_DATA_DIR", str(target_db.parent))
-    monkeypatch.setattr(main, "TEMPLATE_DATABASE_PATH", template_db)
+    monkeypatch.setattr(paths, "DATA_DIR", template_db.parent)
+    monkeypatch.setattr(main, "DATABASE_PATH", template_db)
 
+    def reject_development_access(open_file):
+        def guarded(file, *args, **kwargs):
+            if isinstance(file, (str, Path)):
+                assert Path(file).parent != template_db.parent
+            return open_file(file, *args, **kwargs)
+        return guarded
+
+    with closing(KnowledgeStore(template_db).connection) as source:
+        source.execute("INSERT INTO matches(match_id, notes) VALUES ('private-game', 'private-note')")
+        source.commit()
+        source.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        source.execute("INSERT INTO notes_fts(title, body) VALUES ('private-wal', 'private-body')")
+        source.commit()
+        assert template_db.with_suffix(".db-wal").stat().st_size > 0
+        monkeypatch.setattr(builtins, "open", reject_development_access(builtins.open))
+        monkeypatch.setattr(io, "open", reject_development_access(io.open))
+        monkeypatch.setattr(sqlite3, "connect", reject_development_access(sqlite3.connect))
+
+        with TestClient(main.app) as client:
+            assert client.get("/api/health").status_code == 200
+            assert target_db.is_file()
+            db = main.store.connection
+            for table in ("matches", "notes_fts", "llm_endpoints", "cards"):
+                assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+    assert main.store is None
+
+
+def test_restart_keeps_existing_user_records(monkeypatch, tmp_path):
+    monkeypatch.setenv("HS_COPILOT_DATA_DIR", str(tmp_path / "user-data"))
+    with TestClient(main.app):
+        db = main.store.connection
+        db.execute("INSERT INTO matches(match_id, notes) VALUES ('owned', 'keep this note')")
+        db.commit()
     with TestClient(main.app) as client:
         assert client.get("/api/health").status_code == 200
-        assert target_db.exists()
-        assert target_db.read_bytes() == template_db.read_bytes()
-
+        row = main.store.connection.execute("SELECT notes FROM matches WHERE match_id='owned'").fetchone()
+        assert row["notes"] == "keep this note"
     assert main.store is None
