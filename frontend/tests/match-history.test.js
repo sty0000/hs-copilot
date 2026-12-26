@@ -34,6 +34,10 @@ it('keeps previous records when disabled and counts only wins and losses in the 
   expect(html).toContain('75.0%')
   expect(html).toContain('胜 3 · 负 1 · 平 2 · 未知 1 · 观战 1')
   expect(html).toContain('平 · 观战 · 未知 · 胜 · 负')
+  expect(html).toContain('新 → 旧')
+  expect([...html.matchAll(/data-outcome="(\w+)">([^<]+)/g)].map(m => m.slice(1))).toEqual([
+    ['tie', '平'], ['spectator', '观战'], ['unknown', '未知'], ['win', '胜'], ['loss', '负'],
+  ])
   const noDecisions = render({ ...data, enabled: true, write_error: true, win_rate: null,
     counts: { ...data.counts, win: 0, loss: 0 }, recent: ['tie', 'unknown'] })
   expect(noDecisions).toContain('checked=')

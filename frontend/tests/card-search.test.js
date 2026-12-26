@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { CardMatches, CardSearch, searchCards, searchResults } from '../src/CardSearch'
+import { bindCardSearchShortcut, CardMatches, CardSearch, searchCards, searchResults } from '../src/CardSearch'
 
 const api = 'http://127.0.0.1:8765'
 const card = i => ({ card_id: 'C' + i, name: '名称' + i, text: '效果' + i,
@@ -38,6 +38,39 @@ it('labels local search and reveals the remaining matches after the first three'
   expect(visible).toContain('名称3')
   expect(visible).not.toContain('名称4')
   expect(more).toContain('名称4')
+})
+
+it('reserves Ctrl+F for local lookup only while the desktop dashboard is mounted', () => {
+  const addEventListener = vi.fn(), removeEventListener = vi.fn()
+  const input = { focus: vi.fn(), select: vi.fn(), tagName: 'INPUT', type: 'text' }
+  const field = () => renderToStaticMarkup(createElement(CardSearch, { api }))
+  vi.stubGlobal('window', { addEventListener, removeEventListener })
+  expect(field()).not.toContain('Ctrl+F')
+  expect(bindCardSearchShortcut(input)).toBeUndefined()
+  expect(addEventListener).not.toHaveBeenCalled()
+
+  window.hsCopilot = {}
+  expect(field()).toContain('aria-keyshortcuts="Control+F"')
+  expect(field()).toContain('Ctrl+F')
+  const stop = bindCardSearchShortcut(input)
+  const [[name, find]] = addEventListener.mock.calls
+  expect(name).toBe('keydown')
+  const shortcut = { key: 'f', ctrlKey: true, preventDefault: vi.fn() }
+  for (const override of [
+    { defaultPrevented: true }, { isComposing: true }, { altKey: true }, { metaKey: true },
+    { shiftKey: true }, { ctrlKey: false }, { key: 'g' }, { target: { isContentEditable: true } },
+    ...['INPUT', 'SELECT', 'TEXTAREA'].map(tagName => ({ target: { tagName } })),
+  ]) find({ ...shortcut, ...override })
+  expect(shortcut.preventDefault).not.toHaveBeenCalled()
+  expect(input.focus).not.toHaveBeenCalled()
+  expect(input.select).not.toHaveBeenCalled()
+  find({ ...shortcut, target: { tagName: 'INPUT', type: 'checkbox' } })
+  find({ ...shortcut, key: 'F', target: input })
+  expect(shortcut.preventDefault).toHaveBeenCalledTimes(2)
+  expect(input.focus).toHaveBeenCalledTimes(2)
+  expect(input.select).toHaveBeenCalledTimes(2)
+  stop()
+  expect(removeEventListener).toHaveBeenCalledWith(name, find)
 })
 
 it('debounces locally, encodes the query and limits returned matches to twelve', async () => {

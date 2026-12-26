@@ -79,10 +79,31 @@ export function searchResults({ api, serviceId }: Props, value: string) {
   return <Results key={JSON.stringify([api, serviceId, query])} api={api} query={query} />
 }
 
+export function bindCardSearchShortcut(input: HTMLInputElement) {
+  if (!window.hsCopilot) return
+  const find = (event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.isComposing || !event.ctrlKey || event.altKey ||
+        event.shiftKey || event.metaKey || event.key.toLowerCase() !== 'f') return
+    const target = event.target as HTMLElement | null
+    // The pure-tracker and history checkboxes often retain focus after a toggle.
+    if (target !== input && (target?.isContentEditable || target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' || (target?.tagName === 'INPUT' && (target as HTMLInputElement).type !== 'checkbox'))) return
+    event.preventDefault()
+    input.focus()
+    input.select()
+  }
+  window.addEventListener('keydown', find)
+  return () => window.removeEventListener('keydown', find)
+}
+
 export function CardSearch(props: Props) {
   const [value, setValue] = useState('')
   const [composing, setComposing] = useState(false)
   const input = useRef<HTMLInputElement>(null)
+  const desktop = typeof window !== 'undefined' && !!window.hsCopilot
+  useEffect(() => {
+    if (!composing && input.current) return bindCardSearchShortcut(input.current)
+  }, [composing])
   const clear = () => {
     setValue('')
     input.current?.focus()
@@ -90,6 +111,7 @@ export function CardSearch(props: Props) {
   return <div className="card-search" role="search" aria-label="本机卡库">
     <div className="searchbox"><Search aria-hidden="true" size={17} />
       <input ref={input} role="searchbox" value={value} onChange={event => setValue(event.target.value)}
+        aria-keyshortcuts={desktop ? 'Control+F' : undefined}
         onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
         onKeyDown={e => {
           if (e.key === 'Escape' && !composing && !e.nativeEvent.isComposing && value) {
@@ -98,6 +120,7 @@ export function CardSearch(props: Props) {
           }
         }}
         autoComplete="off" spellCheck={false} aria-label="搜索本机卡牌名称或效果" placeholder="搜索本机卡牌名称或效果" />
+      {desktop && !value && !composing && <kbd aria-hidden="true">Ctrl+F</kbd>}
       {value && <button type="button" aria-label="清除搜索" title="清除搜索 (Esc)" onClick={clear}>
         <X size={15} aria-hidden="true" />
       </button>}
