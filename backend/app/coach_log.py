@@ -13,7 +13,7 @@ from fastapi import HTTPException, Request
 from .game.replay_coach import detailed_coach
 from .game.replay_diff import parse_powerlog
 from .game.powerlog import LOG_RECORD
-from .game.replay_groups import duplicate_groups, fingerprint, is_end, is_start, split_games
+from .game.replay_groups import duplicate_groups, fingerprint, game_build, is_end, is_start, split_games
 
 
 MAX_BYTES = 16 * 1024 * 1024
@@ -58,11 +58,17 @@ def selected_game(data: bytes, game: int, current) -> dict:
     if selected is None or groups.count(groups[game - 1]) != 1:
         raise ValueError("missing or ambiguous game")
     complete = False
-    for line in checked(selected):
+    first_action = None
+    for index, line in enumerate(checked(selected)):
         record = LOG_RECORD.match(line.lstrip("\ufeff"))
         if record["method"] != "DebugPrintPower":
             continue
         body = record["body"].strip()
+        # Setup TRIGGERs can precede BuildNumber. Stop at every other block,
+        # including numeric block types and legacy SubType records.
+        if (first_action is None and body.startswith(("BLOCK_START", "ACTION_START"))
+                and not body.startswith("BLOCK_START BlockType=TRIGGER ")):
+            first_action = index
         if (body.startswith("RESET_GAME") or (complete and not body.startswith(
                 ("TAG_CHANGE ", "BLOCK_END", "ACTION_END")))):
             raise ValueError("ambiguous game boundary")
@@ -84,7 +90,10 @@ def selected_game(data: bytes, game: int, current) -> dict:
     check()
     if replay.games != 1 or replay.errors or replay.completed_games != {1}:
         raise ValueError("incomplete game")
-    return detailed_coach(replay, game=game, check=check)
+    build = game_build(selected[:first_action]) if first_action is not None else "unknown"
+    if build != "unknown" and game_build(selected) != build:
+        raise ValueError("conflicting versions")
+    return detailed_coach(replay, game=game, check=check, build=build)
 
 
 async def review_log(request: Request, adapter) -> dict:
