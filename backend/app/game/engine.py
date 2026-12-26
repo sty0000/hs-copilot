@@ -784,6 +784,7 @@ class StreamingStateAdapter:
                 self.live_evidence.stale_instances.add(eid)
             if isinstance(packet, packets.ChangeEntity):
                 self._non_original.add(eid)
+                self.live_evidence.stale_instances.add(eid)
             self._entity_cards[eid] = packet.card_id or ""
             self._entity_tags.setdefault(eid, {}).update(initial_tags(packet))
             if isinstance(packet, packets.ShowEntity) and packet.card_id and (
@@ -878,14 +879,19 @@ class StreamingStateAdapter:
             self._deck_draws.add(eid)
         if tag == T.CONTROLLER and tags.get(tag) and tags[tag] != value:
             self._non_original.add(eid)
+            self.live_evidence.stale_instances.add(eid)
             if eid in self._concealed_ids or previous_zone in (Zone.HAND, Zone.DECK, Zone.SECRET):
                 # Control alone cannot reveal an identity from a private packet.
                 self._entity_cards.pop(eid, None)
                 self._concealed_ids.add(eid)
+        if tag == T.CREATOR and tags.get(tag) and tags[tag] != value:
+            self.live_evidence.stale_instances.add(eid)
         if value and tag in (T.CREATOR, T.COPIED_FROM_ENTITY_ID, T.TRANSFORMED_FROM_CARD,
                              T.PENDING_TRANSFORM_TO_CARD, T.TRANSFORM, T.TIMES_BEEN_TRANSFORMED,
                              T.REAL_TIME_TRANSFORM):
             self._non_original.add(eid)
+            if tag != T.CREATOR:
+                self.live_evidence.stale_instances.add(eid)
             if tag in (T.CREATOR, T.COPIED_FROM_ENTITY_ID):
                 self._opponent_plays.pop(eid, None)
         if tag == T.CURRENT_PLAYER and eid in self._player_entities and value == 1:
