@@ -73,7 +73,7 @@ function startBackend() {
   const logFd = fs.openSync(backendLogPath, 'a')
   const dataDirectory = runtimeDirectories().data
   fs.mkdirSync(dataDirectory, { recursive: true })
-  backendProcess = spawn(python, ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8765'], {
+  backendProcess = spawn(python, ['-B', '-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8765'], {
     cwd: backendDirectory,
     env: { ...process.env, HS_COPILOT_ROOT: root, HS_COPILOT_DATA_DIR: dataDirectory, PYTHONPATH: backendDirectory },
     windowsHide: true,

@@ -11,6 +11,10 @@
 
 ## 快速开始
 
+已有 Windows x64 本地候选包时，先阅读[便携 ZIP 首启、升级与回退说明](docs/WINDOWS_CANDIDATE.md)。将整个包解压到新目录，运行根目录的 `HS Copilot.exe`。包内含桌面和后端运行时，首次使用无需安装以下开发依赖。
+
+### 从源码运行
+
 Windows x64 源码版建议使用 Python 3.13 与 Node.js 22。首次安装在仓库根目录打开 PowerShell，以下步骤可能联网下载依赖和 Electron 运行时。
 
 ```powershell
@@ -101,7 +105,7 @@ Decks.log 中的 Finding Game With Deck 记录提供本局套牌代码，收藏�
 
 ## 本地 llama.cpp
 
-已部署的运行时文件位于忽略的 `runtime/`：`runtime/llama-cpp/` 存放 `llama-server.exe`，`runtime/models/` 存放 GGUF。后端仅接受 loopback `127.0.0.1:8080` 的受管服务，且只会停止自身启动的进程。
+源码版可选的本地模型文件放在忽略的 `runtime/` 目录中。`runtime/llama-cpp/` 存放 `llama-server.exe`，`runtime/models/` 存放 GGUF。后端仅接受 loopback `127.0.0.1:8080` 的受管服务，且只会停止自身启动的进程。便携候选包不含模型或推理服务程序。
 
 - `GET /api/llm/llama/status`：读取配置/运行状态。
 - `POST /api/llm/llama/start`：启动受管 `llama-server` 并注册 `llama-local`。
@@ -116,6 +120,8 @@ Decks.log 中的 Finding Game With Deck 记录提供本局套牌代码，收藏�
 开发环境默认使用 `backend/data/hs-copilot.db`，可通过后端环境变量 `HS_COPILOT_DATA_DIR` 指定独立目录。打包版使用 Electron 用户目录下的 `data`，首次运行建立空卡库，升级沿用用户数据。控制台的「导入本地卡表」接受单语言 HearthstoneJSON 数组。请选用可信文件并填入对应补丁版本。同 ID 更新，未涉及的牌保留。没有可用卡表时只能记数量，无法给出逐张精确概率。
 
 ### 本地分发检查
+
+使用已缓存的官方 Electron 压缩包构建离线 ZIP 时，参见[候选包构建步骤](docs/WINDOWS_CANDIDATE.md#离线构建)。下列 Electron Builder 命令适用于单独的 EXE 构建流程。
 
 构建前需有 Git、项目 `.venv`、已安装的前端依赖与准备好的 Windows x64 CPython 3.13 嵌入式运行时。在仓库根目录运行 `.\scripts\build-exe.ps1 -StageOnly`，只构建界面并在新目录准备资源。检查输出目录中的 `files.txt` 清单。完整构建省略 `-StageOnly`，需要 Electron Builder 的本地工具与对应 Electron 资源，只生成本地文件。不要分发旧目录或开发数据。
 
