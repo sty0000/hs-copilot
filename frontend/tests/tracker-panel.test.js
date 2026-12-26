@@ -1,7 +1,7 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { TrackerPanel } from '../src/TrackerPanel'
+import { publicPlays, TrackerPanel } from '../src/TrackerPanel'
 import { canAnalyze } from '../src/logHealth'
 import { requestOverlayAnalysis, TrackerRow } from '../src/main'
 
@@ -112,6 +112,30 @@ describe('public overlay', () => {
     expect(html(true, data)).toEqual(page)
   })
 
+  it('partitions confirmed plays without changing order or merging repeated and shared cards', () => {
+    const first = Object.freeze({ turn: 1, side: 'me', card_id: 'A' })
+    const other = Object.freeze({ ...first, turn: 2, side: 'opponent' })
+    const again = Object.freeze({ ...first, turn: 3 })
+    const data = { ...tracker, opponent_played_counts: { A: 1 }, play_history: Object.freeze([first, other, again]) }
+    expect(publicPlays(data)).toEqual({ all: [again, other, first], me: [again, first], opponent: [other] })
+    expect(publicPlays({ ...data, play_history: [first] }).opponent).toEqual([])
+    // Validate both sides before filtering, even when only our plays are requested.
+    expect(publicPlays({ ...data, play_history: [first, other, other] })).toEqual({ all: [], me: [], opponent: [] })
+  })
+
+  it('defaults to all confirmed events, counts only the timeline and folds card totals', () => {
+    const page = html(true, { ...tracker, play_history: [{ turn: 1, side: 'me', card_id: 'A' }] })
+    const radios = page.match(/<input [^>]*type="radio"[^>]*>/g)
+    expect(radios).toHaveLength(3)
+    expect(radios.map(tag => tag.match(/value="([^"]+)"/)[1])).toEqual(['all', 'me', 'opponent'])
+    const group = radios[0].match(/name="([^"]+)"/)[1]
+    expect(radios.every(tag => tag.includes(`name="${group}"`))).toBe(true)
+    expect(radios.filter(tag => tag.includes('checked'))).toEqual([radios[0]])
+    expect(page.replace(/<[^>]+>|\s/g, '')).toContain('全部1己方1对方0')
+    expect(page).toMatch(/<details(?![^>]*\bopen\b)[^>]*><summary>按牌名汇总/)
+    expect(page).toContain('免费牌 ×2')
+  })
+
   it('keeps the public totals without projecting missing, malformed or unconfirmed plays', () => {
     const play = { turn: 4, side: 'opponent', card_id: 'B' }
     for (const play_history of [
@@ -120,7 +144,7 @@ describe('public overlay', () => {
       ...[0, -1, 1.2, '3', undefined].map(turn => [{ ...play, turn }]),
     ]) {
       const page = html(true, { ...tracker, play_history })
-      expect(page).not.toMatch(/play-history|PRIVATE/)
+      expect(page).not.toMatch(/play-history|PRIVATE|type="radio"|按牌名汇总/)
       if (play_history && play_history.length !== 0) expect(page).toContain('逐条记录无法核对')
       expect(page).toContain('免费牌 ×2')
     }
