@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
 import type { ReferenceState } from './deckReference'
+import { useCardInspector } from './CardInspector'
 import './tracker.css'
 
 type Odds = { card_id: string; remaining: number; next_draw: number | null; within_draws: number | null }
@@ -64,9 +65,9 @@ export function TurnStrip({ tracker, turn, live }: { tracker: PublicTracker; tur
   </div>
 }
 
-export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, pinned }: {
+export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, pinned, snapshot }: {
   tracker: PublicTracker; turn: number; live: boolean; reference?: ReferenceState; referenceFailed?: boolean
-  pinned?: boolean
+  pinned?: boolean; snapshot?: string
 }) {
   const [layout, setLayout] = useState(readLayout)
   const [temporary, setTemporary] = useState(false)
@@ -91,9 +92,14 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   const cost = (id: string) => faces[id]?.cost ?? Infinity
   const rows = [...cards].sort((a, b) =>
     cost(a.card_id) - cost(b.card_id) || name(a.card_id).localeCompare(name(b.card_id), 'zh-CN'))
-  const played = (counts: Record<string, number> = {}) =>
-    Object.entries(counts).map(([id, n]) => name(id) + (n > 1 ? ' ×' + n : '')).join('、') || '暂无'
   const compact = layout === 'compact' || (layout === 'auto' && rows.length > 10)
+  const inspector = useCardInspector(JSON.stringify([snapshot, live, manual, compact, estimate]))
+  function played(side: string, counts: Record<string, number> = {}) {
+    const entries = Object.entries(counts)
+    return <p className="played-cards">{side} · {entries.length ? entries.map(([id, n], i) =>
+      <React.Fragment key={id}>{i > 0 && '、'}{inspector.label(id, name(id), side, n)}</React.Fragment>
+    ) : '暂无'}</p>
+  }
   const groups = live && deck?.exact === true && Number.isSafeInteger(deck.draws) && deck.draws >= 1
     ? groupedOdds(rows) : []
   const visibleOdds = groups.length > 0
@@ -103,7 +109,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   const slots = ordered ? held_cards : [...held_cards].sort((a, b) => b.turns - a.turns)
   return <section className="tracker-panel" aria-label="公开记牌">
     {!pinned && <TurnStrip turn={turn} live={live} tracker={tracker} />}
-    <details open className="deck-list">
+    <details open className="deck-list" onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
       <summary>剩余牌表{rows.length > 0 && ` · ${rows.length} 种`} <small>{manual ? '本局手选 · 仅估算'
         : !live ? '上次快照' : visibleOdds ? '均匀抽牌概率' : deck?.exact && !rows.length ? '牌库已空' : '牌表待核实'}</small></summary>
       <select className="deck-layout" aria-label="余牌布局" value={layout}
@@ -116,7 +122,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
           style={{ gridTemplateRows: `repeat(${Math.ceil(rows.length / 2)}, var(--row-height))` }}>
           {rows.map(row => <li key={row.card_id}>
             <span>{faces[row.card_id]?.cost ?? '—'}</span>
-            <span title={name(row.card_id)}>{name(row.card_id)}</span>
+            {inspector.label(row.card_id, name(row.card_id))}
             <b>×{row.remaining}</b>
           </li>)}
         </ol>
@@ -129,7 +135,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
       </> : rows.length > 0 ? <div className="deck-scroll">
         <table><thead><tr><th>费用</th><th>卡牌</th><th>余</th>{!manual && <><th>下抽</th><th>{deck?.draws} 抽内</th></>}</tr></thead>
           <tbody>{rows.map(row => <tr key={row.card_id}>
-            <td>{faces[row.card_id]?.cost ?? '—'}</td><td title={name(row.card_id)}>{name(row.card_id)}</td>
+            <td>{faces[row.card_id]?.cost ?? '—'}</td><td>{inspector.label(row.card_id, name(row.card_id))}</td>
             <td>×{row.remaining}</td>{!manual && <><td>{visibleOdds ? odds(row.next_draw) : '—'}</td>
             <td>{visibleOdds ? odds(row.within_draws) : '—'}</td></>}
           </tr>)}</tbody>
@@ -145,8 +151,9 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
     {secret_slots.map((slot, index) => <p key={index}>奥秘候选 {index + 1} · {slot.candidates.map(t => triggers[t]).join(' / ')}
       {!!slot.excluded.length && <small> 已排除 {slot.excluded.map(t => triggers[t]).join('、')}</small>}
     </p>)}
-    <details><summary>双方公开出牌</summary>
-      <p>己方 · {played(tracker.own_played_counts)}</p><p>对方 · {played(tracker.opponent_played_counts)}</p>
+    <details onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}><summary>双方公开出牌</summary>
+      {played('己方', tracker.own_played_counts)}{played('对方', tracker.opponent_played_counts)}
     </details>
+    {inspector.popup}
   </section>
 }

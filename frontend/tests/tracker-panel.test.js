@@ -85,7 +85,7 @@ describe('public overlay', () => {
   it('shows anonymous slots, public plays, counter pairs and trigger families', () => {
     const page = html(true)
     for (const label of ['01:19', '场攻 2 / 5', '疲劳 0 / 1', '3 回合 · 回手', '免费牌 ×2', '对方 · 随从', '已排除 施法必触发']) {
-      expect(page).toContain(label)
+      expect(page.replace(/<[^>]+>/g, '')).toContain(label)
     }
     expect(page).not.toContain('PRIVATE')
     expect(html(false)).not.toContain('01:19')
