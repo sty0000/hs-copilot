@@ -208,6 +208,53 @@ describe('public overlay', () => {
     }
   })
 
+  it('lists board returns by destination without linking anonymous names or inferring current positions', () => {
+    const return_history = Object.freeze([
+      { turn: null, side: 'me', card_id: 'B', destination: 'HAND' },
+      { turn: 4, side: 'opponent', card_id: null, destination: 'DECK', name: 'PRIVATE', position: 'HIDDEN' },
+      { turn: 5, side: 'opponent', card_id: 'B', destination: 'HAND' },
+    ])
+    const data = { faces: tracker.faces, return_history }
+    const page = html(true, data)
+    expect(page).toContain('<details class="return-records"><summary>回手与回牌库 · 3')
+    expect(page).toContain('按离场时控制方筛选')
+    expect(page).toContain('不表示当前位置')
+    expect(page).not.toMatch(/PRIVATE|HIDDEN|洗牌|death-history|play-history/)
+    expect(page.replace(/<[^>]+>|\s/g, '')).toContain('全部3己方1对方2')
+    const list = page.match(/<ol class="return-history".*?<\/ol>/)[0]
+    expect(list.replace(/<[^>]+>/g, '')).toBe('第 5 回合对方回手随从第 4 回合对方回牌库牌名未知回合未知己方回手随从')
+    expect(list.match(/class="card-label"/g)).toHaveLength(2)
+    expect(list).toContain('<span>牌名未知</span>')
+    expect(html(false, data)).toContain('上次快照 · 新 → 旧')
+    expect(html(true, data)).toEqual(page)
+  })
+
+  it('keeps all three history filters independent and ignores destination on other events', () => {
+    const event = { turn: 3, side: 'me', card_id: 'A', destination: 'HAND' }
+    const page = html(true, { ...tracker, play_history: [event], death_history: [event], return_history: [event] })
+    const radios = [...page.matchAll(/<input [^>]*type="radio"[^>]*name="([^"]+)"[^>]*>/g)]
+    expect(radios).toHaveLength(9)
+    expect(new Set(radios.filter(m => m[0].includes('checked')).map(m => m[1])).size).toBe(3)
+    expect(page).toContain('class="return-filter"')
+    expect(page.match(/<span>回手<\/span>/g)).toHaveLength(1)
+  })
+
+  it('hides absent and empty returns and suppresses the entire list when a row is invalid', () => {
+    expect(html(true)).not.toContain('return-records')
+    expect(html(true, { return_history: [] })).not.toContain('return-records')
+    const good = { turn: 3, side: 'me', card_id: 'DONT_RENDER', destination: 'HAND' }
+    for (const return_history of [
+      null, {}, [null], [good, { ...good, turn: 0 }], [good, { ...good, side: 'other' }],
+      [good, { ...good, card_id: ' ' }], ...[undefined, null, 'hand', 'SECRET', 'GRAVEYARD', 1]
+        .map(destination => [good, { ...good, destination }]),
+    ]) {
+      const page = html(true, { ...tracker, return_history })
+      expect(page).toContain('回手与回牌库记录无法核对')
+      expect(page).not.toMatch(/return-filter|return-history|DONT_RENDER/)
+      expect(page).toContain('免费牌 ×2')
+    }
+  })
+
   it('blocks every analysis mode in tracker-only mode before fetch', async () => {
     const state = { tracker_only: true, log_status: { status: 'live', connected: true, last_event_at: Date.now()/1000, stale_after_seconds: 30 } }
     const fetch = vi.fn()

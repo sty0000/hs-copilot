@@ -20,6 +20,7 @@ class TrackerCounters:
         # One row per resolved use, not per instance. Never retain event payloads.
         self.plays: list[tuple[int | None, str, str]] = []
         self.deaths: list[tuple[int | None, str, str | None]] = []
+        self.returns: list[tuple[int | None, str, str | None, str]] = []
         self.enemy_fatigue = 0
         self.secrets: dict[int, set[str]] = {}
 
@@ -60,6 +61,10 @@ class TrackerCounters:
             "death_history": [
                 {"turn": turn, "side": side, "card_id": card_id}
                 for turn, side, card_id in self.deaths
+            ],
+            "return_history": [
+                {"turn": turn, "side": side, "card_id": card_id, "destination": destination}
+                for turn, side, card_id, destination in self.returns
             ],
             "board_attack": [sum(max(0, card.attack) for card in side)
                              for side in (state.board, state.opponent_board)],

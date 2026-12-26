@@ -7,6 +7,7 @@ import './tracker.css'
 type Odds = { card_id: string; remaining: number; next_draw: number | null; within_draws: number | null }
 type HistoryEntry = { turn: number | null; side: 'me' | 'opponent'; card_id: string | null }
 type PublicPlay = HistoryEntry & { card_id: string }
+type BoardReturn = HistoryEntry & { destination: 'HAND' | 'DECK' }
 const sources = { deck: '抽取', returned: '回手', generated: '生成', unknown: '来源未知' }
 const triggers = { spell: '施法必触发', minion: '下怪必触发', attack: '攻击相关', other: '其他' }
 type Trigger = keyof typeof triggers
@@ -32,6 +33,7 @@ export type PublicTracker = {
   opponent_played_counts?: Record<string, number>
   play_history?: PublicPlay[]
   death_history?: HistoryEntry[]
+  return_history?: BoardReturn[]
   secret_slots?: { candidates: Trigger[]; excluded: Trigger[] }[]
 }
 
@@ -132,19 +134,24 @@ export function publicPlays(tracker: PublicTracker) {
   return bySide(recentPlays(tracker))
 }
 
-function publicDeaths(history: PublicTracker['death_history']) {
-  // A summon can die without ever being played from hand. Keep anonymous deaths anonymous.
+function boardHistory<T extends HistoryEntry>(history: T[] | undefined, extraCheck?: (row: T) => boolean) {
+  // A summon can leave play without ever having been played from hand.
   if (!Array.isArray(history)) return null
-  for (const row of history) if (!validEntry(row)) return null
+  for (const row of history) if (!validEntry(row) || (extraCheck && !extraCheck(row))) return null
   return bySide(history.slice().reverse())
 }
 
 const playSides = { all: '全部', me: '己方', opponent: '对方' }
 type PlaySide = keyof typeof playSides
+const historyLabels = {
+  play: { title: '已确认出牌', filter: '按打出方筛选', empty: '出牌明细，可查看下方汇总。' },
+  death: { title: '随从死亡记录', filter: '按死亡时控制方筛选', empty: '随从死亡记录。' },
+  return: { title: '回手与回牌库', filter: '按离场时控制方筛选', empty: '回手或回牌库记录。' },
+}
 
 function HistoryList({ kind, entries, name, inspector, totals }: {
-  kind: 'play' | 'death'
-  entries: Record<PlaySide, HistoryEntry[]>
+  kind: keyof typeof historyLabels
+  entries: Record<PlaySide, (HistoryEntry | BoardReturn)[]>
   name: (id: string) => string
   inspector: ReturnType<typeof useCardInspector>
   totals?: (side: PublicPlay['side']) => React.ReactNode
@@ -152,10 +159,9 @@ function HistoryList({ kind, entries, name, inspector, totals }: {
   const group = React.useId()
   const [side, select] = useState<PlaySide>('all')
   const rows = entries[side]
-  const title = kind === 'play' ? '已确认出牌' : '随从死亡记录'
+  const { title, filter, empty } = historyLabels[kind]
   return <>
-    <div className={`${kind}-filter`} role="radiogroup"
-      aria-label={kind === 'play' ? '按打出方筛选' : '按死亡时控制方筛选'}>
+    <div className={`${kind}-filter`} data-history-filter role="radiogroup" aria-label={filter}>
       {(['all', 'me', 'opponent'] as const).map(value =>
         <label key={value}>
           <input type="radio" name={group} value={value} checked={side === value}
@@ -164,18 +170,21 @@ function HistoryList({ kind, entries, name, inspector, totals }: {
         </label>)}
     </div>
     {rows.length > 0
-      ? <ol className={`${kind}-history`} key={side} tabIndex={0}
+      ? <ol className={`${kind}-history`} data-history-list key={side} tabIndex={0}
         aria-label={`${side === 'all' ? '' : playSides[side]}${title}，从新到旧`}>
-        {rows.map(({ turn, side: player, card_id }, i) => {
+        {rows.map((row, i) => {
+          const { turn, side: player, card_id } = row
           const index = rows.length - i - 1
           return <li key={index}>
             <span>{turn === null ? '回合未知' : `第 ${turn} 回合`}</span>
             <b data-side={player}>{playSides[player]}</b>
+            {kind === 'return' && 'destination' in row &&
+              <span>{row.destination === 'HAND' ? '回手' : '回牌库'}</span>}
             {card_id === null ? <span>牌名未知</span> : inspector.label(card_id, name(card_id), `${kind}-${side}-${index}`)}
           </li>
         })}
       </ol>
-      : <p role="status">暂无{playSides[side]}{kind === 'play' ? '出牌明细，可查看下方汇总。' : '随从死亡记录。'}</p>}
+      : <p role="status">暂无{playSides[side]}{empty}</p>}
     {totals && <details className="play-totals" onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
       <summary>按牌名汇总</summary>
       {side !== 'opponent' && totals('me')}
@@ -222,7 +231,9 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   const recent = live && draws ? draws : []
   const plays = publicPlays(tracker)
   const history = plays.all
-  const deaths = publicDeaths(tracker.death_history)
+  const deaths = boardHistory(tracker.death_history)
+  const returns = boardHistory(tracker.return_history, row =>
+    row.destination === 'HAND' || row.destination === 'DECK')
   const drawText = recent.map(e => name(e.card_id)).join('、')
   const rowStyle = (row: Odds) => ({
     className: row.remaining === 0 ? 'depleted' : undefined,
@@ -330,6 +341,16 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
       {!deaths ? <p role="status">死亡记录无法核对。</p>
         : deaths.all.length === 0 ? <p>暂无已确认的随从死亡。</p>
         : <HistoryList kind="death" key={playScope} entries={deaths} name={name} inspector={inspector} />}
+    </details>}
+    {tracker.return_history !== undefined && returns?.all.length !== 0 && <details className="return-records"
+      onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
+      <summary>回手与回牌库{returns && ` · ${returns.all.length}`}
+        <small>{!live && '上次快照'}{returns && (live ? '新 → 旧' : ' · 新 → 旧')}</small>
+      </summary>
+      {returns ? <>
+        <p><small>仅列随从离场时的控制方、公开牌名和去向，不表示当前位置。</small></p>
+        <HistoryList kind="return" key={playScope} entries={returns} name={name} inspector={inspector} />
+      </> : <p role="status">回手与回牌库记录无法核对。</p>}
     </details>}
     {inspector.popup}
   </section>
