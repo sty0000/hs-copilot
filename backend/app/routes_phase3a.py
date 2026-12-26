@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 from typing import Any
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -42,7 +43,10 @@ def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter,
     deck = mode_adapter.state.decks
     counts, exact = adapter.instances.remaining(deck.card_ids)
     size = adapter.state.deck_size
-    exact = (exact and deck.complete and sum(counts.values()) == size
+    fresh = (adapter.log_health in (None, "live") and not adapter.deck_unavailable
+             and (adapter.log_valid_until is None or time.time() < adapter.log_valid_until))
+    exact = (exact and bool(deck.card_ids) and deck.complete and fresh and not adapter.state.game_over
+             and sum(counts.values()) == size
              and not adapter.awaiting_player and not adapter.parse_error)
     return {
         "deck_size": size, "draws": draws, "exact": exact,

@@ -1,0 +1,16 @@
+.startup {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin: 14px auto 0;
+  max-width: 1180px;
+  color: #afbed7;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.startup strong { color: #f6ca73; font-weight: 500; }
+@media (max-width: 620px) {
+  .dashboard .dash-header { flex-wrap: wrap; gap: 8px; }
+  .dashboard .dash-header .badge { margin-left: 0; }
+}

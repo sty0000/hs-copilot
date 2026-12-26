@@ -12,18 +12,32 @@ function getPythonExecutable({ isPackaged, resourceRoot }) {
     : path.join(resourceRoot, '.venv', 'Scripts', 'python.exe')
 }
 
-function getRuntimeDirectories({ isPackaged, userDataPath, projectRoot }) {
-  if (isPackaged) {
-    return {
-      logs: path.join(userDataPath, 'logs'),
-      data: path.join(userDataPath, 'data'),
+function getRuntimeDirectories({ isPackaged, userDataPath, projectRoot, env = {} }) {
+  function directory(key, fallback) {
+    const value = env[key]
+    if (value === undefined) return fallback
+    if (!path.isAbsolute(value) || (process.platform === 'win32' && !path.parse(value).root.includes(':'))) {
+      throw new Error(`${key} must be an absolute local directory`)
+    }
+    return path.normalize(value)
+  }
+  const dirs = isPackaged ? {
+    logs: path.join(userDataPath, 'logs'),
+    data: path.join(userDataPath, 'data'),
+  } : {
+    logs: directory('HS_COPILOT_LOG_DIR', path.join(projectRoot, 'runtime', 'logs')),
+    data: directory('HS_COPILOT_DATA_DIR', path.join(projectRoot, 'backend', 'data')),
+  }
+  if (env.HS_LOGS_DIR) {
+    const gameLogs = directory('HS_LOGS_DIR')
+    for (const dir of Object.values(dirs)) {
+      const relative = path.relative(gameLogs, dir)
+      if (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) {
+        throw new Error('Keep application data and logs outside HS_LOGS_DIR')
+      }
     }
   }
-
-  return {
-    logs: path.join(projectRoot, 'runtime', 'logs'),
-    data: path.join(projectRoot, 'backend', 'data'),
-  }
+  return dirs
 }
 
 module.exports = { getPythonExecutable, getRuntimeDirectories, rendererUrl }

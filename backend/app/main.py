@@ -16,7 +16,7 @@ from app.llm import AsyncDAG, DAGNode, LLMEndpoint, LLMRequest, LLMRouter, sched
 from app.llm.llama_manager import LlamaServerManager
 from app.logs import HearthstoneLogWatcher, LogModeAdapter
 from app.logs.live import LiveLogs
-from app.routes_phase3a import add_phase3a_routes, begin_analysis, coach_guard, state_snapshot
+from app.routes_phase3a import add_phase3a_routes, begin_analysis, coach_guard, remaining_deck, state_snapshot
 from app.training import qlora_config
 
 
@@ -97,6 +97,23 @@ class LogEventRequest(BaseModel):
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     return {"status": "ok", "offline": True, "endpoint": router.active}
+
+
+@app.get("/api/diagnostics")
+async def diagnostics() -> dict[str, Any]:
+    deck = mode_adapter.state.decks
+    summary = _require_store().catalog_diagnostics(deck.dbf_ids, deck.card_ids)
+    received = len(deck.dbf_ids or deck.card_ids)
+    complete = bool(received and deck.complete)
+    return {
+        "version": app.version, "logs": app.state.logs.status(),
+        "catalog": summary.pop("catalog"),
+        "deck": {
+            **summary, "received": received, "complete": complete,
+            "expected": deck.expected_size or (received if complete or deck.dbf_ids else None),
+            "exact": remaining_deck(adapter, mode_adapter)["exact"],
+        },
+    }
 
 
 @app.get("/api/state")

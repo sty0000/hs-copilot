@@ -409,6 +409,7 @@ class StreamingStateAdapter:
         self.mode_epoch = 0
         self.state_revision = 0
         self.log_health: str | None = None
+        self.deck_unavailable = False
         self.log_valid_until: float | None = None
         self.reset()
 
@@ -454,6 +455,7 @@ class StreamingStateAdapter:
             self.log_health = "stale"
         extra = (
             self.mode_epoch, self.parse_error, self.awaiting_player, self.action_player, self.log_health, self._loaded_ids,
+            self.deck_unavailable,
             self.counters.enemy_fatigue, tuple(self.completed_steps[-20:]), self.opponent_evidence(),
             tuple((slot, tuple(sorted(excluded))) for slot, excluded in self.counters.secrets.items()),
             tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn)
@@ -512,10 +514,10 @@ class StreamingStateAdapter:
             self.last_gated_summary = None
             return False
 
-    def sync_deck_size(self, initial: list[str] | None = None) -> None:
+    def sync_deck_size(self, initial: list[str] | None = None, *, expected_size: int | None = None) -> None:
         if initial is not None:
             self._loaded_ids = tuple(initial)
-            self._starting_size = len(initial) or 30
+            self._starting_size = len(initial) or expected_size or 30
         if self._has_deck_snapshot:
             # A reconnect may have omitted all earlier draw transitions. After
             # the opening entity dump only count current friendly deck slots.

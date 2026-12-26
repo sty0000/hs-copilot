@@ -21,6 +21,7 @@ class LiveLogs:
         self.watcher, self.adapter, self.modes = watcher, adapter, modes
         self._lock = asyncio.Lock()
         self._session: Path | None = None
+        self._deck_in_play = None
         self.last_event_at: float | None = None
         self._connected = False
         self._error = False
@@ -47,7 +48,7 @@ class LiveLogs:
         if decks.dbf_ids and self._resolve_deck:
             decks.card_ids = self._resolve_deck(decks.dbf_ids)
             decks.complete = len(decks.card_ids) == len(decks.dbf_ids)
-        self.adapter.sync_deck_size(decks.card_ids if decks.complete else [])
+        self.adapter.sync_deck_size(decks.card_ids if decks.complete else [], expected_size=decks.expected_size)
         self.adapter.sync_revision()
 
     async def poll(self) -> int:
@@ -57,12 +58,26 @@ class LiveLogs:
             # the same visible position as the previous batch.
             if self.adapter.log_valid_until is not None and time.time() >= self.adapter.log_valid_until:
                 self.adapter.sync_revision()
-            if self._session != self.watcher.active_session or self.watcher.power_reset:
+            session_changed = self._session != self.watcher.active_session
+            # An observed end can be followed by a new queue selection before
+            # Power.log rotates. Its lines have already passed the Decks cursor.
+            queued_next = (self.adapter.state.game_over and self._deck_in_play is not None
+                           and self._deck_in_play is not self.modes.state.decks)
+            if session_changed or self.watcher.power_reset:
+                self._deck_in_play = None
                 self.adapter.reset()
-                if self._session != self.watcher.active_session:
+                if session_changed:
                     self.modes.reset()
                 self._session = self.watcher.active_session
                 self.last_event_at = None
+            if self.watcher.deck_reset or (self.watcher.power_reset and not queued_next):
+                self.modes.reset_deck()
+                self.adapter.state.ranked_deck_id = None
+                self.adapter.state.game_mode = self.modes.state.mode
+            # Power.log is consumed before Decks.log. A selection arriving in
+            # the same poll as GAME_OVER must not replace the finished game's
+            # known deck. On first attach, both logs can contain old history.
+            had_game = self._deck_in_play is not None
             mtime = self.watcher.power_mtime
             self._connected = mtime is not None
             self._error = False
@@ -70,9 +85,14 @@ class LiveLogs:
             for name, line, _ in events:
                 try:
                     if name == "Power.log":
+                        previous = self.adapter.state
                         if self.adapter.consume_power_line(line):
                             # Reading an old session at startup must not make it fresh.
                             self.last_event_at = event_time
+                        if previous is not self.adapter.state and self._deck_in_play is self.modes.state.decks:
+                            self.modes.reset_deck()
+                        if previous is not self.adapter.state:
+                            self._deck_in_play = self.modes.state.decks
                     else:
                         mode = self.modes.apply(name, line)
                         self.adapter.state.game_mode = mode.mode
@@ -81,12 +101,16 @@ class LiveLogs:
                     if name == "Power.log":
                         self.adapter.parse_error = True
                     self._error = True
-            if any(name == "Decks.log" for name, _, _ in events):
+            if self.watcher.deck_reset or self.watcher.power_reset or any(name == "Decks.log" for name, _, _ in events):
                 self.refresh_deck()
             elif events:
                 decks = self.modes.state.decks
-                self.adapter.sync_deck_size(decks.card_ids if decks.complete else [])
+                self.adapter.sync_deck_size(decks.card_ids if decks.complete else [], expected_size=decks.expected_size)
+            if self.last_event_at is not None and (not self.adapter.state.game_over or not had_game):
+                self._deck_in_play = self.modes.state.decks
+                self.adapter.state.ranked_deck_id = self._deck_in_play.ranked_deck_id
             self.adapter.log_health = self.status()["status"]
+            self.adapter.deck_unavailable = self.adapter.log_health != "live"
             self.adapter.log_valid_until = (
                 self.last_event_at + STALE_AFTER_SECONDS if self.last_event_at is not None else None
             )
@@ -103,6 +127,7 @@ class LiveLogs:
                 # A transient file/session failure must not kill the polling task.
                 self._error = True
                 self.adapter.log_health = "error"
+                self.adapter.deck_unavailable = True
                 self.adapter.sync_revision()
                 self.adapter.last_gated_summary = None
                 logging.warning("Log poll failed (%s)", type(exc).__name__)

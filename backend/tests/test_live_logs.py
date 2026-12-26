@@ -400,7 +400,9 @@ def assert_no_odds(report):
 @pytest.mark.asyncio
 async def test_declared_forty_card_list_waits_through_idle_poll_and_rejects_overflow(poll_deck):
     cards = [f"CardID=C{i}" for i in range(40)]
-    assert_no_odds(await poll_deck("selectedDeckId=abc DeckSize=40", *cards[:30]))
+    prefix = await poll_deck("selectedDeckId=abc DeckSize=40", *cards[:30])
+    assert prefix["deck_size"] == 40
+    assert_no_odds(prefix)
     assert_no_odds(await poll_deck())
     report = await poll_deck(*cards[30:])
     assert report["exact"] and report["deck_size"] == len(report["cards"]) == 40
@@ -463,6 +465,117 @@ async def test_only_queued_deck_code_is_resolved_against_isolated_public_catalog
         assert not logs.modes.state.decks.card_ids and not logs.modes.state.decks.complete
     finally:
         db.connection.close()
+
+
+@pytest.mark.asyncio
+async def test_queue_before_power_preserves_unmapped_size_until_catalog_arrives(power):
+    code = DeckCodec.encode(list(range(1, 41)), [42])
+    decks = power.with_name("Decks.log")
+    decks.write_text(f"Finding Game With Deck:\n### new\n# Deck ID: 19\n{code}\n", encoding="utf8")
+    catalog = {}
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter(),
+                    lambda ids: [catalog[i] for i in ids] if catalog else [])
+    await logs.poll()
+    assert logs.adapter.deck_unavailable
+    assert logs.adapter.state.deck_size == 40 and not logs.adapter._loaded_ids
+    power.write_bytes(b"GAME_START match_id=test\nDRAW entity_id=10 card_id=C1\n")
+    await logs.poll()
+    assert logs.adapter.state.deck_size == 39 and not logs.adapter._loaded_ids
+    assert_no_odds(state_snapshot(logs.adapter, logs.modes)["live_tracker"]["remaining_deck"])
+    catalog.update({i: f"C{i}" for i in range(1, 41)})
+    logs.refresh_deck()
+    assert state_snapshot(logs.adapter, logs.modes)["live_tracker"]["remaining_deck"]["exact"]
+    assert len(logs.adapter._loaded_ids) == 40
+
+
+@pytest.mark.asyncio
+async def test_deck_disappearance_reconnect_and_rewrite_clear_earlier_cards(power):
+    power.write_bytes(b"GAME_START match_id=x\n")
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter())
+    deck = power.with_name("Decks.log")
+    first = b"selectedDeckId=one DeckSize=30\n" + b"CardID=C\n" * 30
+    deck.write_bytes(first)
+    await logs.poll()
+    assert logs.adapter._loaded_ids == ("C",) * 30
+    deck.rename(power.with_name("Decks.old"))
+    await logs.poll()
+    assert not logs.adapter._loaded_ids and logs.adapter.state.ranked_deck_id is None
+    deck.write_bytes(first.replace(b"=C", b"=D"))
+    await logs.poll()
+    assert logs.adapter._loaded_ids == ("D",) * 30
+    deck.write_bytes(first.replace(b"=C", b"=E"))
+    await logs.poll()
+    assert logs.adapter._loaded_ids == ("E",) * 30
+    deck.write_bytes(b"selectedDeckId=two DeckSize=40\n")
+    await logs.poll()
+    assert not logs.adapter._loaded_ids and logs.adapter.state.deck_size == 40
+    assert_no_odds(state_snapshot(logs.adapter, logs.modes)["live_tracker"]["remaining_deck"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rotate", [False, True])
+@pytest.mark.parametrize("same_poll", [False, True])
+async def test_reselected_json_deck_can_repeat_id_between_games(power, rotate, same_poll):
+    decks = power.with_name("Decks.log")
+    first = b'{"deckId":"repeat","cards":[{"id":"C","count":30}]}\n'
+    decks.write_bytes(first)
+    power.write_bytes(b"GAME_START match_id=one\n")
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter())
+    await logs.poll()
+    with power.open("ab") as handle:
+        handle.write(b"GAME_OVER\n")
+    if not same_poll:
+        await logs.poll()
+    with decks.open("ab") as handle:
+        handle.write(first.replace(b'"C"', b'"D"'))
+    await logs.poll()
+    with power.open("wb" if rotate else "ab") as handle:
+        handle.write(b"GAME_START match_id=two\nDRAW entity_id=8 card_id=D\n")
+    await logs.poll()
+    report = state_snapshot(logs.adapter, logs.modes)["live_tracker"]["remaining_deck"]
+    assert report["exact"] and report["deck_size"] == 29
+    assert logs.adapter._loaded_ids == ("D",) * 30
+
+
+@pytest.mark.asyncio
+async def test_next_queue_survives_power_rotation_after_game_end(power):
+    power.write_bytes(b"GAME_START match_id=a\n")
+    decks = power.with_name("Decks.log")
+    decks.write_bytes(b"selectedDeckId=one DeckSize=30\n" + b"CardID=C\n" * 30)
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter())
+    await logs.poll()
+    with power.open("ab") as handle:
+        handle.write(b"GAME_OVER\n")
+    await logs.poll()
+    with decks.open("ab") as handle:
+        handle.write(b"selectedDeckId=two DeckSize=40\n" + b"CardID=D\n" * 40)
+    await logs.poll()
+    assert_no_odds(state_snapshot(logs.adapter, logs.modes)["live_tracker"]["remaining_deck"])
+    power.write_bytes(b"GAME_START match_id=b\nDRAW card_id=D entity_id=2\n")
+    await logs.poll()
+    report = state_snapshot(logs.adapter, logs.modes)["live_tracker"]["remaining_deck"]
+    assert report["exact"] and report["deck_size"] == 39
+    assert logs.adapter._loaded_ids == ("D",) * 40
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rotate", [False, True])
+async def test_new_power_game_cannot_reuse_previous_deck(power, rotate):
+    power.write_bytes(b"GAME_START match_id=a\n")
+    power.with_name("Decks.log").write_bytes(b"selectedDeckId=x DeckSize=30\n" + b"CardID=C\n" * 30)
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter())
+    await logs.poll()
+    assert state_snapshot(logs.adapter, logs.modes)["live_tracker"]["remaining_deck"]["exact"]
+    if rotate:
+        power.rename(power.with_name("Power.old"))
+        await logs.poll()
+        assert logs.adapter.deck_unavailable
+        assert_no_odds(state_snapshot(logs.adapter, logs.modes)["live_tracker"]["remaining_deck"])
+    with power.open("ab") as handle:
+        handle.write(b"GAME_START match_id=b\n")
+    await logs.poll()
+    assert not logs.adapter._loaded_ids and not logs.modes.state.decks.card_ids
+    assert_no_odds(state_snapshot(logs.adapter, logs.modes)["live_tracker"]["remaining_deck"])
 
 
 @pytest.mark.asyncio

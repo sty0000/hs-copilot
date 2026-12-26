@@ -70,6 +70,7 @@ class DecksLogParser:
                 if (len(heroes) == 1 and sum(n for _, n in cards) in {30, 40}
                         and all(0 < dbf < 2**31 and n > 0 for dbf, n in cards)):
                     self.state.dbf_ids = [dbf for dbf, n in cards for _ in range(n)]
+                    self.state.expected_size = len(self.state.dbf_ids)
             return self.state
         try:
             data = json.loads(text)
@@ -77,12 +78,14 @@ class DecksLogParser:
             data = None
         if isinstance(data, dict):
             deck_id = data.get("deckId", data.get("deck_id", data.get("selectedDeckId")))
+            cards = data.get("cards", data.get("cardIds"))
             if deck_id is not None:
-                if str(deck_id) != self.state.ranked_deck_id:
+                # A fresh selection can reuse the previous ID, including when
+                # the player queues the same deck twice in a row.
+                if str(deck_id) != self.state.ranked_deck_id or isinstance(cards, list):
                     self.state = DeckLogState(ranked_deck_id=str(deck_id), complete=False, listing_open=True)
             if data.get("name") or data.get("deckName"):
                 self.state.deck_name = str(data.get("name", data.get("deckName")))
-            cards = data.get("cards", data.get("cardIds"))
             if isinstance(cards, list):
                 ids = []
                 for item in cards:
@@ -95,6 +98,7 @@ class DecksLogParser:
                 self.state.dbf_ids = []
                 self.state.listing_open = False
                 self.state.card_ids = ids
+                self.state.expected_size = len(ids) if len(ids) in (30, 40) else None
                 self.state.complete = bool(ids)
             return self.state
         match = re.search(r"(?:selected|active|current)[_ ]?deck(?:id)?\s*[=:]\s*[\"']?([\w-]+)", text, re.I)
@@ -206,6 +210,12 @@ class LogModeAdapter:
         self.decks = DecksLogParser()
         self.arena = ArenaLogParser()
         self.state = LogModeState()
+
+    def reset_deck(self) -> None:
+        self.decks = DecksLogParser()
+        self.state.decks = self.decks.state
+        if self.state.mode == MODE_RANKED:
+            self.state.mode = MODE_UNKNOWN
 
     def apply(self, log_name: str, line: str) -> LogModeState:
         if log_name.lower() == "decks.log":
