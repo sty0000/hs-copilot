@@ -248,7 +248,9 @@ def add_phase3a_routes(
             raise HTTPException(status_code=415, detail="需要 JSON 格式")
         try:
             payload = await request.json()
-            return import_local_cards(get_store(), payload)
+            result = import_local_cards(get_store(), payload)
+            request.app.state.logs.refresh_deck()
+            return result
         except (json.JSONDecodeError, UnicodeError, OverflowError, RecursionError) as exc:
             raise HTTPException(status_code=422, detail="卡表内容无效") from exc
         except ValueError as exc:
