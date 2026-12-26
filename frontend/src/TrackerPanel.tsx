@@ -207,7 +207,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
       {(temporary || unsaved || sessionOnly) && <p role="status">牌表设置仅本次生效。</p>}
       {rows.length > 0 && compact ? <>
         <ol className="deck-grid" aria-label="按费用从低到高，先左栏后右栏" tabIndex={0}
-          style={{ gridTemplateRows: `repeat(${Math.ceil(rows.length / 2)}, var(--row-height))` }}>
+          style={{ '--deck-rows': Math.ceil(rows.length / 2) } as React.CSSProperties}>
           {rows.map(row => <li key={row.card_id} {...rowStyle(row)}>
             <span>{faces[row.card_id]?.cost ?? '—'}</span>
             {inspector.label(row.card_id, name(row.card_id))}
