@@ -27,9 +27,14 @@ it('puts tracker controls, search and history before optional tools', () => {
     expect(page.indexOf(text)).toBeLessThan(page.indexOf('更多工具'))
   }
   expect(page).toContain('<details class="extra-tools">')
+  expect(page).toContain('<details class="quick-notes">')
+  expect(page).toContain('aria-label="速记标题"')
+  expect(page).toContain('aria-label="速记内容"')
+  expect(page).not.toContain('Ctrl+F')
   vi.stubGlobal('window', { hsCopilot: {} })
   const desktop = renderToStaticMarkup(createElement(Dashboard))
   expect(desktop).toContain('Alt+H')
+  expect(desktop).toContain('Ctrl+F')
   expect(desktop).not.toContain('href="#/overlay"')
 })
 
@@ -46,7 +51,11 @@ it('reports incomplete mappings by copy, with recovery steps and no raw log path
 it('distinguishes live exact data from a stale or disconnected log', () => {
   const complete = { ...data, deck: { received: 40, expected: 40, mapped: 40, missing: 0, ambiguous: 0, complete: true, exact: true } }
   expect(render(complete)).toContain('精确概率可用')
-  expect(render({ ...complete, logs: { ...data.logs, last_event_at: 1 } })).toContain('精确概率暂停')
+  expect(render(complete)).toContain('有余牌时显示下一抽和未来 2 至 10 抽')
+  const stale = render({ ...complete, logs: { ...data.logs, last_event_at: 1 } })
+  expect(stale).toContain('精确概率暂停')
+  expect(stale).toContain('>已停滞</span>')
+  expect(render({ ...complete, logs: { ...data.logs, status: 'waiting' } })).toContain('>等待对局</span>')
   expect(render({ ...complete, logs: { ...data.logs, connected: false } })).toContain('日志目录')
 })
 

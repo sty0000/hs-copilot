@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Activity, AlertTriangle, BrainCircuit, Check, Copy, Gauge, Library, PackageOpen, Plus, Radio, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Swords, Trash2, Upload } from 'lucide-react'
+import { Activity, AlertTriangle, BookOpen, BrainCircuit, Check, Copy, Gauge, Library, PackageOpen, PanelsTopLeft, Plus, Radio, RefreshCw, Settings2, ShieldCheck, Swords, Trash2, Upload } from 'lucide-react'
 import { motion } from 'framer-motion'
 import { TrackerPanel, TurnStrip, type PublicTracker } from './TrackerPanel'
 import { drawScope, useRecentDraws } from './recentDraws'
@@ -625,24 +625,37 @@ export function Dashboard() {
         onChange={e => void trackerMode.setEnabled(e.target.checked)} />
       纯记牌模式
       <small>{trackerMode.busy ? '切换中' : trackerMode.error ? '服务不可用，已暂停战术功能' :
-        !trackerMode.known ? '正在确认服务状态' : trackerMode.pure ? '分析与复盘已停用' : '仅本次服务有效'}</small>
+        !trackerMode.known ? '正在确认服务状态' : trackerMode.pure ? '分析与复盘已停用 · 仅本次服务' : '开启后停用分析与复盘'}</small>
     </label>
     {typeof window !== 'undefined' && window.hsCopilot
       ? <button className="primary-btn" onClick={() => window.hsCopilot?.toggleOverlay()}>
-          <Swords size={16} /> 显示 / 隐藏悬浮窗 <kbd>Alt+H</kbd>
+          <PanelsTopLeft size={17} aria-hidden="true" /> 显示 / 隐藏悬浮窗 <kbd>Alt+H</kbd>
         </button>
-      : <a className="primary-btn" href="#/overlay"><Swords size={16} /> 查看悬浮窗</a>}
-    </>}>
-      <div className="brand"><Sparkles size={20} /><span>HS//COPILOT <em>CONTROL CENTER</em></span></div>
-    </StartupDiagnostics>
-    <OverlaySettings />
-    <DeckPreview api={API} />
+      : <a className="primary-btn" href="#/overlay"><PanelsTopLeft size={17} aria-hidden="true" /> 查看悬浮窗</a>}
+    </>} />
+    <div className="tracker-settings">
+      <OverlaySettings />
+      <DeckPreview api={API} />
+    </div>
     {status && <div className="statusline">{status}</div>}
     <div className="dashboard-grid tracker-tools">
-      <article><div className="card-title"><Search /> 查牌与速记</div><CardSearch api={API} serviceId={serviceId} /><form className="note-form" onSubmit={addNote}><input value={note.title} onChange={event => setNote({ ...note, title: event.target.value })} placeholder="速记标题" required /><textarea value={note.body} onChange={event => setNote({ ...note, body: event.target.value })} placeholder="机制或复盘结论" required /><button className="ghost-btn">保存速记</button></form></article>
+      <article>
+        <h2><BookOpen aria-hidden="true" />查牌与速记</h2>
+        <CardSearch api={API} serviceId={serviceId} />
+        <details className="quick-notes">
+          <summary>写一条速记</summary>
+          <form className="note-form" onSubmit={addNote}>
+            <input value={note.title} onChange={event => setNote({ ...note, title: event.target.value })}
+              aria-label="速记标题" placeholder="速记标题" required />
+            <textarea value={note.body} onChange={event => setNote({ ...note, body: event.target.value })}
+              aria-label="速记内容" placeholder="机制或复盘结论" required />
+            <button className="ghost-btn">保存速记</button>
+          </form>
+        </details>
+      </article>
       <MatchHistory api={API} />
     </div>
-    <details className="extra-tools" open={!trackerMode.pure}>
+    <details className="extra-tools">
       <summary>更多工具 · 构筑、复盘、开包与设置</summary>
       {(dataFailed || endpointsFailed || packsFailed || catalogFailed) && <div role="status" className="statusline">
         部分工具数据未更新
@@ -672,7 +685,7 @@ export function Dashboard() {
         </>}
       </div>
     </details>
-    <footer className="dash-footer"><ShieldCheck size={14} /> 只读日志、局部图片与离线统计；未操作真实客户端。</footer></main>
+    <footer className="dash-footer"><ShieldCheck size={15} aria-hidden="true" /> 记牌仅读取本机日志，战绩保存在本机。</footer></main>
 }
 function App() {
   const [route, setRoute] = useState(() => location.hash)

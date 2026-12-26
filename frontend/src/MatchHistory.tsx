@@ -79,26 +79,38 @@ export function watchHistory(api: string, update: (view: View) => void) {
 }
 
 export function HistoryCard({ view, onChange }: { view: View; onChange: (enabled: boolean) => void }) {
-  return <article>
-    <div className="card-title"><Trophy />本地战绩</div>
+  return <article className="history-card">
+    <div className="history-heading">
+      <h2><Trophy aria-hidden="true" />本地战绩</h2>
+      {typeof view !== 'string' && <label className="tracker-switch">
+        <input type="checkbox" checked={view.enabled} onChange={e => onChange(e.target.checked)} />
+        保存基础战绩
+      </label>}
+    </div>
     {typeof view === 'string'
       ? <div role="status" className="notice">{view === 'unavailable' ? '无法确认保存设置，正在重试'
         : view === 'saving' ? '正在更新保存设置' : '正在读取本地战绩'}</div>
       : <>
-        <label className="tracker-switch">
-          <input type="checkbox" checked={view.enabled} onChange={e => onChange(e.target.checked)} />
-          保存基础战绩
-        </label>
         {view.write_error && <div role="alert" className="notice">有战绩未能写入，统计可能不完整</div>}
-        <div className="list-row">
-          <span>胜率（胜负共 {view.counts.win + view.counts.loss} 局）</span>
-          <strong>{view.win_rate === null ? '—' : (view.win_rate * 100).toFixed(1) + '%'}</strong>
+        <div className="history-overview">
+          <div>
+            <span>胜率（胜负共 {view.counts.win + view.counts.loss} 局）</span>
+            <strong>{view.win_rate === null ? '—' : (view.win_rate * 100).toFixed(1) + '%'}</strong>
+          </div>
+          <div>
+            <span>{outcomes.map(key => labels[key] + ' ' + view.counts[key]).join(' · ')}</span>
+            {view.recent.length
+              ? <div className="recent-games" role="group"
+                  aria-label={'最近（新到旧） ' + view.recent.map(key => labels[key]).join(' · ')}>
+                  <span aria-hidden="true">新 → 旧</span>
+                  {view.recent.map((key, index) =>
+                    <span aria-hidden="true" data-outcome={key} key={index}>{labels[key]}</span>)}
+                </div>
+              : <p>暂无已保存对局</p>}
+          </div>
         </div>
-        <div className="list-row"><span>{outcomes.map(key => labels[key] + ' ' + view.counts[key]).join(' · ')}</span></div>
-        <p className="muted">{view.recent.length
-          ? '最近（新到旧） ' + view.recent.map(key => labels[key]).join(' · ') : '暂无已保存对局'}</p>
       </>}
-    <p className="muted">开启后，读到的完整对局会在本机去重保存，包括启动时重读的日志。关闭后保留已有战绩。</p>
+    <p className="muted">开启后自动去重保存完整对局，包括启动时重读的日志。关闭后保留已有战绩。</p>
   </article>
 }
 

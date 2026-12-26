@@ -1,18 +1,18 @@
 import React from 'react'
 
-const labels = {
+export const logLabels = {
   disconnected: '未连接', waiting: '等待对局', live: '同步中',
   stale: '已停滞', error: '读取异常',
 }
 
 export type LogStatus = {
   connected: boolean
-  status: keyof typeof labels
+  status: keyof typeof logLabels
   last_event_at: number | null
   stale_after_seconds: number
 }
 
-export function logState(logs?: LogStatus, now = Date.now()): keyof typeof labels {
+export function logState(logs?: LogStatus, now = Date.now()): keyof typeof logLabels {
   if (logs?.status === 'error') return 'error'
   if (!logs?.connected) return 'disconnected'
   if (logs.status !== 'live') return logs.status
@@ -49,7 +49,7 @@ export function LogHealth({ online, logs, pure }: { online: boolean; logs?: LogS
   const status = online ? logState(logs) : 'disconnected'
   const time = logs?.last_event_at ? new Date(logs.last_event_at * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—'
   return <div className="notice" role="status">
-    服务{online ? '已连接' : '离线'} · 日志{labels[status]} · 最近事件 {time}
+    服务{online ? '已连接' : '离线'} · 日志{logLabels[status]} · 最近事件 {time}
     {!pure && status !== 'live' && <div>战术建议已暂停，等待有效对局日志</div>}
   </div>
 }

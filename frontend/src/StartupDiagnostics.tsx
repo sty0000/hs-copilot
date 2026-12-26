@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { Layers, Library, Radio, RefreshCw } from 'lucide-react'
 import { CardImport } from './CardImport'
-import { logState, type LogStatus } from './logHealth'
+import { logLabels, logState, type LogStatus } from './logHealth'
 import './startup.css'
 
 type Diagnostics = {
@@ -22,7 +22,7 @@ const logHints = {
   waiting: '等待对局开始或确认行动方',
   stale: '已停滞，检查日志是否仍在写入',
   error: '读取异常，检查日志格式和权限后重新开局',
-  live: '同步中',
+  live: '正在读取对局事件。',
 }
 
 export function watchDiagnostics(api: string, update: (value: Diagnostics | null) => void) {
@@ -78,9 +78,9 @@ function LogSetup({ data, refresh }: SetupProps) {
   const time = logs.last_event_at ? new Date(logs.last_event_at * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—'
   const source = discovery?.source === 'override' ? '指定目录' : '自动发现'
   return <>
-    <h2><Radio />游戏日志 <span data-ready={phase === 'live'}>{phase === 'live' ? '同步中' : '待同步'}</span></h2>
-    <b>{discovery ? source + ' · ' : ''}最近事件 {time}</b>
-    <p>{logGuide(discovery, phase)}</p>
+    <h2><Radio />游戏日志 <span data-ready={phase === 'live'}>{logLabels[phase]}</span></h2>
+    <b>最近事件 {time}</b>
+    <p>{discovery ? source + ' · ' : ''}{logGuide(discovery, phase)}</p>
     <div className="setup-tools">
       <details>
         <summary>日志目录设置</summary>
@@ -137,7 +137,7 @@ function DeckStatus({ data }: SetupProps) {
     <p>{!deck.received ? '选择套牌并排队后自动识别。只编辑套牌不会切换本局牌表。'
       : !ready ? '卡表缺失或有冲突，暂不计算逐牌概率。'
       : !deck.complete ? '等待完整牌表。若持续缺失，请重新选择套牌并排队。'
-      : exact ? '概率按均匀抽牌计算，可在悬浮窗查看下一抽和未来 3 抽。'
+      : exact ? '有余牌时显示下一抽和未来 2 至 10 抽的均匀抽取概率。'
       : phase !== 'live' ? '等待日志同步和有效对局。' : '等待换牌结束、有效行动选项及可核实的牌库数量。'}</p>
   </>
 }
@@ -154,22 +154,33 @@ export function DiagnosticsSummary({ data, api = '', refresh }: SetupProps & { a
   </section>
 }
 
-export function StartupDiagnostics({ api, children, controls }: {
-  api: string; children: React.ReactNode; controls: React.ReactNode
+export function StartupDiagnostics({ api, controls }: {
+  api: string; controls: React.ReactNode
 }) {
   const [data, setData] = useState<Diagnostics | null>()
   const [attempt, retry] = useState(0)
   useEffect(() => watchDiagnostics(api, setData), [api, attempt])
   return <>
-    <header className="dash-header">{children}
-      <span className={`badge ${data ? 'green' : 'gold'}`} role="status">
-        {data === undefined ? '连接中' : data ? `本机服务在线 · v${data.version}` : '本机服务离线'}
-      </span>
-    </header>
-    <div className="setup-title">
-      <div><h1>构筑记牌器</h1><p>只读本机日志 · 桌面版按 <kbd>Alt+L</kbd> 锁定或解除鼠标穿透</p></div>
+    <header className="setup-title">
+      <div className="app-name">
+        <svg aria-hidden="true" viewBox="0 0 48 48" width="48" height="48" fill="none">
+          <rect x="2" y="11" width="25" height="32" rx="5" transform="rotate(-12 2 11)" fill="#5182b9" />
+          <rect x="19" y="4" width="25" height="34" rx="5" transform="rotate(7 19 4)"
+            fill="#aad5ff" stroke="#0d1119" strokeWidth="2" />
+          <path d="m30 13 6 10-9 8-5-10Z" fill="#23446b" />
+        </svg>
+        <div>
+          <div className="app-identity">
+            <span>HS Copilot</span>
+            <span className="service-state" role="status" data-online={!!data}>
+              {data === undefined ? '连接中' : data ? `本机服务在线 · v${data.version}` : '本机服务离线'}
+            </span>
+          </div>
+          <h1>构筑记牌器</h1>
+        </div>
+      </div>
       {controls}
-    </div>
+    </header>
     <DiagnosticsSummary data={data} api={api} refresh={() => retry(n => n + 1)} />
   </>
 }

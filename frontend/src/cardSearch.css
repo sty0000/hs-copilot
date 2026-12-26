@@ -1,5 +1,6 @@
 .card-search { font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 .card-search .searchbox {
+  container-type: inline-size;
   padding: 0 6px 0 11px; border-radius: 9px; color: #b7c5da; background: #0e1520;
   border: 1px solid #48576c; gap: 9px;
 }
@@ -9,6 +10,13 @@
   background: transparent; font: inherit; font-size: 14px; min-width: 0; padding: 8px 0;
 }
 .card-search .searchbox input::placeholder { color: #a3b2c7; }
+.card-search .searchbox kbd {
+  flex: none; margin-right: 3px; padding: 1px 6px; border-radius: 5px;
+  border: 1px solid #48576c; font: inherit; font-size: 12px;
+}
+@container (max-width: 280px) {
+  .card-search .searchbox kbd { display: none; }
+}
 .card-search button, .card-search summary {
   border: 0; background: none; color: #a8ceff; font: inherit;
   padding: 6px 0; cursor: pointer; border-radius: 5px;
