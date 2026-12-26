@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { isDeckCode, LIBRARY_KEY, readVersions, removeVersion, saveVersion, type SavedDeck } from './deckVersions'
 import './deckPreview.css'
 
 type DeckRow = {
@@ -24,7 +25,7 @@ type Preview = {
 export function singleDeckCode(text: string) {
   if (text.length > 16384) throw new Error('内容过长，请只粘贴套牌码。')
   const lines = text.split(/[\r\n]/).map(line => line.trim()).filter(line => line && !line.startsWith('#'))
-  if (lines.length !== 1 || lines[0].length > 1024 || !/^AA[A-Za-z0-9+/]+={0,2}$/.test(lines[0])) {
+  if (lines.length !== 1 || !isDeckCode(lines[0])) {
     throw new Error('请粘贴一个套牌码，或包含该牌码的游戏导出文本。')
   }
   return lines[0]
@@ -110,28 +111,89 @@ export function DeckPreview({ api }: { api: string }) {
   const [deck, setDeck] = useState<Preview>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [versions, setVersions] = useState<SavedDeck[]>([])
+  const [selected, setSelected] = useState<SavedDeck>()
+  const [name, setName] = useState('')
+  const [writing, setWriting] = useState(false)
+  const [confirmRemove, setConfirmRemove] = useState(false)
+  const [storageError, setStorageError] = useState('')
+  const [notice, setNotice] = useState('')
   const current = useRef<AbortController | null>(null)
   function cancel() {
     current.current?.abort()
     current.current = null
   }
-  useEffect(() => cancel, [])
-  function edit(value: string) {
+  useEffect(() => {
+    const refresh = () => {
+      try {
+        setVersions(readVersions())
+        setStorageError('')
+      } catch (e) {
+        setVersions([])
+        setStorageError(e instanceof Error ? e.message : '无法读取已存版本。')
+      }
+    }
+    const changed = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== LIBRARY_KEY) return
+      resetPreview()
+      setSelected(undefined)
+      refresh()
+      setNotice('其他窗口更新了套牌，请重新选择或校验。')
+    }
+    refresh()
+    window.addEventListener('storage', changed)
+    return () => {
+      cancel()
+      window.removeEventListener('storage', changed)
+    }
+  }, [])
+  function resetPreview() {
     cancel()
-    setText(value)
     setBusy(false)
     setError('')
+    setStorageError('')
     setDeck(undefined)
+    setConfirmRemove(false)
+    setNotice('')
   }
-  async function check() {
-    cancel()
+  function edit(value: string) {
+    resetPreview()
+    setText(value)
+  }
+  function choose(id: number) {
+    const entry = versions.find(row => row.id === id)
+    setSelected(entry)
+    if (entry) void check(entry.code)
+    else resetPreview()
+  }
+  async function updateLibrary() {
+    setWriting(true)
+    setNotice('')
+    setStorageError('')
+    try {
+      if (selected && confirmRemove) {
+        setVersions(await removeVersion(selected))
+        resetPreview()
+        setSelected(undefined)
+        setNotice('已移除该版本。')
+      } else if (!selected && deck) {
+        setVersions(await saveVersion(name, singleDeckCode(text)))
+        setNotice('已保存到当前设备。')
+      }
+    } catch (e) {
+      setStorageError(e instanceof Error ? e.message : '套牌版本操作失败。')
+    } finally {
+      setWriting(false)
+      setConfirmRemove(false)
+    }
+  }
+  async function check(value: string) {
+    resetPreview()
     const controller = current.current = new AbortController()
     const timeout = setTimeout(() => controller.abort(), 6000)
     setBusy(true)
-    setError('')
-    setDeck(undefined)
     try {
-      const result = await requestPreview(api, text, controller.signal)
+      const result = await requestPreview(api, value, controller.signal)
       if (current.current !== controller) return
       if (controller.signal.aborted) throw new Error('请求超时，请重试。')
       setDeck(result)
@@ -148,18 +210,43 @@ export function DeckPreview({ api }: { api: string }) {
     }
   }
   return <details className="deck-preview">
-    <summary>粘贴套牌码 <small>标准 / 狂野 · 30 或 40 张</small></summary>
+    <summary>粘贴套牌码 <small>标准 / 狂野 · 30 或 40 张{versions.length > 0 && ` · 已存 ${versions.length} 版`}</small></summary>
     <div className="deck-preview-body">
       <div>
-        <textarea aria-label="套牌码或游戏导出文本" rows={4} value={text} spellCheck={false}
+        {!!versions.length && <label className="version-field">本机套牌
+          <select value={selected?.id ?? 0} disabled={writing} onChange={e => choose(Number(e.target.value))}>
+            <option value="0">粘贴新套牌 / 返回草稿</option>
+            {versions.map(row => <option value={row.id} key={row.id}>#{row.id} · {row.name}</option>)}
+          </select>
+        </label>}
+        <textarea aria-label={selected ? '已保存的套牌码' : '套牌码或游戏导出文本'} rows={4}
+          value={selected?.code ?? text} readOnly={!!selected || writing} spellCheck={false}
           placeholder="粘贴一个套牌码，或游戏里复制的整段套牌文本"
           onChange={event => edit(event.target.value)} />
         <div className="button-row">
-          <button className="primary-btn" disabled={!text.trim() || busy} onClick={() => void check()}>
-            {busy ? '校验中…' : '校验并预览'}
+          <button className="primary-btn" disabled={(!selected && !text.trim()) || busy || writing}
+            onClick={() => void check(selected?.code ?? text)}>
+            {busy ? '校验中…' : selected ? '重新校验' : '校验并预览'}
           </button>
-          <button className="ghost-btn" disabled={!text} onClick={() => edit('')}>清空</button>
+          {selected ? <>
+            <button className="ghost-btn" disabled={writing} onClick={() => choose(0)}>返回草稿</button>
+            <button className="ghost-btn" disabled={writing} onClick={() => setConfirmRemove(!confirmRemove)}>
+              {confirmRemove ? '取消移除' : '移除'}
+            </button>
+          </> : <button className="ghost-btn" disabled={!text || writing} onClick={() => { edit(''); setName('') }}>清空</button>}
         </div>
+        {selected && confirmRemove && <button className="ghost-btn remove-version" disabled={writing}
+          onClick={() => void updateLibrary()}>确认移除 #{selected.id} · {selected.name}</button>}
+        {deck && !selected && <div className="save-version">
+          <div className="version-field">
+            <input aria-label="本机版本名称" value={name} maxLength={24} disabled={writing}
+              onChange={e => setName(e.target.value)} placeholder="版本名，如 节奏法 · 第二版" />
+            <button className="ghost-btn" disabled={!name.trim() || writing} onClick={() => void updateLibrary()}>保存版本</button>
+          </div>
+          <p>仅在当前应用资料中保存版本号、名称和牌码，最多 60 版。</p>
+        </div>}
+        {notice && <p role="status">{notice}</p>}
+        {storageError && <p role="alert">{storageError}</p>}
         <p>仅在本机校验牌码结构，不判断当前环境合法性。预览不会更换本局牌表或影响抽牌概率。</p>
         {error && <p role="alert">{error}</p>}
       </div>

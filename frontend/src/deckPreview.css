@@ -7,6 +7,11 @@
 .deck-preview p { margin: 6px 0; color: #adbed7; font-size: 13px; line-height: 1.6; }
 .deck-preview p[role=alert] { color: #f6ca73; }
 .deck-preview button:disabled { opacity: .55; cursor: default; }
+.deck-preview .version-field { display: flex; gap: 10px; align-items: center; margin-bottom: 8px; font-size: 13px; }
+.version-field input, .version-field select { flex: 1; min-width: 0; padding: 9px; border: 1px solid #32435d; border-radius: 7px; color: inherit; background: #0e141f; }
+.deck-preview .save-version { border-top: 1px solid #293449; margin-top: 14px; padding-top: 14px; }
+.deck-preview .remove-version { margin-top: 8px; color: #ffaca0; overflow-wrap: anywhere; max-width: 100%; }
+.deck-preview p[role=status] { color: #83eac1; }
 .deck-result h3, .deck-result h4 { margin: 0; font-size: 15px; }
 .deck-result h4 { padding: 10px 0 5px; color: #d5dded; font-size: 13px; }
 .deck-preview-scroll { overflow: auto; max-height: 270px; }
