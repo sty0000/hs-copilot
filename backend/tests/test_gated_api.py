@@ -11,7 +11,7 @@ from app.llm import LLMRouter
 
 
 class FakeCompletion:
-    def __init__(self, text: str = '{"choice_id":0,"play_around":false,"reason":"fake"}', *, finish_reason: str | None = None, delay: float = 0) -> None:
+    def __init__(self, text: str = '{"choice_id":0,"play_around":false,"reason":"fake"}', *, finish_reason: str | None = "stop", delay: float = 0) -> None:
         self.text = text
         self.finish_reason = finish_reason
         self.delay = delay
@@ -363,6 +363,8 @@ def test_gated_api_threat_payload_applies_gate2_penalty_and_gate3_alerts(client,
     "completion, expected_reason",
     [
         (FakeCompletion('{"choice_id":0,"play_around":false,"reason":"x"}', finish_reason="length"), "truncated"),
+        (FakeCompletion(finish_reason=None), "unfinished"),
+        (FakeCompletion(finish_reason="content_filter"), "unfinished"),
         (FakeCompletion("not-json"), "invalid_schema"),
         (FakeCompletion('{"choice_id":0,"play_around":false,"reason":"x"}', delay=0.05), "timeout"),
     ],

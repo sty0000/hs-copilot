@@ -40,7 +40,7 @@ class OfflineRouter(LLMRouter):
 
     async def complete(self, request, endpoint):
         self.prompts.append(request.prompt)
-        return {"text": self.reply, "status_code": 200}
+        return {"text": self.reply, "status_code": 200, "finish_reason": "stop"}
 
 
 @pytest.fixture

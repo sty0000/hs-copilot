@@ -244,7 +244,7 @@ class PromptRecorder:
     async def complete(self, request: LLMRequest, endpoint: str) -> dict[str, str]:
         assert endpoint == "offline" and isinstance(request, LLMRequest)
         self.prompts.append(request.prompt)
-        return {"text": '{"choice_id":0,"play_around":false,"reason":"offline"}'}
+        return {"text": '{"choice_id":0,"play_around":false,"reason":"offline"}', "finish_reason": "stop"}
 
 
 def gate3_prompt(state: GameState) -> str:

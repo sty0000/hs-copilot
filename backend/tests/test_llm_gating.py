@@ -2,6 +2,7 @@ import asyncio
 import json
 from dataclasses import replace
 
+import httpx
 import pytest
 
 from app.game import Action, Card, CardCoverage, GameState, Route, card_from_json, solve_lethal
@@ -10,6 +11,7 @@ from app.core.contracts import DeckPosterior
 from app.game.risk_eval import LinearValue, evaluate_risk
 from app.llm.analysis import ContextAssembler, analyze_with_dag
 from app.llm.gating import SolverAnchor, gate_and_rerank, gated_analysis
+from app.llm.prompt import PromptBudgetExceeded, render_gate3_prompt
 from app.llm.ranking import anchors_from_risk_evaluation
 from app.llm.router import LLMEndpoint, LLMRequest, LLMRouter
 
@@ -20,7 +22,7 @@ class FakeRouter:
         text: object = '{"choice_id":1,"play_around":false,"reason":"tie-break"}',
         *,
         delay: float = 0,
-        finish_reason: str | None = None,
+        finish_reason: str | None = "stop",
         status_code: int | str | None = 200,
         error: Exception | None = None,
     ) -> None:
@@ -377,6 +379,8 @@ async def test_gated_analysis_forwards_threat_penalties():
         "-1",
         '{"choice_id":true,"play_around":false,"reason":"x"}',
         '{"choice_id":42,"play_around":false,"reason":"x"}',
+        '{"choice_id":0,"choice_id":1,"play_around":false,"reason":"x"}',
+        "[" * 1800 + "]" * 1800,
         '{"choice_id":0,"play_around":false,"reason":"x","actions":[]}',
         '{"choice_id":0,"play_around":1,"reason":"x"}',
         '{"choice_id":0,"play_around":false,"reason":1}',
@@ -407,10 +411,80 @@ async def test_gate3_truncation_and_router_error_have_distinct_fallback_reasons(
 @pytest.mark.asyncio
 async def test_gate3_timeout_has_timeout_fallback_reason():
     result = await gate_and_rerank(
-        state(), routes(), FakeRouter(delay=0.05), "fake", risk_by_line=anchors(), timeout=0.001
+        state(), routes(), FakeRouter(delay=0.05), "fake", risk_by_line=anchors(gap=0.1), timeout=0.001
     )
     assert result["gate"] == "fallback"
     assert result["fallback_reason"] == "timeout"
+    assert result["chosen_line_id"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata,reason", [
+    ({}, "unfinished"),
+    ({"finish_reason": None}, "unfinished"),
+    ({"finish_reason": "content_filter"}, "unfinished"),
+    ({"finish_reason": "length"}, "truncated"),
+    ({"finish_reason": "stop"}, "response_too_long"),
+])
+async def test_gate3_only_complete_bounded_responses_can_override_risk_choice(metadata, reason):
+    class Router:
+        async def complete(self, request, endpoint):
+            message = "x" * 4096 if reason == "response_too_long" else "x"
+            reply = {"choice_id": 0, "play_around": False, "reason": message}
+            return {"text": json.dumps(reply), "status_code": 200, **metadata}
+
+    result = await gate_and_rerank(state(), routes(), Router(), "fake", risk_by_line=anchors(gap=0.1))
+    assert result["gate"] == "fallback" and not result["llm_used"]
+    assert result["fallback_reason"] == reason
+    assert result["choice_id"] == result["chosen_line_id"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish,content,reason", [
+    ("content_filter", None, "unfinished"),
+    ("length", "", "truncated"),
+    ("length", "<think>reasoning</think>", "truncated"),
+    ("stop", "", "invalid_schema"),
+])
+async def test_router_preserves_empty_structured_completion_status(monkeypatch, finish, content, reason):
+    async def post(client, url, **kwargs):
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"choices": [
+            {"finish_reason": finish, "message": {"content": content}},
+        ]})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    router = LLMRouter()
+    router.register(LLMEndpoint("loopback", "http://127.0.0.1"))
+    result = await gate_and_rerank(state(), routes(), router, "loopback", risk_by_line=anchors(gap=0.1))
+    assert result["fallback_reason"] == reason
+    assert result["chosen_line_id"] == 1 and not result["llm_used"]
+
+
+def test_gate3_prompt_keeps_scene_before_optional_card_text_or_notes():
+    rows = [{"line_id": 0, "label": "A", "unknown_card_ids": ["A"], "card_coverage": "partial_proxy"}]
+    scene = {"turn": 3, "mana": 2, "board": [{"name": "Public"}]}
+    plain = render_gate3_prompt(rows, scene_summary=scene)
+    assert "\nScene:" in plain and "Public" in plain
+    limited = render_gate3_prompt(rows, scene_summary=scene, unknown_card_texts={"A": "hint" * 300},
+                                  kb_context=["optional"], max_chars=len(plain))
+    assert limited == plain
+    with pytest.raises(PromptBudgetExceeded):
+        render_gate3_prompt(rows, scene_summary=scene, max_chars=len(plain) - 1)
+    with pytest.raises(ValueError, match="threat alerts"):
+        render_gate3_prompt(rows, threat_alerts=[""])
+
+
+@pytest.mark.asyncio
+async def test_gate3_scene_overflow_retains_best_engine_choice_without_a_call():
+    router = FakeRouter()
+    result = await gate_and_rerank(
+        state(), routes(), router, "fake", risk_by_line=anchors(gap=0.1),
+        scene_summary={"board": [{"name": "x" * 5000}]},
+    )
+    assert not router.requests
+    assert result["gate"] == "fallback" and not result["llm_used"]
+    assert result["chosen_line_id"] == 1
+    assert result["fallback_reason"] == "prompt_too_long"
 
 
 @pytest.mark.asyncio

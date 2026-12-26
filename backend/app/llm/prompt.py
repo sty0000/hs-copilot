@@ -11,6 +11,10 @@ if TYPE_CHECKING:
 ROUTE_METRIC_FIELDS = ("damage_basis", "simulated_damage", "next_turn_risk", "lethal_verified")
 
 
+class PromptBudgetExceeded(ValueError):
+    """The immutable public scene and candidates do not fit the prompt."""
+
+
 _GATE3_SCHEMA_BASE: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -85,7 +89,6 @@ def render_gate3_prompt(
                 if card_id in unknown
             }
         compact.append(row)
-    payload = json.dumps(compact, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     schema = json.dumps(gate3_json_schema(choice_ids), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     alerts = []
     for item in threat_alerts:
@@ -101,16 +104,26 @@ def render_gate3_prompt(
     )
     scene = {key: scene_summary[key] for key in safe_scene_keys if scene_summary and key in scene_summary}
     scene_section = "\nScene:" + json.dumps(scene, ensure_ascii=False, separators=(",", ":"), sort_keys=True) if scene else ""
-    prompt = (
+    prefix = (
         "Gate3: choose one candidate by solver risk. Do not invent actions or alter numbers. "
         "Scores and next_turn_risk are heuristics. Damage is simulated net health and armor loss. "
         "Null means unknown. Never claim verified lethal here. "
-        "Return only JSON matching this schema: " + schema + "\nCandidates:" + payload + scene_section + alert_section
+        "Return only JSON matching this schema: " + schema + "\nCandidates:"
     )
-    if len(prompt) > max_chars and scene_section:
-        prompt = prompt.replace(scene_section, "")
+
+    def render() -> str:
+        payload = json.dumps(compact, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        return prefix + payload + scene_section + alert_section
+
+    prompt = render()
+    if len(prompt) > max_chars and unknown:
+        # Keep exactly the same scene and candidate fields as the plain arm.
+        for row in compact:
+            if "unknown_card_text" in row:
+                row["unknown_card_text"] = {}
+        prompt = render()
     if len(prompt) > max_chars:
-        raise ValueError("Gate3 prompt exceeds the configured real-time limit")
+        raise PromptBudgetExceeded("Gate3 prompt exceeds the configured real-time limit")
     if kb_context:
         hints = [" ".join(item.split())[:160] for item in kb_context if isinstance(item, str) and item.strip()][:3]
         while hints:

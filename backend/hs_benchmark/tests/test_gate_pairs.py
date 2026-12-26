@@ -67,6 +67,9 @@ def test_mismatch(data):
 @pytest.mark.parametrize("changes,reason", [
     ({"finish_reason": "length"}, "truncated"),
     ({"finish_reason": None}, "unfinished"),
+    ({"finish_reason": "content_filter"}, "unfinished"),
+    ({"text": '{"choice_id":1,"choice_id":0,"play_around":false,"reason":"x"}'}, "invalid_schema"),
+    ({"text": json.dumps({"choice_id": 0, "play_around": False, "reason": "a" * 4096})}, "response_too_long"),
     ({"status_code": 503}, "router_error"),
     ({"text": ""}, "invalid_schema"),
 ])

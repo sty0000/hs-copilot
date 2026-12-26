@@ -27,6 +27,8 @@ def test_fixed_suite_has_no_imputed_model_results(tmp_path):
         assert delta["gains"] - delta["losses"] == diff
         assert delta["accuracy_delta"] == diff / 17
     probe = report["partial_hand_probe"]
+    assert len(probe["excluded"]) + probe["eligible"] == puzzles["count"]
+    assert sum(row["reason"] == "no_hand" for row in probe["excluded"]) == 2
     assert 0 < probe["baseline_correct"] <= probe["candidate_ceiling"] <= probe["eligible"]
     assert probe["choice_matters"] > 0
     assert probe["paired"] == [] and probe["declared_model"] is None
@@ -52,6 +54,23 @@ def test_fixed_suite_has_no_imputed_model_results(tmp_path):
     with pytest.raises(SystemExit):
         ab.main(args)
     assert json.loads(output.read_bytes()) == report
+
+
+@pytest.mark.parametrize("reason", ["prompt_too_long", "identical_prompts"])
+def test_unusable_prompts_are_reported_outside_eligible_pairs(monkeypatch, reason):
+    case = next(s for s in ab.load_scenarios() if s.scenario_id == "gnome_whirlwind")
+    monkeypatch.setattr(ab, "load_scenarios", lambda: [case])
+    if reason == "prompt_too_long":
+        monkeypatch.setattr("hs_benchmark.gate_pairs.public_scene", lambda _: {"board": [{"name": "x" * 6000}]})
+    else:
+        original = ab.gate_pair
+        monkeypatch.setattr(ab, "gate_pair", lambda key, state, routes, risks, texts, replies:
+                            original(key, state, routes, risks, {}, replies))
+    report, prompts = ab.compare()
+    probe = report["partial_hand_probe"]
+    assert probe["excluded"] == [{"case_id": case.scenario_id, "reason": reason}]
+    assert probe["eligible"] == 0 and prompts == probe["paired"] == probe["attempts"] == []
+    assert all(delta["accuracy_delta"] is None for delta in probe["deltas"])
 
 
 def test_only_matched_valid_replies_count_and_grading_uses_replay(monkeypatch):

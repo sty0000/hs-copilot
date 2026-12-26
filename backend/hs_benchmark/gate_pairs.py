@@ -76,8 +76,6 @@ def gate_pair(case_id, state, routes, risks, texts, replies: Replies | None) -> 
         if router.prompt is not None and reply is None:
             status = "missing_reply"
         valid = reply and result["gate"] == "gate3" and result["llm_used"]
-        if valid and reply["finish_reason"] != "stop":
-            valid, status = False, "unfinished"
         return {
             "prompt": router.prompt,
             "choice": result["chosen_line_id"] if valid else None,
