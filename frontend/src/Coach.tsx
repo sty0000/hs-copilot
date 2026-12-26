@@ -12,6 +12,12 @@ const reasons = {
 }
 type Skip = { game: number; turn: number; player: number; reason: keyof typeof reasons }
 type Detail = Omit<Report, 'schema'> & { schema: 'attack-coach-v2'; game: number; skipped: Skip[] }
+type PairResult = { damage: number; board_margin: number; survivors: number }
+type Sequence = {
+  game: number; turn: number; player: number; attacker: number; target: number
+  other_attacker: number; other_target: number; forward: PairResult; reverse: PairResult
+}
+type CombatReport = Omit<Detail, 'schema'> & { schema: 'attack-coach-v3'; sequences: Sequence[] }
 type Session = { serviceId: string; modeEpoch: number }
 
 function fields(value: unknown, keys: string): value is Record<string, unknown> {
@@ -24,16 +30,17 @@ function integer(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): value 
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max
 }
 
-function outcome(value: unknown): value is Outcome {
+function outcome(value: unknown, allowHealing: boolean): value is Outcome {
   return fields(value, 'board_margin damage target') && integer(value.target, 0, 7)
-    && integer(value.damage) && integer(value.board_margin, Number.MIN_SAFE_INTEGER)
+    && integer(value.damage, allowHealing ? Number.MIN_SAFE_INTEGER : 0) && integer(value.board_margin, Number.MIN_SAFE_INTEGER)
 }
 
-function validLesson(value: unknown): value is Lesson {
+function validLesson(value: unknown, allowHealing = false): value is Lesson {
   if (!fields(value, 'actual alternatives attacker game player turn') || !integer(value.game, 1)
       || !integer(value.turn, 1) || !integer(value.player, 1, 2) || !integer(value.attacker, 1, 7)
-      || !outcome(value.actual) || !Array.isArray(value.alternatives)
-      || !value.alternatives.length || value.alternatives.length > 7 || !value.alternatives.every(outcome)) return false
+      || !outcome(value.actual, allowHealing) || !Array.isArray(value.alternatives)
+      || !value.alternatives.length || value.alternatives.length > 7
+      || !value.alternatives.every(item => outcome(item, allowHealing))) return false
   const targets = [value.actual, ...value.alternatives].map(item => item.target)
   return new Set(targets).size === targets.length
 }
@@ -44,20 +51,40 @@ export async function readCoachReport(file: File): Promise<Report> {
   if (!fields(data, 'attacks completed_games lessons schema') || data.schema !== 'attack-coach-v1'
       || !integer(data.completed_games) || !integer(data.attacks) || !Array.isArray(data.lessons)
       || data.lessons.length > data.attacks || (data.lessons.length && !data.completed_games)
-      || !data.lessons.every(validLesson)) throw new Error()
+      || !data.lessons.every(item => validLesson(item))) throw new Error()
   return data as Report
 }
 
-export function detailedReport(data: unknown, game: number): Detail {
-  if (!integer(game, 1) || !fields(data, 'schema game completed_games attacks lessons skipped')
-      || data.schema !== 'attack-coach-v2' || data.game !== game || data.completed_games !== 1
+function pairResult(value: unknown): value is PairResult {
+  return fields(value, 'damage board_margin survivors') && integer(value.survivors, 0, 7)
+    && integer(value.damage, Number.MIN_SAFE_INTEGER) && integer(value.board_margin, Number.MIN_SAFE_INTEGER)
+}
+
+function validSequence(value: unknown, game: number): value is Sequence {
+  if (!fields(value, 'game turn player attacker target other_attacker other_target forward reverse')
+      || value.game !== game || !integer(value.turn, 1) || !integer(value.player, 1, 2)
+      || !integer(value.attacker, 1, 7) || !integer(value.other_attacker, 1, 7) || value.attacker === value.other_attacker
+      || !integer(value.target, 0, 7) || !integer(value.other_target, 0, 7)
+      || !pairResult(value.forward) || !pairResult(value.reverse)) return false
+  const { forward, reverse } = value
+  return forward.damage !== reverse.damage || forward.board_margin !== reverse.board_margin
+    || forward.survivors !== reverse.survivors
+}
+
+export function detailedReport(data: unknown, game: number): Detail | CombatReport {
+  const combat = !!data && typeof data === 'object' && 'schema' in data && data.schema === 'attack-coach-v3'
+  const keys = 'schema game completed_games attacks lessons skipped'
+  if (!integer(game, 1) || !fields(data, combat ? keys + ' sequences' : keys)
+      || (!combat && data.schema !== 'attack-coach-v2') || data.game !== game || data.completed_games !== 1
       || !integer(data.attacks) || !Array.isArray(data.lessons) || !Array.isArray(data.skipped)
       || data.lessons.length + data.skipped.length !== data.attacks
-      || !data.lessons.every(item => validLesson(item) && item.game === game)
+      || !data.lessons.every(item => validLesson(item, combat) && item.game === game)
+      || (combat && (!Array.isArray(data.sequences) || data.sequences.length > data.attacks
+        || !data.sequences.every(item => validSequence(item, game))))
       || !data.skipped.every(item => fields(item, 'game turn player reason') && item.game === game
         && integer(item.turn) && integer(item.player, 0, 2) && typeof item.reason === 'string'
         && Object.prototype.hasOwnProperty.call(reasons, item.reason))) throw new Error()
-  return data as Detail
+  return data as Detail | CombatReport
 }
 
 function validLog(file: File) {
@@ -72,20 +99,41 @@ export function selectedGame(file: File | undefined, number: string) {
 const target = (position: number) => position ? `对方随从 #${position}` : '对方英雄'
 const signed = (value: number) => value > 0 ? `+${value}` : String(value)
 
-export function LessonView({ lesson }: { lesson: Lesson }) {
+const netDamage = (damage: number) => damage < 0 ? `守方吸血回复 ${-damage} 点` : `敌方血甲净减 ${damage} 点`
+
+export function LessonView({ lesson, combat = false }: { lesson: Lesson; combat?: boolean }) {
   const { game, turn, player, attacker, actual, alternatives } = lesson
   return <section aria-label="攻击目标对照">
     <p>第 {game} 局 · 回合 {turn} · 玩家 {player} 的随从 #{attacker}</p>
-    <p>实战攻击{target(actual.target)}，对英雄造成 {actual.damage} 点有效伤害，场攻差 {signed(actual.board_margin)}。</p>
+    <p>实战攻击{target(actual.target)}，{combat ? netDamage(actual.damage) : `对英雄造成 ${actual.damage} 点有效伤害`}，场攻差 {signed(actual.board_margin)}。</p>
     {alternatives.map(other => {
       const damage = other.damage - actual.damage
       const margin = other.board_margin - actual.board_margin
-      return <p key={other.target}>改打{target(other.target)} · 有效伤害 {signed(damage)} · 场攻差 {signed(margin)}
+      return <p key={other.target}>改打{target(other.target)} · {combat ? `${netDamage(other.damage)}（相差 ${signed(damage)}）` : `有效伤害 ${signed(damage)}`} · 场攻差 {signed(margin)}
         {damage * margin < 0 && <strong>{damage > 0 ? '，增加抢血但损失场攻' : '，放弃部分伤害换取场攻'}</strong>}
       </p>
     })}
-    <small className="muted">改打数值为相对实战的变化。有效伤害含护甲，场攻差为行动方减对方。只比较这次攻击，不预测胜负。</small>
+    <small className="muted">{combat ? '血甲净减计入守方吸血。括号和场攻差表示相对实战的变化。' : '改打数值为相对实战的变化。有效伤害含护甲，场攻差为行动方减对方。'}只比较这次攻击，不预测胜负。</small>
   </section>
+}
+
+function pairSummary(result: PairResult) {
+  const net = result.damage < 0 ? `守方吸血后血甲净增 ${-result.damage} 点` : netDamage(result.damage)
+  return `${net} · 场攻差 ${signed(result.board_margin)} · 行动方存活 ${result.survivors} 个随从`
+}
+
+export function SequenceView({ sequences }: { sequences: Sequence[] }) {
+  if (!sequences.length) return null
+  return <details>
+    <summary>模拟两步攻击顺序 · {sequences.length} 组</summary>
+    <small className="muted">位置按第一步前的场面编号。两种顺序均从当时的公开场面模拟，不读取实战第二步。</small>
+    {sequences.map((s, i) => <section key={i}>
+      <p>第 {s.game} 局 · 回合 {s.turn} · 玩家 {s.player}</p>
+      <p>A 随从 #{s.attacker} 攻击{target(s.target)} · B 随从 #{s.other_attacker} 攻击{target(s.other_target)}</p>
+      <p>A → B · {pairSummary(s.forward)}</p>
+      <p>B → A · {pairSummary(s.reverse)}</p>
+    </section>)}
+  </details>
 }
 
 export function SkippedView({ skipped }: { skipped: Skip[] }) {
@@ -99,7 +147,7 @@ export function SkippedView({ skipped }: { skipped: Skip[] }) {
 }
 
 function LocalReport({ serviceId, modeEpoch }: Session) {
-  const [report, setReport] = useState<Report | Detail>()
+  const [report, setReport] = useState<Report | Detail | CombatReport>()
   const [log, setLog] = useState<File>()
   const [number, setNumber] = useState('')
   const game = selectedGame(log, number)
@@ -121,7 +169,7 @@ function LocalReport({ serviceId, modeEpoch }: Session) {
       if (controller.signal.aborted) return
       setIndex(0)
       setReport(next)
-      const summary = next.schema === 'attack-coach-v2' ? `第 ${next.game} 局` : `完赛 ${next.completed_games} 局`
+      const summary = next.schema === 'attack-coach-v1' ? `完赛 ${next.completed_games} 局` : `第 ${next.game} 局`
       setStatus(`${summary} · 可对照 ${next.lessons.length} / ${next.attacks} 次攻击`)
     } catch {
       if (!controller.signal.aborted) setStatus(selected
@@ -156,9 +204,10 @@ function LocalReport({ serviceId, modeEpoch }: Session) {
       if (file) void load(file)
     }} />
     <p role="status">{status}</p>
-    {report?.schema === 'attack-coach-v2' && <SkippedView skipped={report.skipped} />}
+    {report && 'skipped' in report && <SkippedView skipped={report.skipped} />}
+    {report?.schema === 'attack-coach-v3' && <SequenceView sequences={report.sequences} />}
     {report?.lessons[index] && <>
-      <LessonView lesson={report.lessons[index]} />
+      <LessonView lesson={report.lessons[index]} combat={report.schema === 'attack-coach-v3'} />
       <div className="form-row">
         <button disabled={index === 0} onClick={() => setIndex(index - 1)}>上一条</button>
         <span>{index + 1} / {report.lessons.length}</span>
