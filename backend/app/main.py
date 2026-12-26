@@ -139,6 +139,8 @@ async def current_state() -> dict[str, Any]:
     tracker = snapshot["live_tracker"]
     remaining = tracker["remaining_deck"]["cards"]
     ids = {row["card_id"] for row in remaining}
+    ids.update(tracker["remaining_deck"]["depleted"])
+    ids.update(row["card_id"] for row in tracker["recent_draws"])
     ids.update(tracker["own_played_counts"])
     ids.update(tracker["opponent_played_counts"])
     faces = _require_store().get_card_labels(ids) if ids else {}

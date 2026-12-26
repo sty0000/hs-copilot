@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { Activity, AlertTriangle, BrainCircuit, Check, Copy, Gauge, Library, PackageOpen, Plus, Radio, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Swords, Trash2, Upload } from 'lucide-react'
 import { motion } from 'framer-motion'
 import { TrackerPanel, TurnStrip, type PublicTracker } from './TrackerPanel'
+import { drawScope, useRecentDraws } from './recentDraws'
 import { CoachPanel } from './Coach'
 import { MatchHistory } from './MatchHistory'
 import { notifyTrackerMode, subscribeTrackerMode, trackerModeSnapshot, useTrackerMode } from './TrackerMode'
@@ -507,6 +508,8 @@ export function Overlay() {
   }, [ready])
   const pause = online && !pure && logState(state.log_status) === 'live' && turnPause(state)
   const tracker: OverlayTracker = state.live_tracker || {}
+  const scope = drawScope(live, state.service_id, state.match_id, tracker.draw_epoch)
+  const draws = useRecentDraws(scope, tracker.recent_draws)
   const { reference, failed } = useReference(live && state.tracker_only && tracker.manual_reference, state)
   const packVisible = packOpen || state.game_mode === 'pack_opening', probabilities = pack?.golden_pack_policy === 'all_golden' ? pack?.probabilities?.golden : pack?.probabilities?.normal
   const modeSelector = <div className="mode-select">
@@ -538,7 +541,7 @@ export function Overlay() {
     {ready && analysis !== fallback && <RouteRisk route={analysis.routes[0]} />}
     {!pure && modeSelector}
     <TrackerPanel tracker={tracker} turn={state.turn} live={live} reference={reference} referenceFailed={failed}
-      pinned={pure} snapshot={JSON.stringify([state.service_id, state.state_revision])} />
+      draws={draws} pinned={pure} snapshot={JSON.stringify([state.service_id, state.state_revision])} />
     {!pure && <section className="state-row"><div className="mana"><span className="eyebrow">法力</span><strong>{live ? publicCount(state.mana) : '—'}</strong></div><div><span className="eyebrow">翻盘估计分（0–1）</span><strong>{ready ? estimateScore(analysis.play_to_outs?.win_probability)?.toFixed(2) ?? '未知' : '—'}</strong></div></section>}
     {packVisible && <section className="pack-panel"><div className="card-title"><PackageOpen /> 开包保底 <select value={packType} onChange={event => setPackType(event.target.value)}><option value="standard">标准卡包</option><option value="golden">金色卡包</option></select><button onClick={() => void loadPack()}><RefreshCw size={13} /></button></div><PityLine title="下一包史诗" value={probabilities?.epic} /><PityLine title="下一包传说" value={probabilities?.legendary} /><input ref={fileInput} className="file-input" type="file" accept="image/png,image/jpeg,image/webp" onChange={event => void scanFile(event.target.files?.[0])} /><div className="button-row"><button onClick={() => fileInput.current?.click()}><Upload size={13} /> ROI 扫一包</button><button onClick={() => void recordPack([{ rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'rare' }])}>4白1蓝</button><button onClick={() => void recordPack([{ rarity: 'epic' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1紫4白</button><button onClick={() => void recordPack([{ rarity: 'legendary' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1橙4白</button></div>{scanCandidates.length > 0 && <div className="scan-results">{scanCandidates.map((candidate, index) => <label key={index}>槽位 {index + 1}：<select value={candidate.rarity} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, rarity: event.target.value } : item))}><option value="common">普通</option><option value="rare">稀有</option><option value="epic">史诗</option><option value="legendary">传说</option></select><label><input type="checkbox" checked={!!candidate.golden} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, golden: event.target.checked } : item))} /> 金色</label></label>)}<button onClick={() => void recordScan()}>确认并记包</button></div>}</section>}
     {!pure && <>
