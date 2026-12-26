@@ -40,19 +40,24 @@ def _format(value) -> str | None:
     return {"1": "wild", "2": "standard", "wild": "wild", "standard": "standard"}.get(str(value).lower())
 
 
-def _lists(store, path: Path, report: dict):
-    rows = [(name, row) for name, row in store.archetypes().items() if isinstance(row, dict) and "cards" in row]
-    if path.is_file():
+def _optional_rows(path: Path, report: dict) -> list:
+    try:
+        if not path.is_file():
+            return []
         with path.open("rb") as handle:
             payload = handle.read(256_001)
-        try:
-            extra = json.loads(payload.decode("utf-8-sig")) if len(payload) <= 256_000 else None
-        except (ValueError, RecursionError):
-            extra = None
+        extra = json.loads(payload.decode("utf-8-sig")) if len(payload) <= 256_000 else None
         if isinstance(extra, list):
-            rows.extend((row.get("name") if isinstance(row, dict) else None, row) for row in extra)
-        else:
-            report["invalid"] += 1
+            return extra
+    except (OSError, ValueError, RecursionError):
+        pass
+    report["invalid"] += 1
+    return []
+
+
+def _lists(store, path: Path, report: dict):
+    rows = [(name, row) for name, row in store.archetypes().items() if isinstance(row, dict) and "cards" in row]
+    rows.extend((row.get("name") if isinstance(row, dict) else None, row) for row in _optional_rows(path, report))
     unique = {}
     for name, row in rows:
         ids = row.get("cards") if isinstance(row, dict) else None

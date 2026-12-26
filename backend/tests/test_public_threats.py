@@ -140,6 +140,19 @@ def test_unavailable_catalog_does_not_echo_private_error(store, pool, monkeypatc
     assert "PRIVATE_SOURCE" not in str(report)
 
 
+@pytest.mark.parametrize("failure", ["is_file", "open"])
+def test_unreadable_optional_file_keeps_the_store_sample(store, pool, monkeypatch, failure):
+    def unavailable(*args, **kwargs):
+        raise PermissionError("PRIVATE_PATH")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(pool), failure, unavailable)
+        matrix, report = assess_threats(store, ("A",), 25, pool, METADATA)
+    assert matrix is not None and report["status"] == "active"
+    assert report["invalid"] == report["candidates"] == 1 and report["mapped"] == 30
+    assert "PRIVATE_PATH" not in str(report)
+
+
 def test_gated_uses_only_live_public_plays_and_expires(overlay, pool):
     client, router, adapter, mode = overlay
     adapter.state = GameState(match_id="public", mana=3, hero_health=4, hand=[Card("A", "A", cost=1)])
