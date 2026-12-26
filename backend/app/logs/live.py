@@ -61,8 +61,7 @@ class LiveLogs:
             session_changed = self._session != self.watcher.active_session
             # An observed end can be followed by a new queue selection before
             # Power.log rotates. Its lines have already passed the Decks cursor.
-            ended_before = self.adapter.state.game_over
-            queued_next = (ended_before and self._deck_in_play is not None
+            queued_next = (self.adapter.state.game_over and self._deck_in_play is not None
                            and self._deck_in_play is not self.modes.state.decks)
             if session_changed or self.watcher.power_reset:
                 self._deck_in_play = None
@@ -75,6 +74,10 @@ class LiveLogs:
                 self.modes.reset_deck()
                 self.adapter.state.ranked_deck_id = None
                 self.adapter.state.game_mode = self.modes.state.mode
+            # Power.log is consumed before Decks.log. A selection arriving in
+            # the same poll as GAME_OVER must not replace the finished game's
+            # known deck. On first attach, both logs can contain old history.
+            had_game = self._deck_in_play is not None
             mtime = self.watcher.power_mtime
             self._connected = mtime is not None
             self._error = False
@@ -103,7 +106,7 @@ class LiveLogs:
             elif events:
                 decks = self.modes.state.decks
                 self.adapter.sync_deck_size(decks.card_ids if decks.complete else [], expected_size=decks.expected_size)
-            if self.last_event_at is not None and (not self.adapter.state.game_over or not ended_before):
+            if self.last_event_at is not None and (not self.adapter.state.game_over or not had_game):
                 self._deck_in_play = self.modes.state.decks
                 self.adapter.state.ranked_deck_id = self._deck_in_play.ranked_deck_id
             self.adapter.log_health = self.status()["status"]

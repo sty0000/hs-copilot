@@ -514,7 +514,8 @@ async def test_deck_disappearance_reconnect_and_rewrite_clear_earlier_cards(powe
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rotate", [False, True])
-async def test_reselected_json_deck_can_repeat_id_between_games(power, rotate):
+@pytest.mark.parametrize("same_poll", [False, True])
+async def test_reselected_json_deck_can_repeat_id_between_games(power, rotate, same_poll):
     decks = power.with_name("Decks.log")
     first = b'{"deckId":"repeat","cards":[{"id":"C","count":30}]}\n'
     decks.write_bytes(first)
@@ -523,7 +524,8 @@ async def test_reselected_json_deck_can_repeat_id_between_games(power, rotate):
     await logs.poll()
     with power.open("ab") as handle:
         handle.write(b"GAME_OVER\n")
-    await logs.poll()
+    if not same_poll:
+        await logs.poll()
     with decks.open("ab") as handle:
         handle.write(first.replace(b'"C"', b'"D"'))
     await logs.poll()
