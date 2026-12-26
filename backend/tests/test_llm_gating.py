@@ -1,5 +1,6 @@
 import asyncio
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -7,6 +8,7 @@ from app.game import Action, Card, CardCoverage, GameState, Route, card_from_jso
 from app.game.bayesian_threats import ThreatProfile, build_threat_matrix
 from app.core.contracts import DeckPosterior
 from app.game.risk_eval import LinearValue, evaluate_risk
+from app.llm.analysis import ContextAssembler, analyze_with_dag
 from app.llm.gating import SolverAnchor, gate_and_rerank, gated_analysis
 from app.llm.ranking import anchors_from_risk_evaluation
 from app.llm.router import LLMEndpoint, LLMRequest, LLMRouter
@@ -94,6 +96,109 @@ async def test_label_or_uncompiled_action_cannot_certify_a_different_lethal():
         choice = await gate_and_rerank(lethal, [Route("极限斩杀", actions, 9.0, 1.0)], FakeRouter(), "fake",
                                       tier3_card_ids=tier3)
         assert choice["gate"] != "gate1" and not choice.get("lethal_actions")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coverage,basis", [
+    (CardCoverage.PARTIAL_PROXY, "estimate"),
+    (CardCoverage.OPAQUE, "unknown"),
+    (CardCoverage.EXACT, "estimate"),
+    (None, "estimate"),
+])
+async def test_incomplete_route_cannot_certify_or_skip_gate3(coverage, basis):
+    game = GameState(mana=1, opponent_health=2, hand=[
+        Card("bolt", "Bolt", cost=1, damage=2, effects={"direct_damage"}),
+    ])
+    route = Route("极限斩杀", solve_lethal(game).actions, 4.0, 1.0,
+                  coverage=coverage, damage_basis=basis,
+                  simulated_damage=None if basis == "unknown" else 2)
+    router = FakeRouter(text='{"choice_id":0,"play_around":false,"reason":"compare"}')
+    risk = SolverAnchor(1.0, 0.2, 0.4, 0.99, 1.0, False)
+    result = await gate_and_rerank(game, [route], router, "fake", risk_by_line={0: risk})
+    assert result["gate"] == "gate3"
+    prompt = router.requests[0][0].prompt
+    row, = json.loads(prompt.split("Candidates:", 1)[1])
+    assert row["lethal_verified"] is False
+    assert row["label"] != "极限斩杀"
+    assert row["damage_basis"] == basis
+    assert row["simulated_damage"] == route.simulated_damage
+    assert row["next_turn_risk"] != risk.die_next_turn_probability
+    assert "probability" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_gate3_preserves_per_line_estimates_despite_decisive_score_gap():
+    exact = Route("first", routes()[0].actions, 1.0, die_next_turn_probability=0.2,
+                  coverage=CardCoverage.EXACT, damage_basis="exact", simulated_damage=1)
+    proxy = Route("second", routes()[1].actions, 2.0, die_next_turn_probability=0.6,
+                  coverage=CardCoverage.PARTIAL_PROXY, damage_basis="estimate", simulated_damage=3)
+    router = FakeRouter()
+    result = await gate_and_rerank(state(), [exact, proxy], router, "fake", risk_by_line=anchors(1.0))
+    assert result["gate"] == "gate3"
+    rows = json.loads(router.requests[0][0].prompt.split("Candidates:", 1)[1])
+    assert [(row["simulated_damage"], row["damage_basis"], row["next_turn_risk"]) for row in rows] == [
+        (1, "exact", 0.2), (3, "estimate", 0.6),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_legacy_anchor_probability_still_validated():
+    risk = SolverAnchor(1.0, 0.2, 0.4, 0.99, 1.01, False)
+    with pytest.raises(ValueError, match="lethal_probability"):
+        await gate_and_rerank(state(), routes(), FakeRouter(), "fake", risk_by_line={0: risk})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lethal", [False, True])
+@pytest.mark.parametrize("index", [0, 2])
+@pytest.mark.parametrize("field,value", [
+    ("j_risk", True), ("mean_value", float("nan")), ("cvar", float("inf")),
+    ("die_next_turn_probability", -0.1), ("lethal_probability", 1.1),
+    ("has_uncompiled_tier3_cards", 0),
+])
+async def test_anchor_validation_precedes_shortcuts_even_for_unused_lines(lethal, index, field, value):
+    game = GameState(mana=1, opponent_health=2, hand=[
+        Card("bolt", "Bolt", cost=1, damage=2, effects={"direct_damage"}),
+    ]) if lethal else state()
+    route = Route("bolt", solve_lethal(game).actions, 4.0) if lethal else routes()[0]
+    risks = anchors()
+    risks[index] = replace(risks[index], **{field: value})
+    with pytest.raises(ValueError, match=field):
+        await gate_and_rerank(game, [route], FakeRouter(), "fake", risk_by_line=risks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["injected", "cvar"])
+async def test_partial_anchor_sources_follow_the_selected_line(source):
+    router = FakeRouter()
+    result = await gate_and_rerank(state(), routes()[:2], router, "fake",
+                                   risk_by_line={0: anchors()[0], 2: anchors()[2]}, risk_anchor_source=source)
+    assert result["risk_anchor_source"] == "route_score_fallback"
+    rows = json.loads(router.requests[0][0].prompt.split("Candidates:", 1)[1])
+    assert [row["solver_anchors"]["risk_anchor_source"] for row in rows] == [source, "route_score_fallback"]
+    result = await gate_and_rerank(state(), routes()[:1], router, "fake",
+                                   risk_by_line=anchors(), risk_anchor_source=source)
+    assert result["risk_anchor_source"] == source
+
+
+@pytest.mark.asyncio
+async def test_mode_keeps_instance_details_out_of_prompt_and_does_not_certify():
+    game = GameState(mana=1, opponent_health=2, hand=[
+        Card("bolt", "Bolt", cost=1, damage=2, effects={"direct_damage"}, instance_id="private-copy"),
+    ])
+    assembler = ContextAssembler()
+    context = assembler.assemble(game)
+    router = FakeRouter()
+    router.endpoints = {"llama-local": LLMEndpoint("llama-local", "mock://local", "local")}
+    result = await analyze_with_dag(1, context, router)
+    first = result["context"]["numeric_results"]["routes"][0]
+    assert first["action_details"][0]["source_ref"]["instance_id"] == "private-copy"
+    assert first["lethal_verified"] is False
+    assert first["lethal_probability"] == 0.0
+    prompt = router.requests[0][0].prompt
+    assert prompt == assembler.prompt(context)
+    assert all(key in prompt for key in ("damage_basis", "simulated_damage", "next_turn_risk", "lethal_verified"))
+    assert all(key not in prompt for key in ("private-copy", "action_details", "probability", "anti_lethal"))
 
 
 @pytest.mark.asyncio

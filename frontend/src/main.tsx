@@ -12,7 +12,14 @@ declare global { interface Window { hsCopilot?: { openDashboard: () => void; tog
 const API = 'http://127.0.0.1:8765'
 type ActionRef = { instance_id: string | null; controller: 'me' | 'opponent'; zone: 'HAND' | 'PLAY'; position: number | null }
 type RouteStep = { description: string; completed?: boolean; source_ref?: ActionRef; target_ref?: ActionRef }
-type Route = { label: string; score: number; lethal_probability: number; die_next_turn_probability: number; actions: RouteStep[]; sources?: string[]; rationale?: string }
+type Route = {
+  label: string; score: number; lethal_probability: number; die_next_turn_probability?: number
+  actions: RouteStep[]; sources?: string[]; rationale?: string | string[]
+  damage_basis?: 'exact' | 'estimate' | 'unknown'
+  simulated_damage?: number | null
+  next_turn_risk?: number | null
+  lethal_verified?: boolean
+}
 type GateDecision = {
   gate: keyof typeof gateLabels
   risk_anchor_source: string
@@ -20,6 +27,7 @@ type GateDecision = {
   reason?: string
   fallback_reason?: string | null
   lethal_actions?: string[]
+  lethal_verified?: boolean
   threat_explanation?: string[]
 }
 type OverlayTracker = PublicTracker & { deck_size?: number; own_played_count?: number; opponent_played_count?: number; candidate_coverage?: string | null; threat_alerts?: string[]; gate3?: { status?: string; reranked?: boolean } }
@@ -33,11 +41,69 @@ const post = (path: string, body: unknown, timeout?: number) => safeFetch(path, 
 const percent = (value = 0) => `${Math.round(value * 100)}%`
 
 function Badge({ children, tone = 'blue' }: { children: React.ReactNode; tone?: string }) { return <span className={`badge ${tone}`}>{children}</span> }
-function RouteCard({ route, routeIndex, primary, onToggle }: { route: Route; routeIndex: number; primary?: boolean; onToggle: (routeIndex: number, stepIndex: number) => void }) { return <motion.div layout className={`route ${primary ? 'primary' : ''}`}><div className="route-head"><Badge tone={primary ? 'gold' : 'blue'}>{primary ? '首选推荐' : route.label}</Badge><strong>{Number(route.score || 0).toFixed(1)}</strong></div><div className="route-actions">{(route.actions || []).map((action, index) => <label className={`step ${action.completed ? 'completed' : ''}`} key={index}><input type="checkbox" checked={!!action.completed} onChange={() => onToggle(routeIndex, index)} /><span>{action.completed ? <Check size={11} /> : index + 1}</span>{action.description}</label>)}</div><div className="route-foot"><span>斩杀 {percent(route.lethal_probability)}</span><span>下回合致死 {percent(route.die_next_turn_probability)}</span></div>{route.rationale && <p className="muted">{route.rationale}</p>}</motion.div> }
+function estimateScore(value?: number | null) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : null
+}
+
+function damageText({ damage_basis, simulated_damage }: Route) {
+  if (!Number.isFinite(simulated_damage)) return '伤害未知'
+  if (damage_basis === 'exact') return `模拟伤害 ${simulated_damage}`
+  if (damage_basis === 'estimate') return `估计伤害 ${simulated_damage}`
+  return '伤害未知'
+}
+
+// Leave percentages and lethal certification to structured evidence.
+function advice(value: unknown) {
+  if (typeof value !== 'string') return undefined
+  const compact = value.replace(/\s+/g, '')
+  if (/[%％]|lethal_probability|die_next_turn_probability|(?:概率|胜率|风险|probability|chance|risk)(?:约为|约|为|是|is|[:：=])?\d/i.test(compact)) return undefined
+  if (/(?:已确认|已验证|已验真|验真|确定|必定|极限|保证)斩杀|斩杀(?:已确认|已验证|已验真|验真通过|确定)/.test(compact)) return undefined
+  if (/(?:verified|confirmed|guaranteed|certain)lethal|lethal(?:is)?(?:verified|confirmed|guaranteed|certain)/i.test(compact)) return undefined
+  return value
+}
+
+export function ModelAdvice({ text }: { text: Analysis['analysis'] }) {
+  if (!text) return null
+  if (typeof text === 'string') {
+    const opinion = advice(text)
+    return opinion ? <p><strong>模型意见：</strong>{opinion}</p> : <p>请以路线卡的数值和动作说明为准。</p>
+  }
+  return <div>
+    {advice(text.recommended) && <p><strong>裁判解读：</strong>{text.recommended}</p>}
+    {advice(text.tempo) && <p><strong>模型意见 · 节奏：</strong>{text.tempo}</p>}
+    {advice(text.defense) && <p><strong>模型意见 · 防守：</strong>{text.defense}</p>}
+  </div>
+}
+
+export function RouteRisk({ route }: { route?: Route }) {
+  const score = estimateScore(route?.next_turn_risk)
+  const level = score === null ? '' : score > 0.65 ? 'red' : score > 0.35 ? 'yellow' : 'green'
+  return <section className={`risk ${level}`}>
+    <div><span className="eyebrow">首选路线 · 下回合风险估计分（0–1）</span><b>{score?.toFixed(2) ?? '未知'}</b></div>
+    {score !== null && <><AlertTriangle size={20} /><div className="risk-bar"><i style={{ width: `${score * 100}%` }} /></div></>}
+  </section>
+}
+
+export function RouteCard({ route, routeIndex, primary, onToggle }: { route: Route; routeIndex: number; primary?: boolean; onToggle: (routeIndex: number, stepIndex: number) => void }) {
+  const risk = estimateScore(route.next_turn_risk)
+  const rationale = Array.isArray(route.rationale) ? route.rationale.map(advice).filter(Boolean).join(' · ') : advice(route.rationale)
+  return <motion.div layout className={`route ${primary ? 'primary' : ''}`}>
+    <div className="route-head">
+      <Badge tone={primary ? 'gold' : 'blue'}>{primary ? '首选推荐' : advice(route.label) || '备选路线'}</Badge>
+      <strong>评估分 {route.score.toFixed(1)}</strong>
+    </div>
+    <div className="route-actions">{(route.actions || []).map((action, index) => <label className={`step ${action.completed ? 'completed' : ''}`} key={index}><input type="checkbox" checked={!!action.completed} onChange={() => onToggle(routeIndex, index)} /><span>{action.completed ? <Check size={11} /> : index + 1}</span>{action.description}</label>)}</div>
+    <div className="route-foot" title="伤害按敌方生命与护甲之和的净减少量计算">
+      <span>{damageText(route)}</span>
+      <span>下回合{risk === null ? '风险未知' : `风险估计分 ${risk.toFixed(2)}`}</span>
+    </div>
+    {rationale && <p className="muted">{rationale}</p>}
+  </motion.div>
+}
 function PityLine({ title, value }: { title: string; value?: Pity }) { if (!value) return <p className="muted">{title}：等待本地统计</p>; const progress = Math.min(100, value.pity_count / Math.max(1, value.pity_limit) * 100); return <div className="pity-line"><div><strong>{title}</strong><span>下一包 {percent(value.next_pack_probability)} · 剩余 {value.packs_until_guaranteed}</span></div><div className="progress"><i style={{ width: `${progress}%` }} /></div><small>未来 5 / 10 包：{percent(value.prob_within_5)} / {percent(value.prob_within_10)} · {value.estimate || '均值校准估算'}</small></div> }
 
 export const GATED_MODE = 4
-const gateLabels = { gate1: '斩杀已验真', gate2: '引擎选路', gate3: '模型复核', fallback: '引擎接管' }
+const gateLabels = { gate1: '引擎选路', gate2: '引擎选路', gate3: '模型复核', fallback: '引擎接管' }
 
 type GatedResponse = GateDecision & {
   chosen_actions?: string[]
@@ -52,6 +118,13 @@ function routeSteps(route: { actions: string[]; action_details?: RouteStep[] }):
     throw new Error('Inconsistent action details')
   }
   return details
+}
+
+function validateAnchors(route: Route | GatedResponse['routes'][number], requireRisk = true) {
+  if (!Number.isFinite(route.score) || estimateScore(route.lethal_probability) === null
+      || ((requireRisk || route.die_next_turn_probability !== undefined) && estimateScore(route.die_next_turn_probability) === null)) {
+    throw new Error('Invalid engine route')
+  }
 }
 
 function gatedResult(result: GatedResponse): Analysis {
@@ -71,27 +144,30 @@ function gatedResult(result: GatedResponse): Analysis {
       && steps.every((step, i) => typeof step === 'string' && step.trim() && step === selected.actions[i])
     if (!same(result.lethal_actions) || !same(result.chosen_actions)) throw new Error('Unverified lethal sequence')
   }
+  const verified = gate === 'gate1' && selected.lethal_verified === true
+    && selected.damage_basis === 'exact' && Number.isFinite(selected.simulated_damage)
   const routes = [selected, ...result.routes.filter(route => route !== selected)].map(route => {
+    validateAnchors(route)
     if (!Number.isInteger(route.line_id) || route.line_id < 0 || typeof route.label !== 'string'
-        || !Number.isFinite(route.die_next_turn_probability)
-        || !Number.isFinite(route.lethal_probability) || !Number.isFinite(route.score)
         || !Array.isArray(route.actions) || route.actions.some(action => typeof action !== 'string')) {
       throw new Error('Invalid engine route')
     }
     return {
       ...route,
+      lethal_verified: route === selected && verified,
       actions: routeSteps(route),
       rationale: route.risk && Number.isFinite(route.risk.cvar) ? `CVaR ${route.risk.cvar.toFixed(2)}` : undefined,
     }
   })
-  const risk = selected.die_next_turn_probability
+  const risk = selected.die_next_turn_probability!
   return {
     routes, sources: [gate, risk_anchor_source],
     decision: {
       gate, chosen_line_id, risk_anchor_source,
       threat_explanation: result.threat_explanation,
-      reason: typeof reason === 'string' ? reason : undefined,
-      fallback_reason: typeof fallback_reason === 'string' ? fallback_reason : undefined,
+      lethal_verified: verified,
+      reason: advice(reason),
+      fallback_reason: advice(fallback_reason),
       lethal_actions: gate === 'gate1' && Array.isArray(result.lethal_actions)
         ? result.lethal_actions.filter(action => typeof action === 'string') : undefined,
     },
@@ -126,15 +202,21 @@ export async function requestOverlayAnalysis(mode: number, state: Record<string,
   }
   const result = await post(mode === 0 ? '/api/analyze' : '/api/llm/analysis/mode', { ...stamp, state: cards, mode, notes: '', strategy: '节奏' })
   validate(result)
-  if (mode === 0) return result
+  if (mode === 0) {
+    const routes = result.routes.map((route: Route) => {
+      validateAnchors(route)
+      return { ...route, lethal_verified: false }
+    })
+    return { ...result, routes, decision: undefined }
+  }
   const numeric = result.context?.numeric_results
   return {
-    routes: numeric?.routes?.map((route: any) => ({
-      ...route, actions: routeSteps(route),
-      die_next_turn_probability: route.die_next_turn_probability ?? 0,
-    })) || [],
+    routes: numeric?.routes?.map((route: GatedResponse['routes'][number]) => {
+      validateAnchors(route, false)
+      return { ...route, actions: routeSteps(route), lethal_verified: false }
+    }) || [],
     anti_lethal: numeric?.anti_lethal || fallback.anti_lethal,
-    play_to_outs: { win_probability: numeric?.outs_probability || 0 },
+    play_to_outs: { win_probability: numeric?.outs_probability },
     analysis: result.analysis, degraded: result.degraded, sources: result.sources || [],
   }
 }
@@ -145,14 +227,14 @@ export function GateSummary({ decision }: { decision: GateDecision }) {
   const showThreat = Array.isArray(lines) && lines.length === 2
     && lines.every(line => typeof line === 'string' && line.trim())
   return <section className="llm-analysis" aria-label="门控结果" role="status">
-    <Badge>{gate} · {gateLabels[gate]}</Badge>{' '}
+    <Badge>{gate} · {gate === 'gate1' && decision.lethal_verified ? '斩杀已验真' : gateLabels[gate]}</Badge>{' '}
     {gate === 'fallback'
       ? <Badge tone="gold">已降级 · {fallback_reason || '模型不可用'}</Badge>
       : <Badge tone="green">未降级</Badge>}
     <p><span title="risk_anchor_source">风险锚点 {risk_anchor_source}</span> · <span title="chosen_line_id">选中路线 #{chosen_line_id}</span></p>
     {showThreat && <div aria-label="公开出牌威胁估计"><div>{lines[0]}</div><div>{lines[1]}</div></div>}
-    {gate === 'gate3' && reason && <p>{reason}</p>}
-    {!!lethal_actions?.length && <p>验真斩杀 · {lethal_actions.join(' → ')}</p>}
+    {gate === 'gate3' && reason && <ModelAdvice text={reason} />}
+    {!!lethal_actions?.length && <p>选中动作 · {lethal_actions.join(' → ')}</p>}
   </section>
 }
 
@@ -317,8 +399,6 @@ export function Overlay() {
   const recordPack = async (pulls: { rarity: string; golden?: boolean }[]) => { try { await post('/api/packs/open', { pack_type_id: packType, pulls }); await loadPack(); setScanCandidates([]); setMessage('开包速记已保存') } catch { setMessage('开包速记需连接本机服务') } }
   const scanFile = async (file?: File) => { if (!file) return; const data = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = reject; reader.readAsDataURL(file) }); try { const result = await post('/api/packs/scan-roi', { image: data }); setScanCandidates((result.candidates || []).map((candidate: any) => ({ ...candidate, rarity: candidate.result?.rarity || 'common', golden: !!candidate.result?.golden }))); setMessage('已完成只读 ROI 识别，请确认后记包') } catch { setMessage('ROI 识别失败；请使用本地开包局部图片') } }
   const recordScan = () => recordPack(Array.from({ length: 5 }, (_, index) => ({ rarity: scanCandidates[index]?.rarity || 'common', golden: !!scanCandidates[index]?.golden })))
-  const renderAnalysis = () => { if (!analysis.analysis) return null; if (typeof analysis.analysis === 'string') return <p>{analysis.analysis}</p>; return <div><p><strong>裁判解读：</strong>{analysis.analysis.recommended}</p><p><strong>节奏：</strong>{analysis.analysis.tempo}</p><p><strong>防守：</strong>{analysis.analysis.defense}</p></div> }
-  const risk = analysis.anti_lethal || fallback.anti_lethal
   const ready = online && !pure && canAnalyze(state)
   const pause = online && !pure && logState(state.log_status) === 'live' && turnPause(state)
   const tracker: OverlayTracker = ready ? state.live_tracker || {} :
@@ -335,7 +415,7 @@ export function Overlay() {
     </label>}
     <button className="refresh" disabled={!ready} onClick={() => void runAnalysis()}>重新分析</button>
   </div>
-  const overlayAnalysis = <>{state.completed_steps?.length > 0 && <section className="completed-steps"><span className="eyebrow">真机步序进度</span>{state.completed_steps.map((step: string, index: number) => <div key={`${step}-${index}`}><Check size={12} /> {step}</div>)}</section>}{mode === GATED_MODE && analysis.decision && <GateSummary decision={analysis.decision} />}{mode > 0 && analysis.analysis && <section className="llm-analysis">{renderAnalysis()}{analysis.degraded && <Badge tone="gold">已降级为本地/纯算法</Badge>}</section>}</>
+  const overlayAnalysis = <>{state.completed_steps?.length > 0 && <section className="completed-steps"><span className="eyebrow">真机步序进度</span>{state.completed_steps.map((step: string, index: number) => <div key={`${step}-${index}`}><Check size={12} /> {step}</div>)}</section>}{mode === GATED_MODE && analysis.decision && <GateSummary decision={analysis.decision} />}{mode > 0 && analysis.analysis && <section className="llm-analysis"><ModelAdvice text={analysis.analysis} />{analysis.degraded && <Badge tone="gold">已降级为本地/纯算法</Badge>}</section>}</>
   return <main className="overlay" onMouseEnter={() => window.hsCopilot?.setIgnoreMouseEvents(false)} onMouseLeave={() => window.hsCopilot?.setIgnoreMouseEvents(true)}><header className="overlay-titlebar"><div className="brand"><Swords size={18} /><span>HS//COPILOT</span></div><div className="header-icons"><Radio size={15} /><span className={`live-dot ${online ? '' : 'offline'}`} /><button onClick={() => setPackOpen(value => !value)} title="开包保底"><PackageOpen size={15} /></button><button onClick={() => window.hsCopilot?.openDashboard()} aria-label="打开控制台"><Settings2 size={15} /></button><div className="window-controls" aria-label="悬浮窗控制"><button onClick={() => window.hsCopilot?.minimizeOverlay()} title="最小化悬浮窗" aria-label="最小化悬浮窗">−</button><button onClick={() => window.hsCopilot?.toggleOverlay()} title="隐藏悬浮窗" aria-label="隐藏悬浮窗">—</button><button className="close-overlay" onClick={() => window.hsCopilot?.closeOverlay()} title="关闭悬浮窗" aria-label="关闭悬浮窗">×</button></div></div></header>
     <LogHealth online={online} logs={state.log_status} pure={pure} />
     <label className="tracker-switch"><input type="checkbox" checked={!!state.tracker_only}
@@ -346,11 +426,11 @@ export function Overlay() {
     {ready && <div className="notice">{message}</div>}
     {pause && <div className="notice" role="status">{pause}</div>}
     {ready && overlayAnalysis}
-    {ready && analysis !== fallback && <section className={`risk ${risk.level}`}><div><span className="eyebrow">NEXT TURN THREAT</span><b>{percent(risk.risk)}</b></div><AlertTriangle size={20} /><div className="risk-bar"><i style={{ width: `${(risk.risk || 0) * 100}%` }} /></div></section>}
+    {ready && analysis !== fallback && <RouteRisk route={analysis.routes[0]} />}
     <section className="tracker-row" aria-label="对局追踪"><div><span className="eyebrow">己方牌库</span><strong>{tracker.deck_size ?? state.deck_size ?? '—'}</strong></div><div><span className="eyebrow">己方已打出</span><strong>{tracker.own_played_count ?? 0}</strong></div><div><span className="eyebrow">对手已打出</span><strong>{tracker.opponent_played_count ?? 0}</strong></div>{tracker.candidate_coverage && <div><span className="eyebrow">候选覆盖</span><strong>{tracker.candidate_coverage}</strong></div>}{tracker.gate3?.status && tracker.gate3.status !== 'not_run' && <div><span className="eyebrow">Gate 3</span><strong>{tracker.gate3?.reranked ? '已重排' : tracker.gate3?.status}</strong></div>}</section>
     {!pure && modeSelector}
     <TrackerPanel tracker={tracker} turn={state.turn} live={online && !state.game_over && logState(state.log_status) === 'live'} />
-    {!pure && <section className="state-row"><div><span className="eyebrow">剩余牌库</span><strong>{state.deck_size ?? 30} <small>张</small></strong></div><div className="mana"><span className="eyebrow">手牌 / 法力</span><strong>{state.hand?.length ?? 0} / {state.mana ?? 1}</strong></div><div><span className="eyebrow">启发式翻盘估计</span><strong>{ready && analysis.play_to_outs ? percent(analysis.play_to_outs.win_probability) : '—'}</strong></div></section>}
+    {!pure && <section className="state-row"><div><span className="eyebrow">剩余牌库</span><strong>{state.deck_size ?? 30} <small>张</small></strong></div><div className="mana"><span className="eyebrow">手牌 / 法力</span><strong>{state.hand?.length ?? 0} / {state.mana ?? 1}</strong></div><div><span className="eyebrow">翻盘估计分（0–1）</span><strong>{ready ? estimateScore(analysis.play_to_outs?.win_probability)?.toFixed(2) ?? '未知' : '—'}</strong></div></section>}
     {packVisible && <section className="pack-panel"><div className="card-title"><PackageOpen /> 开包保底 <select value={packType} onChange={event => setPackType(event.target.value)}><option value="standard">标准卡包</option><option value="golden">金色卡包</option></select><button onClick={() => void loadPack()}><RefreshCw size={13} /></button></div><PityLine title="下一包史诗" value={probabilities?.epic} /><PityLine title="下一包传说" value={probabilities?.legendary} /><input ref={fileInput} className="file-input" type="file" accept="image/png,image/jpeg,image/webp" onChange={event => void scanFile(event.target.files?.[0])} /><div className="button-row"><button onClick={() => fileInput.current?.click()}><Upload size={13} /> ROI 扫一包</button><button onClick={() => void recordPack([{ rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'rare' }])}>4白1蓝</button><button onClick={() => void recordPack([{ rarity: 'epic' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1紫4白</button><button onClick={() => void recordPack([{ rarity: 'legendary' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1橙4白</button></div>{scanCandidates.length > 0 && <div className="scan-results">{scanCandidates.map((candidate, index) => <label key={index}>槽位 {index + 1}：<select value={candidate.rarity} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, rarity: event.target.value } : item))}><option value="common">普通</option><option value="rare">稀有</option><option value="epic">史诗</option><option value="legendary">传说</option></select><label><input type="checkbox" checked={!!candidate.golden} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, golden: event.target.checked } : item))} /> 金色</label></label>)}<button onClick={() => void recordScan()}>确认并记包</button></div>}</section>}
     {!pure && <>
     <section className="section-title"><div><span className="eyebrow">TACTICAL ROUTES · {analysis.sources?.join(', ') || '暂无结果'}</span><h2>本回合决策</h2></div><Badge tone={ready ? 'green' : 'gold'}><Activity size={12} /> {ready ? '同步中' : state.game_over ? '已结束' : '已暂停'}</Badge></section>

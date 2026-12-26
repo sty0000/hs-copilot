@@ -220,6 +220,29 @@ class Route:
     die_next_turn_probability: float = 0.0
     rationale: list[str] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
+    damage_basis: str = "unknown"
+    simulated_damage: int | None = None
+    terminal: bool = False
+    coverage: CardCoverage | None = None
+
+    def metrics(self, coverage: CardCoverage | None = None, *, verified: bool = False) -> dict[str, Any]:
+        """Gate inputs may lower confidence, never upgrade the simulated line."""
+        basis = self.damage_basis
+        if coverage is CardCoverage.OPAQUE:
+            basis = "unknown"
+        elif coverage is CardCoverage.PARTIAL_PROXY and basis == "exact":
+            basis = "estimate"
+        return {
+            "damage_basis": basis,
+            "simulated_damage": self.simulated_damage if basis != "unknown" else None,
+            "next_turn_risk": None if self.terminal or basis == "unknown" else self.die_next_turn_probability,
+            "lethal_verified": bool(verified and basis == "exact" and self.terminal and self.lethal_probability == 1),
+        }
+
+    def display_label(self, verified: bool = False) -> str:
+        if verified:
+            return "斩杀已验真"
+        return "模拟致死" if self.label == "极限斩杀" else self.label
 
 
 def card_from_json(data: dict[str, Any]) -> Card:
@@ -257,7 +280,10 @@ def card_from_json(data: dict[str, Any]) -> Card:
 
 def _card_coverage(data: dict[str, Any]) -> CardCoverage:
     cid = str(data.get("card_id", data.get("id", data.get("cardId"))) or "").strip().upper()
-    if data.get("known") is False or cid in {"", "UNKNOWN", "?", "UNKNOWN_CARD"}:
+    if (data.get("known") is False or cid in {"", "UNKNOWN", "?", "UNKNOWN_CARD"}
+            or not (type(data.get("damage")) is int and data["damage"] > 0
+                    or type(data.get("attack")) is int and type(data.get("health")) is int
+                    or data.get("effects") or data.get("text") or data.get("cardText"))):
         return CardCoverage.OPAQUE
     raw = data.get("coverage", data.get("card_coverage"))
     if raw is not None:
@@ -281,6 +307,10 @@ def _card_coverage(data: dict[str, Any]) -> CardCoverage:
             return CardCoverage.PARTIAL_PROXY
         # Only explicit single-effect damage is sufficient to certify a spell.
         if (not text and card_type in {"", "SPELL"} and set(effects) == {"direct_damage"}
+                and not data.get("mechanics") and not data.get("tags") and not data.get("taunt")
+                and not any(data.get(key) for key in KEYWORDS)
+                and data.get("attack", 0) == 0 and not data.get("health")
+                and data.get("is_spell", True) is True
                 and type(data.get("damage")) is int and data["damage"] > 0):
             return CardCoverage.EXACT
         return CardCoverage.PARTIAL_PROXY
@@ -309,6 +339,10 @@ def card_from_payload(data: dict[str, Any]) -> Card:
     if data.get("taunt"):
         card.tags.add("Taunt")
     card.effects.update(str(effect) for effect in data.get("effects", []))
+    # The simulator has legacy minimum damage defaults. These are not
+    # observations and cannot justify a numeric estimate for an API card.
+    if card.effects & {"direct_damage", "aoe"} and card.damage <= 0:
+        card.coverage = CardCoverage.OPAQUE
     if "can_attack" not in data:
         card.can_attack = True
     for field_name in (
@@ -355,7 +389,7 @@ def card_coverage(state: GameState) -> dict[str, Any]:
 
 
 def _number_before_damage(text: str) -> int:
-    match = re.search(r"(\d+)\s*(?:damage|伤害)", text, re.I)
+    match = re.search(r"(\d+)\s*(?:damage|点?伤害)", text, re.I)
     return int(match.group(1)) if match else 0
 
 
@@ -516,7 +550,7 @@ class StreamingStateAdapter:
             return None
         if card is None:
             card = self._visible_cards[eid] = Card(card_id, card_id, instance_id=str(eid),
-                                                   coverage=CardCoverage.PARTIAL_PROXY)
+                                                   coverage=CardCoverage.OPAQUE)
         if not any(item is card for item in destination):
             destination.append(card)
         card.name = card.card_id = card_id
@@ -603,6 +637,8 @@ class StreamingStateAdapter:
                     setattr(card, key, int(event[key]))
             if "exhausted" in event:
                 card.can_attack = event["exhausted"] in (False, "0", "false")
+            if "attack" in event and "health" in event and (zone == "PLAY" or "cost" in event):
+                card.coverage = CardCoverage.PARTIAL_PROXY
         if owner == "me" and zone == "DECK" and was_in_hand and item.origin == "deck":
             _remove_one_value(self.state.own_drawn_cards, item.card_id or "")
 
@@ -883,6 +919,9 @@ class StreamingStateAdapter:
         card.health = tags.get(T.HEALTH, 0) - tags.get(T.DAMAGE, 0)
         card.tags = {name for key, name in POWER_KEYWORDS.items() if tags.get(key)}
         card.can_attack = not tags.get(T.EXHAUSTED, 0)
+        known_body = kind == CardType.MINION and T.ATK in tags and T.HEALTH in tags
+        card.coverage = (CardCoverage.PARTIAL_PROXY if known_body and (zone == Zone.PLAY or T.COST in tags)
+                         else CardCoverage.OPAQUE)
 
     def _finish_block(self, block: packets.Block) -> None:
         if not isinstance(block.entity, int) or self._my_player_id is None:
@@ -1459,9 +1498,16 @@ def _advance_action(state: GameState, action: Action) -> GameState | None:
     return updated if updated != state else None
 
 
-def replay_turn(state: GameState, actions: Iterable[Action]) -> GameState | None:
-    """Return the final position for an executable nonempty line, or None."""
+def _unknown_draw(before: GameState, after: GameState) -> bool:
+    return before.deck_size > after.deck_size and not before.deck
+
+
+def _replay_with_coverage(state: GameState, actions: Iterable[Action]) -> tuple[GameState, CardCoverage] | None:
+    """Retain the weakest evidence, even after a drawn proxy leaves the hand."""
     current = state
+    coverage = _state_card_coverage(state)
+    if state.secrets and coverage is CardCoverage.EXACT:
+        coverage = CardCoverage.PARTIAL_PROXY
     previous = None
     for action in actions:
         if previous is not None and previous.kind == "pass":
@@ -1474,8 +1520,19 @@ def replay_turn(state: GameState, actions: Iterable[Action]) -> GameState | None
         updated = _advance_action(current, legal)
         if updated is None:
             return None
+        step = _state_card_coverage(updated)
+        if _coverage_rank(step) < _coverage_rank(coverage):
+            coverage = step
+        if coverage is CardCoverage.EXACT and _unknown_draw(current, updated):
+            coverage = CardCoverage.PARTIAL_PROXY
         current, previous = updated, legal
-    return current if previous is not None else None
+    return (current, coverage) if previous is not None else None
+
+
+def replay_turn(state: GameState, actions: Iterable[Action]) -> GameState | None:
+    """Return the final position for an executable nonempty line, or None."""
+    outcome = _replay_with_coverage(state, actions)
+    return outcome[0] if outcome else None
 
 
 def solve_lethal(
@@ -1525,7 +1582,7 @@ def solve_lethal(
             if action.kind == "pass":
                 continue
             updated = _advance_action(current, action)
-            if updated is not None and _state_signature(updated) != signature:
+            if updated is not None and not _unknown_draw(current, updated) and _state_signature(updated) != signature:
                 visit(updated, [*actions, action])
 
     visit(state, [])
@@ -1611,8 +1668,7 @@ def plan_routes(
     max_routes = min(max_routes, 5)
     start = time.perf_counter()
     deadline = start + 0.22
-    lethal_damage, lethal_actions = _lethal_first(state, strategy, deadline)
-    exact = _state_card_coverage(state) is CardCoverage.EXACT and not state.secrets
+    _, lethal_actions = _lethal_first(state, strategy, deadline)
     candidates: list[tuple[GameState, list[Action]]] = [(state, [])]
     for _ in range(depth):
         expanded: list[tuple[GameState, list[Action]]] = []
@@ -1624,34 +1680,43 @@ def plan_routes(
                 next_state = _advance_action(current, action)
                 if next_state is not None:
                     expanded.append((next_state, [*actions, action]))
-        expanded.sort(key=lambda pair: (pair[0].opponent_health <= 0 < pair[0].hero_health,
+        expanded.sort(key=lambda pair: (pair[0].hero_health > 0, pair[0].opponent_health <= 0,
                                         evaluate_state(pair[0], strategy)), reverse=True)
         candidates = expanded[:max(1, beam_width)]
         if time.perf_counter() > deadline:
             break
-    if lethal_actions:
-        lethal_state = replay_turn(state, lethal_actions)
-        if lethal_state is not None:
-            candidates.insert(0, (lethal_state, lethal_actions))
     routes: list[Route] = []
     seen: set[tuple[Any, ...]] = set()
-    for final, actions in candidates:
+    for actions in [lethal_actions, *(line for _, line in candidates)]:
         if not actions:
             continue
         signature = tuple(_action_key(action) for action in actions)
         if signature in seen:
             continue
         seen.add(signature)
-        won = (exact and final.opponent_health <= 0 < final.hero_health
-               and _state_card_coverage(final) is CardCoverage.EXACT)
-        lethal = 1.0 if won else min(0.99, max(0.0, lethal_damage / max(final.opponent_health, 1) / 3))
+        outcome = _replay_with_coverage(state, actions)
+        if outcome is None:
+            continue
+        final, coverage = outcome
+        # Passing is always legal at the root. Never let a later risk scorer
+        # or a model recommend dying to fatigue or a counterattack instead.
+        if final.hero_health <= 0:
+            continue
+        won = coverage is CardCoverage.EXACT and final.opponent_health <= 0 < final.hero_health
+        terminal = final.game_over or min(final.hero_health, final.opponent_health) <= 0
+        damage = state.opponent_health + state.opponent_armor - final.opponent_health - final.opponent_armor
+        basis = {CardCoverage.EXACT: "exact", CardCoverage.PARTIAL_PROXY: "estimate",
+                 CardCoverage.OPAQUE: "unknown"}[coverage]
         threat = sum(card.attack for card in final.opponent_board)
-        die_next = min(0.99, max(0.0, (threat + 4 - final.hero_health) / max(final.hero_health, 1)))
-        label = "极限斩杀" if won else ("稳健防斩杀" if die_next > 0.65 else "节奏施压")
-        routes.append(Route(label, actions, evaluate_state(final, strategy), lethal, die_next,
-                            [f"评估分 {evaluate_state(final, strategy):.2f}",
-                             f"coverage_ratio={final.coverage_ratio:.3f}"], ["effect_simulator", "lethal_dfs", "beam_search"]))
-    return sorted(routes, key=lambda route: (route.label == "极限斩杀", route.score), reverse=True)[:max_routes]
+        life = max(final.hero_health + final.hero_armor, 1)
+        die_next = 0.0 if terminal or basis == "unknown" else min(1.0, max(0.0, (threat + 4 - life) / life))
+        label = "极限斩杀" if won else "节奏施压"
+        value = evaluate_state(final, strategy)
+        routes.append(Route(label, actions, value, float(won), die_next,
+                            [f"评估分 {value:.2f}", f"coverage={coverage.value}"],
+                            ["effect_simulator", "lethal_dfs", "beam_search"], basis,
+                            damage if basis != "unknown" else None, terminal, coverage))
+    return sorted(routes, key=lambda r: (r.lethal_probability, r.score), reverse=True)[:max_routes]
 
 
 def candidate_lines(
@@ -1664,7 +1729,6 @@ def candidate_lines(
     if not 3 <= top_k <= 5:
         raise ValueError("top_k must be in [3, 5]")
     routes = plan_routes(state, strategy, beam_width, depth, top_k)
-    coverage = _state_card_coverage(state)
     lines = []
     for line_id, route in enumerate(routes):
         final = state
@@ -1672,11 +1736,11 @@ def candidate_lines(
             final = apply_action(final, action)
         value = evaluate_state(final, strategy)
         lines.append(CandidateLine(
-            line_id=line_id, label=route.label,
+            line_id=line_id, label=route.display_label(),
             actions=tuple(action.description for action in route.actions),
             j_risk=value, cvar=value - route.die_next_turn_probability,
             mean_value=value, die_next_turn_probability=route.die_next_turn_probability,
-            lethal_probability=route.lethal_probability, card_coverage=coverage,
+            lethal_probability=0.0, card_coverage=route.coverage or CardCoverage.OPAQUE,
         ))
     return lines
 

@@ -28,6 +28,24 @@ class SolverAnchor:
     has_uncompiled_tier3_cards: bool
 
 
+def candidate_coverage(
+    state: GameState, route: Route, risk: SolverAnchor | RiskAnchors | None,
+    tier3_card_ids: frozenset[str], compiled_card_ids: frozenset[str],
+) -> CardCoverage:
+    """Bound all gates, prompts and the public summary by the same evidence."""
+    evidence = {c.coverage for c in [*state.hand, *state.board, *state.opponent_board]}
+    evidence.add(route.coverage)
+    if CardCoverage.OPAQUE in evidence:
+        return CardCoverage.OPAQUE
+    legacy = route.coverage is None and route.damage_basis == "unknown" and route.simulated_damage is None
+    if (state.secrets or CardCoverage.PARTIAL_PROXY in evidence
+            or (not legacy and route.damage_basis != "exact")
+            or (risk is not None and risk.has_uncompiled_tier3_cards)
+            or any(a.card_id in tier3_card_ids and a.card_id not in compiled_card_ids for a in route.actions)):
+        return CardCoverage.PARTIAL_PROXY
+    return CardCoverage.EXACT
+
+
 def _fallback(
     line_id: int,
     route: Route,
@@ -56,6 +74,7 @@ async def gate_and_rerank(
     endpoint: str,
     *,
     risk_by_line: Mapping[int, SolverAnchor | RiskAnchors] | None = None,
+    risk_anchor_source: str = "solver",
     compiled_card_ids: frozenset[str] = frozenset(),
     tier3_card_ids: frozenset[str] = frozenset(),
     delta_close: float = 0.25,
@@ -84,7 +103,7 @@ async def gate_and_rerank(
 
     def anchor(index: int, route: Route) -> tuple[RiskAnchors | SolverAnchor, str]:
         if risk_by_line is not None and index in risk_by_line:
-            return risk_by_line[index], "solver"
+            return risk_by_line[index], risk_anchor_source
         return (
             default_risk_evaluator(
                 route,
@@ -93,8 +112,32 @@ async def gate_and_rerank(
             "route_score_fallback",
         )
 
-    engine_top_index = 0
-    engine_top = routes[engine_top_index]
+    def checked_line(index: int, risk: SolverAnchor | RiskAnchors, route: Route | None) -> CandidateLine:
+        if not isinstance(risk.has_uncompiled_tier3_cards, bool):
+            raise ValueError("has_uncompiled_tier3_cards must be a boolean")
+        return CandidateLine(
+            line_id=index,
+            label=route.display_label() if route else "unused anchor",
+            actions=tuple(action.description for action in route.actions) if route else (),
+            j_risk=risk.j_risk,
+            cvar=risk.cvar,
+            mean_value=risk.mean_value,
+            die_next_turn_probability=risk.die_next_turn_probability,
+            lethal_probability=risk.lethal_probability,
+            card_coverage=candidate_coverage(state, route, risk, tier3_card_ids, compiled_card_ids)
+            if route else CardCoverage.OPAQUE,
+        )
+
+    anchored = [
+        (index, route, *anchor(index, route))
+        for index, route in enumerate(routes[:top_k])
+    ]
+    # A caller may precompute more anchors than the planner returns. Validate
+    # the surplus too, without adding those lines to the selectable candidates.
+    for index, risk in (risk_by_line or {}).items():
+        if type(index) is not int or not 0 <= index < len(anchored):
+            checked_line(index, risk, None)
+    candidate_lines = [checked_line(index, risk, route) for index, route, risk, _ in anchored]
     lethal = solve_lethal(state)
     # An action description can omit its target. Compare complete ordered
     # Action values, never a route label, an estimated probability or a prefix.
@@ -103,8 +146,7 @@ async def gate_and_rerank(
         chosen = next((
             index for solution in lethal.all_solutions
             for index, route in enumerate(routes[:top_k])
-            if solution and route.actions == solution and not uncompiled(route)
-            and not anchor(index, route)[0].has_uncompiled_tier3_cards
+            if solution and route.actions == solution and candidate_lines[index].card_coverage is CardCoverage.EXACT
         ), None)
     if chosen is not None:
         return {
@@ -115,18 +157,10 @@ async def gate_and_rerank(
             "gate_reason": "verified_lethal",
             "fallback_reason": None,
             "llm_used": False,
-            "risk_anchor_source": anchor(chosen, routes[chosen])[1],
+            "risk_anchor_source": anchored[chosen][3],
             "token_usage": None,
         }
 
-    anchored = [
-        (index, route, *anchor(index, route))
-        for index, route in enumerate(routes[:top_k])
-    ]
-    if any(not math.isfinite(float(risk.j_risk)) for _, _, risk, _ in anchored):
-        raise ValueError("all solver anchors must have finite j_risk")
-    by_risk = sorted(anchored, key=lambda item: (-float(item[2].j_risk), item[0]))
-    best_index, best_route, _, best_source = by_risk[0]
     candidate_ids = {line_id for line_id, _, _, _ in anchored}
     if threat_weights_by_line is not None and set(threat_weights_by_line) - candidate_ids:
         raise ValueError("threat_weights_by_line may only name current candidates")
@@ -142,16 +176,8 @@ async def gate_and_rerank(
     best_index, best_route, _, best_source = by_risk[0]
     alerts = threat_matrix.alerts() if threat_matrix else ()
 
-    state_coverage = min(
-        (card.coverage for card in [*state.hand, *state.board, *state.opponent_board]),
-        key=lambda coverage: {CardCoverage.OPAQUE: 0, CardCoverage.PARTIAL_PROXY: 1, CardCoverage.EXACT: 2}[coverage],
-        default=CardCoverage.EXACT,
-    )
-    no_uncompiled = state_coverage is CardCoverage.EXACT and not state.secrets and not any(
-        risk.has_uncompiled_tier3_cards or uncompiled(route)
-        for _, route, risk, _ in anchored
-    )
-    if len(by_risk) == 1 and no_uncompiled:
+    all_exact = all(line.card_coverage is CardCoverage.EXACT for line in candidate_lines)
+    if len(by_risk) == 1 and all_exact:
         return {
             "chosen_line_id": best_index,
             "reason": "Gate2: single engine candidate",
@@ -166,7 +192,7 @@ async def gate_and_rerank(
         }
 
     if (
-        no_uncompiled and len(by_risk) > 1
+        all_exact and len(by_risk) > 1
         and gate2_scores[by_risk[0][0]] - gate2_scores[by_risk[1][0]] >= delta_close
     ):
         return {
@@ -182,39 +208,16 @@ async def gate_and_rerank(
             "token_usage": None,
         }
 
-    def candidate_coverage(route: Route, risk: RiskAnchors | SolverAnchor) -> CardCoverage:
-        if state_coverage is CardCoverage.OPAQUE:
-            return CardCoverage.OPAQUE
-        if state.secrets or state_coverage is CardCoverage.PARTIAL_PROXY or bool(risk.has_uncompiled_tier3_cards) or uncompiled(route):
-            return CardCoverage.PARTIAL_PROXY
-        return CardCoverage.EXACT
-
-    candidate_lines = [
-        CandidateLine(
-            line_id=line_id,
-            label=route.label,
-            actions=tuple(action.description for action in route.actions),
-            j_risk=risk.j_risk,
-            cvar=risk.cvar,
-            mean_value=risk.mean_value,
-            die_next_turn_probability=risk.die_next_turn_probability,
-            lethal_probability=risk.lethal_probability,
-            card_coverage=candidate_coverage(route, risk),
-        )
-        for line_id, route, risk, _ in anchored
-    ]
     candidates = []
-    for line, (line_id, route, risk, source) in zip(candidate_lines, anchored, strict=True):
+    for line, (_, route, _, source) in zip(candidate_lines, anchored, strict=True):
         candidate = line.to_dict()
+        candidate.update(route.metrics(line.card_coverage))
         candidate["card_coverage"] = line.card_coverage.value
         candidate["unknown_card_ids"] = [
             action.card_id
             for action in route.actions
             if action.card_id and line.card_coverage is not CardCoverage.EXACT
         ]
-        candidate["solver_anchors"]["has_uncompiled_tier3_cards"] = (
-            bool(risk.has_uncompiled_tier3_cards) or uncompiled(route)
-        )
         candidate["solver_anchors"]["risk_anchor_source"] = source
         candidates.append(candidate)
     prompt = render_gate3_prompt(

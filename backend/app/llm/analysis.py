@@ -6,6 +6,7 @@ from typing import Any
 
 from app.game import GameState, StreamingStateAdapter, anti_lethal, monte_carlo_outs, plan_routes
 from app.knowledge import KnowledgeStore
+from .prompt import ROUTE_METRIC_FIELDS
 from .router import AsyncDAG, DAGNode, LLMRequest, LLMRouter
 
 
@@ -18,8 +19,8 @@ class ContextAssembler:
     def assemble(self, state: GameState, *, deck_ids: list[str] | None = None, notes: str = "", strategy: str = "节奏") -> dict[str, Any]:
         routes = plan_routes(state, strategy)
         numeric = {
-            "routes": [{"label": route.label, "score": round(route.score, 3),
-                        "lethal_probability": round(route.lethal_probability, 4),
+            "routes": [{"label": route.display_label(), "score": round(route.score, 3),
+                        "lethal_probability": 0.0, **route.metrics(),
                         "actions": [action.description for action in route.actions],
                         "action_details": [action.public_dict() for action in route.actions]} for route in routes],
             "anti_lethal": anti_lethal(state),
@@ -36,8 +37,19 @@ class ContextAssembler:
             "overrides": store.active_overrides(card_ids, notes) if store else [],
         }
 
-    def prompt(self, context: dict[str, Any]) -> str:
-        return "引用后端 numeric_results 原值，禁止重算概率、改变数值或声称未验证覆写为已证实机制。\n" + json.dumps(context, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    @staticmethod
+    def prompt(context: dict[str, Any]) -> str:
+        fields = ("label", "score", "actions", *ROUTE_METRIC_FIELDS)
+        routes = [
+            {key: route[key] for key in fields if key in route}
+            for route in context["numeric_results"]["routes"]
+        ]
+        view = {**context, "numeric_results": {"routes": routes}}
+        return (
+            "引用后端 numeric_results 原值，仅补充策略解释。模拟伤害是敌方血甲净减，estimate 为估计，"
+            "空值表示未知。评分和下回合风险是启发式指标，禁止换算为概率、声称斩杀已验真或将未验证覆写当作已证实机制。\n"
+            + json.dumps(view, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        )
 
 
 def _card_descriptions(store: KnowledgeStore, card_ids: list[str]) -> list[dict[str, Any]]:
@@ -55,9 +67,9 @@ def _serialize_state(state: GameState) -> dict[str, Any]:
 
 
 async def analyze_with_dag(mode: int, context: dict[str, Any], router: LLMRouter, *, local_endpoint: str | None = "llama-local", cloud_endpoint: str = "", timeout: float = 15.0) -> dict[str, Any]:
-    prompt = "引用 numeric_results 原值并仅补充策略解释。\n" + json.dumps(context, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if mode == 0:
         return {"mode": mode, "analysis": "", "sources": ["non_llm"], "context": context}
+    prompt = ContextAssembler.prompt(context)
     local_name = local_endpoint if local_endpoint in router.endpoints and router.endpoints[local_endpoint].enabled else None
     cloud_name = cloud_endpoint if cloud_endpoint in router.endpoints and router.endpoints[cloud_endpoint].enabled else None
     if local_name is None and cloud_name is not None:
@@ -90,7 +102,7 @@ async def analyze_with_dag(mode: int, context: dict[str, Any], router: LLMRouter
         async def defense(ctx):
             return await router.complete(LLMRequest(prompt + "\n评估防守及防斩杀路线。", enable_thinking=False, max_tokens=256, timeout=timeout), local_name)
         async def judge(ctx):
-            return {"recommended": "优先保留斩杀 DFS 命中路线，否则比较节奏与防守解释；不得覆盖预计算数值。", "tempo": ctx["tempo"]["text"], "defense": ctx["defense"]["text"]}
+            return {"recommended": "行动顺序与数值以引擎路线卡为准。", "tempo": ctx["tempo"]["text"], "defense": ctx["defense"]["text"]}
         try:
             results = await AsyncDAG([DAGNode("tempo", tempo), DAGNode("defense", defense), DAGNode("judge", judge, ("tempo", "defense"))]).run()
             return {"mode": mode, "analysis": results["judge"], "sources": ["non_llm", "tempo", "defense", "judge"], "context": context}

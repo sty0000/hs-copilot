@@ -53,7 +53,9 @@ def test_death_ends_search_even_with_actions_left(cause):
             state.board = [Card("p", "Wild Pyromancer", health=2),
                            Card("r", "R", health=1, deathrattle_enemy_hero_damage=1)]
     routes = plan_routes(state, max_routes=5)
-    assert any(apply_action(state, r.actions[0]).hero_health <= 0 for r in routes)
+    fatal = next(a for a in legal_actions(state) if apply_action(state, a).hero_health <= 0)
+    assert engine.replay_turn(state, [fatal, Action("pass")]) is None
+    assert routes and all(engine.replay_turn(state, r.actions).hero_health > 0 for r in routes)
     for route in routes:
         assert _check_line(state, route.actions) == (route.label == "极限斩杀")
     solved = solve_lethal(state)
@@ -115,3 +117,45 @@ def test_classic_raw_candidates_replay_and_keep_top_choice():
         assert routes, scenario.scenario_id
         results = [_check_line(state, r.actions) for r in routes]
         assert results[0] == scenario.expected_feasible, scenario.scenario_id
+
+
+def test_partial_probes_have_independent_damage_not_shared_lethal_odds():
+    cards = load_cards(fixture_cards=True)
+    observed = []
+    for scenario in load_scenarios():
+        if scenario.scenario_id not in {"three_taunts_one_smite", "hoarder_mana_fork"}:
+            continue
+        state = game_state(scenario, cards)
+        state.hand[0].coverage = engine.CardCoverage.PARTIAL_PROXY
+        for route in plan_routes(state):
+            final = engine.replay_turn(state, route.actions)
+            assert route.lethal_probability == 0 and route.damage_basis == "estimate"
+            assert route.simulated_damage == state.opponent_health - final.opponent_health
+            assert not route.metrics()["lethal_verified"]
+            observed.append(route.simulated_damage)
+    assert len(observed) == 6
+
+
+def test_per_route_armor_health_risk_and_opaque_information():
+    state = GameState(opponent_armor=2, opponent_health=2, board=[Card("a", "A", attack=5, health=1)])
+    lethal, stop = plan_routes(state)
+    assert lethal.metrics() == {"simulated_damage": 4, "damage_basis": "exact",
+                                "lethal_verified": False, "next_turn_risk": None}
+    assert lethal.metrics(verified=True)["lethal_verified"]
+    assert not stop.metrics(verified=True)["lethal_verified"]
+    assert stop.simulated_damage == 0 and stop.metrics()["next_turn_risk"] == 0
+    assert lethal.metrics(engine.CardCoverage.PARTIAL_PROXY, verified=True)["damage_basis"] == "estimate"
+    state.board[0].coverage = engine.CardCoverage.OPAQUE
+    assert all(r.metrics() == {"damage_basis": "unknown", "simulated_damage": None,
+                              "next_turn_risk": None, "lethal_verified": False} for r in plan_routes(state))
+
+
+def test_consumed_proxy_and_unknown_draw_do_not_promote_line_to_exact():
+    state = GameState(opponent_health=2, hand=[Card("d", "Draw", effects={"draw"})],
+                      deck=[Card("b", "Bolt", damage=2, effects={"direct_damage"},
+                                 coverage=engine.CardCoverage.PARTIAL_PROXY)], deck_size=1)
+    win = next(route for route in plan_routes(state, max_routes=5) if route.simulated_damage == 2)
+    assert win.damage_basis == "estimate" and not win.lethal_probability and not solve_lethal(state).feasible
+    state.deck.clear()
+    draw = next(route for route in plan_routes(state) if route.actions[0].kind == "play")
+    assert draw.damage_basis == "estimate"
