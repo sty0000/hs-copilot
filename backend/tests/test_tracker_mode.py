@@ -18,10 +18,16 @@ def test_tracker_only_is_independent_of_algorithm_mode_and_resets_on_service_sta
     monkeypatch.setattr(main.router, "complete", forbidden)
     monkeypatch.setattr(main.llama_manager, "start", forbidden)
     with TestClient(main.app) as client:
+        initial = client.get("/api/tracker/mode").json()
+        assert initial["mode_epoch"] == 0 and not initial["tracker_only"]
         assert client.post("/api/tracker/mode", json={"enabled": "false"}).status_code == 422
         main.adapter.last_gated_summary = {"gate3": {"status": "gate3"}}
         switched = client.post("/api/tracker/mode", json={"enabled": True})
         assert switched.json()["tracker_only"] is True
+        assert switched.json()["service_id"] == initial["service_id"]
+        assert switched.json()["mode_epoch"] == 1
+        assert client.get("/api/tracker/mode").json() == switched.json()
+        assert client.get("/api/summaries/old").status_code == 409
         assert switched.json()["state_revision"] == client.get("/api/state").json()["state_revision"]
         assert main.adapter.last_gated_summary is None
         for path in ("analyze", "llm/analysis", "llm/mock-analysis", "llm/analysis/mode", "llm/analysis/gated",
@@ -32,12 +38,14 @@ def test_tracker_only_is_independent_of_algorithm_mode_and_resets_on_service_sta
         for event in ["GAME_START", "DRAW card_id=OWN", "PLAY_CARD card_id=OWN"]:
             assert client.post("/api/log/event", json={"event": event}).status_code == 200
         body = client.get("/api/state").json()
+        assert body["mode_epoch"] == 1 and body["service_id"] == initial["service_id"]
         assert body["tracker_only"] and body["live_tracker"]["own_played_count"] == 1
         assert body["live_tracker"]["gate3"]["status"] == "not_run"
         assert client.post("/api/tracker/mode", json={"enabled": False}).json()["tracker_only"] is False
         assert client.post("/api/analyze", json={}).status_code == 200
         client.post("/api/tracker/mode", json={"enabled": True})
     with TestClient(main.app) as client:
+        assert client.get("/api/tracker/mode").json()["service_id"] != initial["service_id"]
         assert not client.get("/api/state").json()["tracker_only"] and main.router.inference_enabled
 
 
