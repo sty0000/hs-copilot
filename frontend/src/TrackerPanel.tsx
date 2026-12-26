@@ -193,6 +193,23 @@ function HistoryList({ kind, entries, name, inspector, totals }: {
   </>
 }
 
+// Native Tab scrolling treats the area underneath sticky headers as visible.
+// Correct only overlapping keyboard targets, before the inspector anchors its popup.
+export function revealTrackerFocus(target: HTMLElement) {
+  if (!target.matches(':focus-visible') || target.closest('.card-face')) return
+  const overlay = target.closest<HTMLElement>('.overlay')
+  if (!overlay) return
+  const table = target.closest<HTMLElement>('.deck-scroll')
+  function reveal(scroll: HTMLElement, header: Element | null) {
+    if (!header) return
+    const overlap = header.getBoundingClientRect().bottom + 4 - target.getBoundingClientRect().top
+    if (overlap > 0) scroll.scrollTop -= Math.ceil(overlap)
+  }
+  // Bring the row below its own column headings before measuring the outer overlap.
+  if (table) reveal(table, table.querySelector('th'))
+  reveal(overlay, overlay.querySelector('.tracker-pinned'))
+}
+
 export function TurnStrip({ tracker, turn, live }: { tracker: PublicTracker; turn: number; live: boolean }) {
   const { elapsed_seconds, board_attack, fatigue } = tracker
   return <div className="turn-strip">
@@ -258,7 +275,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
     (referenceFailed ? '手选牌表读取失败，正在重试' : estimate ? '牌库已空' : '正在核对手选牌表')
   const ordered = tracker.hand_order_known === true && tracker.zone_counts?.opponent_hand === held_cards.length
   const slots = ordered ? held_cards : [...held_cards].sort((a, b) => b.turns - a.turns)
-  return <section className="tracker-panel" aria-label="公开记牌">
+  return <section className="tracker-panel" aria-label="公开记牌" onFocusCapture={e => revealTrackerFocus(e.target)}>
     {!pinned && <TurnStrip turn={turn} live={live} tracker={tracker} />}
     {live && <div className="draw-tools">
       <span role="status" title={drawText || undefined}>{drawText

@@ -50,9 +50,17 @@
 .held-row span { border-radius: 4px; color: #b8cdf5; background: #1e2c42; padding: 3px 5px; }
 .held-row b { color: #fff; margin-right: 5px; }
 .overlay .state-row, .overlay .tracker-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.overlay .tracker-pinned { position: sticky; top: 0; z-index: 2; background: #121723; border-radius: 9px; }
+/* Keep the title's initial inset out of the scrollport. Otherwise card names
+   scroll through the gap above the pinned counters. */
+main.overlay { padding-top: 0; }
+.overlay .overlay-titlebar { margin-top: 18px; }
+.overlay .tracker-pinned {
+  position: sticky; top: 0; z-index: 2; background: #121723;
+  box-shadow: 0 1px #283448, 0 4px 8px #06091140;
+}
 .tracker-pinned .turn-strip { font-size: var(--tracker-size, 12px); padding: 0 9px 8px; font-variant-numeric: tabular-nums; }
-.overlay:has(.tracker-switch input:checked) { padding: 10px 12px; }
+.overlay:has(.tracker-switch input:checked) { padding: 0 12px 10px; }
+.overlay:has(.tracker-switch input:checked) .overlay-titlebar { margin-top: 10px; }
 .overlay:has(.tracker-switch input:checked) :is(header, .notice) { margin-bottom: 5px; }
 .overlay:has(.tracker-switch input:checked) :is(.tracker-row, .tracker-switch, .tracker-panel) { margin: 5px 0; }
 .zone-counts {
