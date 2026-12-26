@@ -229,8 +229,9 @@ def _has_deathrattle(entity) -> bool:
 class ShadowExporter(EntityTreeExporter):
     """Let hslog own ground truth. Engine predictions never mutate the next pre-state."""
 
-    def __init__(self, packet_tree, game_number=1):
+    def __init__(self, packet_tree, game_number=1, *, check=None):
         super().__init__(packet_tree)
+        self.check = check
         self.game_number = game_number
         self.checkpoints: list[Checkpoint] = []
         self.depth = 0
@@ -245,6 +246,8 @@ class ShadowExporter(EntityTreeExporter):
         root = self.packet_tree.packets
         i = 0
         while i < len(root):
+            if self.check:
+                self.check()
             item = root[i]
             i += 1
             if isinstance(item, packets.Block) and item.type in ACTIONS:
@@ -259,6 +262,8 @@ class ShadowExporter(EntityTreeExporter):
 
     def snapshot(self) -> Snapshot:
         # Copy tag dictionaries too: hslog changes them in place on every packet.
+        if self.check:
+            self.check(sum(1 for _ in self.game.entities))
         entities = {
             e.id: Entity(e.id, getattr(e, "card_id", "") or "",
                          getattr(e, "player_id", e.tags.get(T.CONTROLLER, 0)),
@@ -1222,7 +1227,7 @@ class Replay:
     completed_games: set[int] = field(default_factory=set)
 
 
-def parse_powerlog(lines: Iterable[str]) -> Replay:
+def parse_powerlog(lines: Iterable[str], *, check=None) -> Replay:
     """Accept only GameState.* records. Never serialize names, raw lines or account IDs."""
     result = Replay()
     parser = None
@@ -1232,7 +1237,7 @@ def parse_powerlog(lines: Iterable[str]) -> Replay:
         if parser is None or not parser.games:
             return
         tree = parser.games[-1]
-        exporter = ShadowExporter(tree, result.games)
+        exporter = ShadowExporter(tree, result.games, check=check)
         try:
             parser.flush()
             exporter.export()

@@ -1,8 +1,18 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
+import { requestCoach } from './coachApi'
+import { trackerModeSnapshot } from './TrackerMode'
 
 type Outcome = { target: number; damage: number; board_margin: number }
 type Lesson = { game: number; turn: number; player: number; attacker: number; actual: Outcome; alternatives: Outcome[] }
 type Report = { schema: 'attack-coach-v1'; completed_games: number; attacks: number; lessons: Lesson[] }
+const reasons = {
+  source: '攻击来源不在支持范围内', turn: '无法确认行动方或回合', board: '场面存在未支持的效果',
+  hero: '英雄状态不完整', target: '无法核实原目标', deathrattle: '亡语结算不确定',
+  lifesteal: '守方吸血结算不确定', no_alternative: '没有可复算的其他目标',
+}
+type Skip = { game: number; turn: number; player: number; reason: keyof typeof reasons }
+type Detail = Omit<Report, 'schema'> & { schema: 'attack-coach-v2'; game: number; skipped: Skip[] }
+type Session = { serviceId: string; modeEpoch: number }
 
 function fields(value: unknown, keys: string): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
@@ -38,6 +48,27 @@ export async function readCoachReport(file: File): Promise<Report> {
   return data as Report
 }
 
+export function detailedReport(data: unknown, game: number): Detail {
+  if (!integer(game, 1) || !fields(data, 'schema game completed_games attacks lessons skipped')
+      || data.schema !== 'attack-coach-v2' || data.game !== game || data.completed_games !== 1
+      || !integer(data.attacks) || !Array.isArray(data.lessons) || !Array.isArray(data.skipped)
+      || data.lessons.length + data.skipped.length !== data.attacks
+      || !data.lessons.every(item => validLesson(item) && item.game === game)
+      || !data.skipped.every(item => fields(item, 'game turn player reason') && item.game === game
+        && integer(item.turn) && integer(item.player, 0, 2) && typeof item.reason === 'string'
+        && Object.prototype.hasOwnProperty.call(reasons, item.reason))) throw new Error()
+  return data as Detail
+}
+
+function validLog(file: File) {
+  return /\.log$/i.test(file.name) && integer(file.size, 1, 16 * 1024 * 1024)
+}
+
+export function selectedGame(file: File | undefined, number: string) {
+  const game = Number(number)
+  if (file && validLog(file) && /^[1-9]\d*$/.test(number) && integer(game, 1, 128)) return game
+}
+
 const target = (position: number) => position ? `对方随从 #${position}` : '对方英雄'
 const signed = (value: number) => value > 0 ? `+${value}` : String(value)
 
@@ -57,34 +88,75 @@ export function LessonView({ lesson }: { lesson: Lesson }) {
   </section>
 }
 
-function LocalReport() {
-  const [report, setReport] = useState<Report>()
+export function SkippedView({ skipped }: { skipped: Skip[] }) {
+  if (!skipped.length) return null
+  return <details>
+    <summary>跳过 {skipped.length} 次攻击</summary>
+    {skipped.map(({ game, player, turn, reason }, i) => <p key={i}>
+      第 {game} 局 · 回合 {turn || '未知'} · 玩家 {player || '未知'} · {reasons[reason]}
+    </p>)}
+  </details>
+}
+
+function LocalReport({ serviceId, modeEpoch }: Session) {
+  const [report, setReport] = useState<Report | Detail>()
+  const [log, setLog] = useState<File>()
+  const [number, setNumber] = useState('')
+  const game = selectedGame(log, number)
+  const pending = useRef<AbortController | null>(null)
+  useEffect(() => () => pending.current?.abort(), [])
   const [index, setIndex] = useState(0)
   const [status, setStatus] = useState('')
   const [loading, setLoading] = useState(false)
-  const select = async (file: File) => {
+  const load = async (file: File, selected?: number) => {
+    if (pending.current) return
+    const controller = pending.current = new AbortController()
     setReport(undefined)
     setLoading(true)
-    setStatus('正在检查报告…')
+    setStatus(selected ? '正在本机复盘…' : '正在检查报告…')
     try {
-      const next = await readCoachReport(file)
+      const next = selected
+        ? detailedReport(await requestCoach(file, selected, serviceId, modeEpoch, controller.signal), selected)
+        : await readCoachReport(file)
+      if (controller.signal.aborted) return
       setIndex(0)
       setReport(next)
-      setStatus(`完赛 ${next.completed_games} 局 · 可对照 ${next.lessons.length} / ${next.attacks} 次攻击`)
+      const summary = next.schema === 'attack-coach-v2' ? `第 ${next.game} 局` : `完赛 ${next.completed_games} 局`
+      setStatus(`${summary} · 可对照 ${next.lessons.length} / ${next.attacks} 次攻击`)
     } catch {
-      setStatus('无法读取，请选择 replay_coach.py 生成的 JSON 报告（不超过 2 MB）。')
+      if (!controller.signal.aborted) setStatus(selected
+        ? '无法复盘，请确认日志完整、局次正确且对局已结束。'
+        : '无法读取，请选择 replay_coach.py 生成的 JSON 报告（不超过 2 MB）。')
     } finally {
-      setLoading(false)
+      pending.current = null
+      if (!controller.signal.aborted) setLoading(false)
     }
   }
   return <>
-    <p className="muted">选择 replay_coach.py 生成的 JSON 报告。只在本机读取，无需上传游戏日志。</p>
+    <p className="muted">选择 Power.log（最多 16 MiB），只通过本机回环处理，不保存日志或报告。按有开局记录的非观战对局从 1 开始计数。</p>
+    <input type="file" aria-label="选择对局日志" accept=".log" disabled={loading} onChange={event => {
+      const file = event.currentTarget.files?.[0]
+      setLog(file)
+      setNumber('')
+      setReport(undefined)
+      setStatus(file && !validLog(file) ? '请选择不超过 16 MiB 的非空 .log 文件。' : '')
+    }} />
+    <div className="form-row">
+      <label>局次 <input inputMode="numeric" value={number} disabled={loading} onChange={event => {
+        setNumber(event.currentTarget.value)
+        setReport(undefined)
+        setStatus('')
+      }} /></label>
+      <button disabled={loading || !game} onClick={() => { if (log && game) void load(log, game) }}>生成复盘</button>
+    </div>
+    <p className="muted">也可读取已有 JSON 报告（最多 2 MB）。</p>
     <input type="file" aria-label="选择赛后报告" accept=".json" disabled={loading} onChange={event => {
       const file = event.currentTarget.files?.[0]
       event.currentTarget.value = ''
-      if (file) void select(file)
+      if (file) void load(file)
     }} />
     <p role="status">{status}</p>
+    {report?.schema === 'attack-coach-v2' && <SkippedView skipped={report.skipped} />}
     {report?.lessons[index] && <>
       <LessonView lesson={report.lessons[index]} />
       <div className="form-row">
@@ -97,15 +169,16 @@ function LocalReport() {
 }
 
 function ActiveCoach() {
-  const [enabled, setEnabled] = useState(false)
+  const [session, setSession] = useState<Session>()
   useEffect(() => {
     let disposed = false
     let timer: number
     let socket: WebSocket | undefined
+    let previous: ReturnType<typeof trackerModeSnapshot> | undefined
     const connect = () => {
       const disconnect = () => {
         if (disposed) return
-        setEnabled(false)
+        setSession(undefined)
         window.clearTimeout(timer)
         const old = socket
         socket = undefined
@@ -122,7 +195,9 @@ function ActiveCoach() {
         ws.onmessage = event => {
           if (disposed || ws !== socket) return
           try {
-            setEnabled(JSON.parse(event.data)?.tracker_only === false)
+            const { tracker_only, state_revision, mode_epoch, service_id } = JSON.parse(event.data)
+            previous = trackerModeSnapshot({ tracker_only, state_revision, mode_epoch, service_id }, previous)
+            setSession(tracker_only ? undefined : { serviceId: service_id, modeEpoch: mode_epoch })
             heartbeat()
           } catch { disconnect() }
         }
@@ -136,7 +211,8 @@ function ActiveCoach() {
       socket?.close()
     }
   }, [])
-  return enabled ? <LocalReport /> : <p className="muted">请连接本机服务并关闭纯记牌模式后查看复盘。</p>
+  return session ? <LocalReport key={`${session.serviceId}:${session.modeEpoch}`} {...session} />
+    : <p className="muted">请连接本机服务并关闭纯记牌模式后查看复盘。</p>
 }
 
 export function CoachPanel() {

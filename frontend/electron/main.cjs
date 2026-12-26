@@ -13,6 +13,7 @@ let passthroughLocked = false
 let hovering = false
 let analysisEnabled = false
 let analysisRegistered = false
+let coachRequest
 
 function resourceRoot() {
   return app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..', '..')
@@ -197,8 +198,11 @@ function createWindows() {
     icon: dashboardIconPath(),
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true },
   })
+  dashboard.webContents.on('did-start-navigation', () => coachRequest?.controller.abort())
+  dashboard.webContents.on('render-process-gone', () => coachRequest?.controller.abort())
   void dashboard.loadURL(appUrl('dashboard'))
   dashboard.on('closed', () => {
+    coachRequest?.controller.abort()
     dashboard = undefined
     app.quit()
   })
@@ -223,6 +227,38 @@ function fromDashboard(event) {
     event.senderFrame && event.senderFrame === dashboard.webContents.mainFrame &&
     event.senderFrame.url === appUrl('dashboard')
 }
+
+ipcMain.handle('coach-log', async (event, id, data, game, serviceId, modeEpoch) => {
+  if (!fromDashboard(event) || !Number.isSafeInteger(id) || id <= 0 ||
+      !(data instanceof ArrayBuffer) || !data.byteLength || data.byteLength > 16 * 1024 * 1024 ||
+      !Number.isSafeInteger(game) || game <= 0 || !Number.isSafeInteger(modeEpoch) || modeEpoch < 0 ||
+      typeof serviceId !== 'string' || !/^[0-9a-f]{32}$/.test(serviceId)) return null
+  coachRequest?.controller.abort()
+  const controller = new AbortController()
+  coachRequest = { id, controller }
+  const timer = setTimeout(() => controller.abort(), 30000)
+  try {
+    const response = await fetch('http://127.0.0.1:8765/api/coach/log', {
+      method: 'POST', body: data, redirect: 'error', signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/octet-stream', 'X-Local-Coach': serviceId,
+        'X-Mode-Epoch': String(modeEpoch), 'X-Game-Number': String(game),
+      },
+    })
+    if (!response.ok) return null
+    const result = await response.json()
+    return !controller.signal.aborted && fromDashboard(event) ? result : null
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+    if (coachRequest?.controller === controller) coachRequest = undefined
+  }
+})
+
+ipcMain.on('cancel-coach', (event, id) => {
+  if (fromDashboard(event) && coachRequest && coachRequest.id === id) coachRequest.controller.abort()
+})
 
 ipcMain.handle('local-history', async (event, enabled) => {
   if (!fromDashboard(event) || (enabled !== undefined && typeof enabled !== 'boolean')) {

@@ -19,6 +19,7 @@ from app.llm.llama_manager import LlamaServerManager
 from app.logs import HearthstoneLogWatcher, LogModeAdapter
 from app.logs.live import LiveLogs
 from app.match_history import MatchHistory
+from app.coach_log import review_log
 from app.routes_phase3a import add_phase3a_routes, begin_analysis, coach_guard, remaining_deck, state_snapshot
 from app.training import qlora_config
 
@@ -78,6 +79,11 @@ add_phase3a_routes(app, get_store=_require_store, adapter=adapter, mode_adapter=
 
 
 coach = coach_guard(adapter)
+
+
+@app.post("/api/coach/log", dependencies=[coach])
+async def selected_log(request: Request):
+    return await review_log(request, adapter)
 
 
 class AnalyzeRequest(BaseModel):

@@ -47,22 +47,23 @@ def _ordinary_board(pre: Snapshot, me: int, other: int) -> bool:
     return True
 
 
-def _compare(pre: Snapshot, source: int, target: int) -> dict | None:
+def _diagnose(pre: Snapshot, source: int, target: int) -> dict | str:
     """No post-state, recorded outcome, skip reason, hand or future draw is an input."""
     actor = pre.entities.get(source)
     if (not actor or actor.zone != Zone.PLAY or actor.kind != CardType.MINION
             or actor.tag(T.CANT_ATTACK) or actor.tag(T.AUTO_ATTACK) or actor.tag(T.RUSH) or actor.tag(T.FORGETFUL)
-            or actor.tag(T.ALL_TARGETS_RANDOM) or actor.owner not in (1, 2)
-            or pre.turn <= 0 or len(pre.players) != 2):
-        return None
+            or actor.tag(T.ALL_TARGETS_RANDOM) or actor.owner not in (1, 2)):
+        return "source"
     me, other = actor.owner, 3 - actor.owner
-    if (not pre.player(me) or not pre.player(other) or not pre.player(me).tag(T.CURRENT_PLAYER)
-            or pre.player(other).tag(T.CURRENT_PLAYER) or not _ordinary_board(pre, me, other)):
-        return None
+    if (pre.turn <= 0 or len(pre.players) != 2 or not pre.player(me) or not pre.player(other)
+            or not pre.player(me).tag(T.CURRENT_PLAYER) or pre.player(other).tag(T.CURRENT_PLAYER)):
+        return "turn"
+    if not _ordinary_board(pre, me, other):
+        return "board"
     hero, enemy = pre.hero(me), pre.hero(other)
     if any(not h or h.kind != CardType.HERO or h.zone != Zone.PLAY or h.owner != owner
            for h, owner in ((hero, me), (enemy, other))):
-        return None
+        return "hero"
     friends, enemies = pre.board(me), pre.board(other)
     state = GameState(
         turn=pre.turn, hero_health=hero.hp, hero_armor=hero.tag(T.ARMOR),
@@ -81,11 +82,16 @@ def _compare(pre: Snapshot, source: int, target: int) -> dict | None:
     targets["enemy_hero"] = 0
     recorded = "enemy_hero" if target == enemy.eid else str(target)
     actual, alternatives = None, []
+    blocked = {}
     for action in legal_actions(state):
-        if action.kind != "attack" or action.card_id != str(source) or action.target in defending_lifesteal:
+        if action.kind != "attack" or action.card_id != str(source):
+            continue
+        if action.target in defending_lifesteal:
+            blocked[action.target] = "lifesteal"
             continue
         after = apply_action(state, action)
         if not pending.issubset({c.card_id for c in after.board + after.opponent_board}):
+            blocked[action.target] = "deathrattle"
             continue
         result = {
             "target": targets[action.target],
@@ -96,10 +102,41 @@ def _compare(pre: Snapshot, source: int, target: int) -> dict | None:
             actual = result
         else:
             alternatives.append(result)
-    if actual is None or not alternatives:
-        return None
+    if actual is None:
+        return blocked.get(recorded, "target" if alternatives or blocked else "source")
+    if not alternatives:
+        # Prefer the first unsupported legal trade in public board order.
+        return next(iter(blocked.values()), "no_alternative")
     return {"turn": pre.turn, "player": me, "attacker": actor.position + 1,
             "actual": actual, "alternatives": alternatives}
+
+
+def _compare(pre: Snapshot, source: int, target: int) -> dict | None:
+    result = _diagnose(pre, source, target)
+    return result if isinstance(result, dict) else None
+
+
+def detailed_coach(replay: Replay, *, game: int, check=lambda: None) -> dict:
+    """Map one complete, independently parsed game back to its selected ordinal."""
+    if (type(game) is not int or game < 1 or replay.games != 1
+            or replay.completed_games != {1} or replay.errors):
+        raise ValueError("expected one complete game")
+    lessons, skipped = [], []
+    for cp in replay.checkpoints:
+        check()
+        if cp.game != 1:
+            raise ValueError("unexpected game boundary")
+        if cp.kind != "ATTACK":
+            continue
+        result = _diagnose(cp.pre, cp.source, cp.target)
+        if isinstance(result, dict):
+            lessons.append({"game": game, **result})
+        else:
+            actor = cp.pre.entities.get(cp.source)
+            player = actor.owner if actor and actor.zone == Zone.PLAY and actor.owner in (1, 2) else 0
+            skipped.append({"game": game, "turn": max(0, cp.pre.turn), "player": player, "reason": result})
+    return {"schema": "attack-coach-v2", "game": game, "completed_games": 1,
+            "attacks": len(lessons) + len(skipped), "lessons": lessons, "skipped": skipped}
 
 
 def coach(replay: Replay) -> dict:
