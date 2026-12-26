@@ -64,7 +64,7 @@ async def lifespan(app: FastAPI):
             store = None
 
 
-app = FastAPI(title="hs-copilot", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="hs-copilot", version="0.2.0-rc.1", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["http://127.0.0.1:5173", "http://localhost:5173", "null"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 

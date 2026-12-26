@@ -5,6 +5,15 @@ from pathlib import Path
 import pytest
 
 
+def test_release_versions_agree():
+    from app.main import app
+
+    frontend = Path(__file__).resolve().parents[2] / "frontend"
+    package = json.loads((frontend / "package.json").read_bytes())
+    lock = json.loads((frontend / "package-lock.json").read_bytes())
+    assert app.version == package["version"] == lock["version"] == lock["packages"][""]["version"]
+
+
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
