@@ -5,7 +5,8 @@ import type { DrawEvent } from './recentDraws'
 import './tracker.css'
 
 type Odds = { card_id: string; remaining: number; next_draw: number | null; within_draws: number | null }
-type PublicPlay = { turn: number | null; side: 'me' | 'opponent'; card_id: string }
+type HistoryEntry = { turn: number | null; side: 'me' | 'opponent'; card_id: string | null }
+type PublicPlay = HistoryEntry & { card_id: string }
 const sources = { deck: '抽取', returned: '回手', generated: '生成', unknown: '来源未知' }
 const triggers = { spell: '施法必触发', minion: '下怪必触发', attack: '攻击相关', other: '其他' }
 type Trigger = keyof typeof triggers
@@ -30,6 +31,7 @@ export type PublicTracker = {
   own_played_counts?: Record<string, number>
   opponent_played_counts?: Record<string, number>
   play_history?: PublicPlay[]
+  death_history?: HistoryEntry[]
   secret_slots?: { candidates: Trigger[]; excluded: Trigger[] }[]
 }
 
@@ -97,6 +99,12 @@ function supportsHorizons(groups: Odds[], table: PublicTracker['draw_odds'], bas
   })
 }
 
+function validEntry(row: HistoryEntry) {
+  return row && (row.side === 'me' || row.side === 'opponent') &&
+    (row.turn === null || (Number.isSafeInteger(row.turn) && row.turn > 0)) &&
+    (row.card_id === null || (typeof row.card_id === 'string' && row.card_id.trim().length > 0))
+}
+
 function recentPlays(tracker: PublicTracker): PublicPlay[] {
   const history = tracker.play_history
   if (!Array.isArray(history) || !history.length) return []
@@ -106,9 +114,7 @@ function recentPlays(tracker: PublicTracker): PublicPlay[] {
     opponent: new Map(Object.entries(tracker.opponent_played_counts ?? {})),
   }
   for (const play of history) {
-    if (!play || (play.side !== 'me' && play.side !== 'opponent') ||
-        (play.turn !== null && (!Number.isSafeInteger(play.turn) || play.turn < 1)) ||
-        typeof play.card_id !== 'string' || !play.card_id.trim()) return []
+    if (!validEntry(play) || play.card_id === null) return []
     const side = remaining[play.side]
     const copies = side.get(play.card_id) ?? 0
     if (!Number.isSafeInteger(copies) || copies < 1) return []
@@ -117,51 +123,64 @@ function recentPlays(tracker: PublicTracker): PublicPlay[] {
   return history.slice().reverse()
 }
 
+function bySide<T extends HistoryEntry>(all: T[]) {
+  return { all, me: all.filter(p => p.side === 'me'), opponent: all.filter(p => p.side === 'opponent') }
+}
+
 export function publicPlays(tracker: PublicTracker) {
   // Validate the entire public record before splitting it into views.
-  const all = recentPlays(tracker)
-  return { all, me: all.filter(p => p.side === 'me'), opponent: all.filter(p => p.side === 'opponent') }
+  return bySide(recentPlays(tracker))
+}
+
+function publicDeaths(history: PublicTracker['death_history']) {
+  // A summon can die without ever being played from hand. Keep anonymous deaths anonymous.
+  if (!Array.isArray(history)) return null
+  for (const row of history) if (!validEntry(row)) return null
+  return bySide(history.slice().reverse())
 }
 
 const playSides = { all: '全部', me: '己方', opponent: '对方' }
 type PlaySide = keyof typeof playSides
 
-function PlayHistory({ plays, name, inspector, totals }: {
-  plays: ReturnType<typeof publicPlays>
+function HistoryList({ kind, entries, name, inspector, totals }: {
+  kind: 'play' | 'death'
+  entries: Record<PlaySide, HistoryEntry[]>
   name: (id: string) => string
   inspector: ReturnType<typeof useCardInspector>
-  totals: (side: PublicPlay['side']) => React.ReactNode
+  totals?: (side: PublicPlay['side']) => React.ReactNode
 }) {
   const group = React.useId()
   const [side, select] = useState<PlaySide>('all')
-  const rows = plays[side]
+  const rows = entries[side]
+  const title = kind === 'play' ? '已确认出牌' : '随从死亡记录'
   return <>
-    <div className="play-filter" role="radiogroup" aria-label="按打出方筛选">
+    <div className={`${kind}-filter`} role="radiogroup"
+      aria-label={kind === 'play' ? '按打出方筛选' : '按死亡时控制方筛选'}>
       {(['all', 'me', 'opponent'] as const).map(value =>
         <label key={value}>
           <input type="radio" name={group} value={value} checked={side === value}
             onChange={() => { inspector.dismiss(); select(value) }} />
-          <span>{playSides[value]} {plays[value].length}</span>
+          <span>{playSides[value]} {entries[value].length}</span>
         </label>)}
     </div>
     {rows.length > 0
-      ? <ol className="play-history" key={side} tabIndex={0}
-        aria-label={side === 'all' ? '已确认出牌，从新到旧' : `${playSides[side]}已确认出牌，从新到旧`}>
+      ? <ol className={`${kind}-history`} key={side} tabIndex={0}
+        aria-label={`${side === 'all' ? '' : playSides[side]}${title}，从新到旧`}>
         {rows.map(({ turn, side: player, card_id }, i) => {
           const index = rows.length - i - 1
           return <li key={index}>
             <span>{turn === null ? '回合未知' : `第 ${turn} 回合`}</span>
             <b data-side={player}>{playSides[player]}</b>
-            {inspector.label(card_id, name(card_id), `play-${side}-${index}`)}
+            {card_id === null ? <span>牌名未知</span> : inspector.label(card_id, name(card_id), `${kind}-${side}-${index}`)}
           </li>
         })}
       </ol>
-      : <p role="status">暂无{playSides[side]}出牌明细，可查看下方汇总。</p>}
-    <details className="play-totals" onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
+      : <p role="status">暂无{playSides[side]}{kind === 'play' ? '出牌明细，可查看下方汇总。' : '随从死亡记录。'}</p>}
+    {totals && <details className="play-totals" onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
       <summary>按牌名汇总</summary>
       {side !== 'opponent' && totals('me')}
       {side !== 'me' && totals('opponent')}
-    </details>
+    </details>}
   </>
 }
 
@@ -203,6 +222,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   const recent = live && draws ? draws : []
   const plays = publicPlays(tracker)
   const history = plays.all
+  const deaths = publicDeaths(tracker.death_history)
   const drawText = recent.map(e => name(e.card_id)).join('、')
   const rowStyle = (row: Odds) => ({
     className: row.remaining === 0 ? 'depleted' : undefined,
@@ -298,9 +318,19 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
           : '明细只统计已确认牌名的出牌。重连后可能缺少早期记录。'}
       </small></p>}
       {history.length > 0
-        ? <PlayHistory key={playScope} plays={plays} name={name} inspector={inspector} totals={played} />
+        ? <HistoryList kind="play" key={playScope} entries={plays} name={name} inspector={inspector} totals={played} />
         : <>{played('me')}{played('opponent')}</>}
     </details>
+    {tracker.death_history !== undefined && <details className="death-records"
+      onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
+      <summary>随从死亡记录{deaths && ` · ${deaths.all.length}`}
+        <small>{!live && '上次快照'}{!!deaths?.all.length && (live ? '新 → 旧' : ' · 新 → 旧')}</small>
+      </summary>
+      <p><small>仅本次同步的已确认死亡，按死亡时控制方记录，并非复活池。</small></p>
+      {!deaths ? <p role="status">死亡记录无法核对。</p>
+        : deaths.all.length === 0 ? <p>暂无已确认的随从死亡。</p>
+        : <HistoryList kind="death" key={playScope} entries={deaths} name={name} inspector={inspector} />}
+    </details>}
     {inspector.popup}
   </section>
 }

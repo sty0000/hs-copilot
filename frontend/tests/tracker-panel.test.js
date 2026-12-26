@@ -156,6 +156,58 @@ describe('public overlay', () => {
     }
   })
 
+  it('keeps repeated deaths, summons and anonymous deaths separate from played cards', () => {
+    const death_history = Object.freeze([
+      { turn: null, side: 'me', card_id: 'B' },
+      { turn: 4, side: 'opponent', card_id: null, name: 'PRIVATE', entity_id: 'HIDDEN' },
+      { turn: 5, side: 'me', card_id: 'B' },
+      { turn: 5, side: 'opponent', card_id: 'TOKEN' },
+    ])
+    const data = { faces: tracker.faces, death_history }
+    const page = html(true, data)
+    expect(page).toContain('<details class="death-records"><summary>随从死亡记录 · 4')
+    expect(page).toContain('按死亡时控制方')
+    expect(page).toContain('并非复活池')
+    expect(page).not.toMatch(/PRIVATE|HIDDEN|play-history|play-totals/)
+    expect(page.replace(/<[^>]+>|\s/g, '')).toContain('全部4己方2对方2')
+    const list = page.match(/<ol class="death-history".*?<\/ol>/)[0]
+    expect(list).toContain('aria-label="随从死亡记录，从新到旧"')
+    expect(list.replace(/<[^>]+>/g, '')).toBe('第 5 回合对方TOKEN第 5 回合己方随从第 4 回合对方牌名未知回合未知己方随从')
+    expect(list.match(/class="card-label"/g)).toHaveLength(3)
+    expect(list).toContain('<span>牌名未知</span>')
+    expect(html(false, data)).toContain('上次快照 · 新 → 旧')
+    expect(html(true, data)).toEqual(page)
+  })
+
+  it('uses separate side filters for deaths and plays even with the same card', () => {
+    const event = { turn: 2, side: 'opponent', card_id: 'B' }
+    const page = html(true, { ...tracker, play_history: [event], death_history: [event] })
+    const groups = [...page.matchAll(/<input [^>]*type="radio"[^>]*name="([^"]+)"[^>]*>/g)]
+    expect(groups).toHaveLength(6)
+    expect(new Set(groups.map(match => match[1])).size).toBe(2)
+    expect(groups.filter(match => match[0].includes('checked')).map(match => match[0])).toEqual([
+      expect.stringContaining('value="all"'), expect.stringContaining('value="all"'),
+    ])
+    expect(page).toContain('按牌名汇总')
+    expect(page).toContain('class="death-filter"')
+  })
+
+  it('distinguishes absent, empty and malformed death history without showing partial records', () => {
+    expect(html(true)).not.toContain('death-records')
+    expect(html(true, { death_history: [] })).toContain('暂无已确认的随从死亡')
+    const good = { turn: 2, side: 'me', card_id: 'DONT_RENDER' }
+    for (const death_history of [
+      null, {}, [null], [good, { ...good, side: 'other' }],
+      ...[undefined, 0, -1, 1.5, '1'].map(turn => [good, { ...good, turn }]),
+      ...[undefined, '', ' ', 1, {}].map(card_id => [good, { ...good, card_id }]),
+    ]) {
+      const page = html(true, { ...tracker, death_history })
+      expect(page).toContain('死亡记录无法核对')
+      expect(page).not.toMatch(/death-filter|death-history|DONT_RENDER/)
+      expect(page).toContain('免费牌 ×2')
+    }
+  })
+
   it('blocks every analysis mode in tracker-only mode before fetch', async () => {
     const state = { tracker_only: true, log_status: { status: 'live', connected: true, last_event_at: Date.now()/1000, stale_after_seconds: 30 } }
     const fetch = vi.fn()

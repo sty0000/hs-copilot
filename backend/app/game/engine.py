@@ -445,6 +445,12 @@ class _HandPlay:
     confirmed: str | None = None
 
 
+@dataclass(slots=True)
+class _DeathWave:
+    block: packets.Block
+    rows: list[tuple[int | None, str, str | None]] = field(default_factory=list)
+
+
 class StreamingStateAdapter:
     """把 hslog Power.log、结构化事件与简化回放收敛为 GameState。"""
 
@@ -492,6 +498,8 @@ class StreamingStateAdapter:
         self._non_original: set[int] = set()
         self._opponent_plays: dict[int, str] = {}
         self._hand_play: _HandPlay | None = None
+        self._death_waves: list[_DeathWave] = []
+        self._untyped_changes: set[int] = set()
         self._pending_identity: tuple[int, packets.Packet] | None = None
         self.counters = TrackerCounters()
         self._probe: tuple[packets.Block, set[str]] | None = None
@@ -555,7 +563,8 @@ class StreamingStateAdapter:
             self.mode_epoch, self.parse_error, self.awaiting_player, self.action_player, self.log_health, self._loaded_ids,
             self.deck_unavailable, self.live_evidence.epoch,
             self._zone_snapshot_ready, self._has_starting_size, self.waiting_first_options,
-            self.counters.enemy_fatigue, len(self.counters.plays), tuple(self.completed_steps[-20:]), self.opponent_evidence(),
+            self.counters.enemy_fatigue, len(self.counters.plays), len(self.counters.deaths),
+            tuple(self.completed_steps[-20:]), self.opponent_evidence(),
             tuple((slot, tuple(sorted(excluded))) for slot, excluded in self.counters.secrets.items()),
             tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn,
                    self._entity_tags.get(c.entity_id, {}).get(T.ZONE_POSITION) if c.zone == "HAND" else None)
@@ -905,6 +914,9 @@ class StreamingStateAdapter:
             self._apply_identity(eid, pending, previous_block)
             self._project_entity(eid)
         packet = parser.read_line(line)
+        if ps.current_block is not previous_block:
+            explicit_end = method == "DebugPrintPower" and body in {"BLOCK_END", "ACTION_END"}
+            self._death_boundary(previous_block, ps.current_block, explicit_end)
         self.live_evidence.observe(method, body, packet, isinstance(previous_block, packets.Block))
         if isinstance(packet, packets.ResetGame) or body.strip() == "RESET_GAME":
             # RESET_GAME can replace all entity IDs. Wait for a fresh CREATE_GAME
@@ -943,6 +955,8 @@ class StreamingStateAdapter:
             if self._entity_tags.get(eid):
                 self.live_evidence.stale_instances.add(eid)
             if isinstance(packet, packets.ChangeEntity):
+                # CARDTYPE can still describe the pre-transform identity.
+                self._untyped_changes.add(eid)
                 self._pending_draws.discard(eid)
                 self._non_original.add(eid)
                 self.live_evidence.stale_instances.add(eid)
@@ -967,6 +981,9 @@ class StreamingStateAdapter:
             if not isinstance(ref, int):
                 self.live_evidence.invalidate()
                 return False
+            if (packet.tag == T.ZONE and packet.value == Zone.GRAVEYARD and self._death_waves
+                    and previous_block is self._death_waves[-1].block):
+                self._observe_death(ref)
             self._update_tag(ref, packet.tag, packet.value)
         elif isinstance(packet, packets.HideEntity):
             self.live_evidence.stale_instances.add(packet.entity)
@@ -1070,6 +1087,8 @@ class StreamingStateAdapter:
 
     def _update_tag(self, eid: int, tag: T, value: int) -> None:
         tags = self._entity_tags.setdefault(eid, {})
+        if tag == T.CARDTYPE:
+            self._untyped_changes.discard(eid)
         if tag == T.PLAYSTATE and eid in self._player_entities and value in (PlayState.WON, PlayState.LOST, PlayState.TIED):
             self._terminal_states.setdefault(eid, set()).add(value)
         previous_zone = tags.get(T.ZONE)
@@ -1241,6 +1260,38 @@ class StreamingStateAdapter:
                 self._observe_play(eid)
         if reveal and self._entity_tags[eid].get(T.ZONE) in (Zone.PLAY, Zone.GRAVEYARD):
             self._concealed_ids.discard(eid)
+
+    def _death_boundary(self, previous, current, explicit_end: bool) -> None:
+        # hslog may implicitly close one block at DEALING or many at OPTIONS.
+        # Only an explicit close can transfer a wave to its parent or the UI.
+        while self._death_waves and self._death_waves[-1].block.ended:
+            wave = self._death_waves.pop()
+            if explicit_end and previous is wave.block:
+                target = self._death_waves[-1].rows if self._death_waves else self.counters.deaths
+                target.extend(wave.rows)
+        if (isinstance(current, packets.Block) and current.parent is previous
+                and current.type == BlockType.DEATHS):
+            self._death_waves.append(_DeathWave(current))
+
+    def _observe_death(self, eid: int) -> None:
+        """Freeze only the public board immediately before leaving PLAY."""
+        tags = self._entity_tags.get(eid, {})
+        controller = tags.get(T.CONTROLLER)
+        if (self._my_player_id is None or controller not in self._player_entities.values()
+                or self.state.game_over or tags.get(T.ZONE) != Zone.PLAY
+                or tags.get(T.CARDTYPE) != CardType.MINION or eid in self._untyped_changes
+                or tags.get(T.PENDING_TRANSFORM_TO_CARD)):
+            return
+        own = controller == self._my_player_id
+        board = self.state.board if own else self.state.opponent_board
+        card = self._visible_cards.get(eid)
+        # A death can be public even when the name is missing. Never look
+        # back into hand/deck packets or fill it in from a later reveal.
+        name = None
+        if (eid not in self._concealed_ids and card is not None and any(c is card for c in board)
+                and card.card_id.strip().upper() not in {"", "?", "UNKNOWN", "UNKNOWN_CARD"}):
+            name = card.card_id
+        self._death_waves[-1].rows.append((self.counters.numbered_turn, "me" if own else "opponent", name))
 
     def _observe_play(self, eid: int) -> None:
         """Freeze the identity at public resolution, before a bounce or transformation."""
