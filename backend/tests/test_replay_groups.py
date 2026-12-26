@@ -1,5 +1,5 @@
 """Synthetic replay boundaries and fragment ownership."""
-from app.game.replay_groups import duplicate_groups, fingerprint, is_start, split_games
+from app.game.replay_groups import duplicate_groups, fingerprint, game_build, is_start, split_games
 
 
 def row(body, stream="GameState", method="DebugPrintPower"):
@@ -20,6 +20,34 @@ def game(damage):
 
 def groups(*batches):
     return duplicate_groups([fingerprint(batch) for batch in batches])
+
+
+def build(value):
+    return row(f"BuildNumber={value}", method="DebugPrintGame")
+
+
+def test_build_is_scoped_to_the_game_and_not_task_list_or_menu_records():
+    first, second = game(1), game(2)
+    lines = [build(100), first[0], build(123), build(123), row("BuildNumber=500"),
+             row("BuildNumber=500", stream="PowerTaskList", method="DebugPrintGame"),
+             *first[1:], build(999), *second, build(400)]
+    assert [game_build(batch) for batch in split_games(lines)] == ["unknown", "123", "unknown"]
+    assert game_build([]) == "unknown"
+    assert game_build([*first[:-1], second[0], build(9), *second[1:]]) == "unknown"
+    assert game_build([first[0], build(999999999), *first[1:]]) == "999999999"
+
+
+def test_invalid_or_conflicting_build_cannot_be_repaired_by_a_valid_label():
+    original = game(1)
+    for value in ("", "0", "01", "-2", "+1", "１２", "123.4", "12 xyz", "1234567890", "2"):
+        assert game_build([original[0], build(1), build(value), *original[1:]]) == "unknown"
+
+
+def test_build_labels_neither_distinguish_copies_nor_link_empty_fragments():
+    original = game(1)
+    copies = [[original[0], build(value), *original[1:]] for value in (1, 2, "bad")]
+    assert len(set(groups(original, *copies))) == 1
+    assert len(set(groups(original, [build(1)], [build(2)], []))) == 4
 
 
 def test_split_only_game_state_preserves_orphans_and_original_lines():

@@ -13,7 +13,8 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.game.replay_diff import ACTIONS, parse_powerlog, verify_replay
-from app.game.replay_groups import duplicate_groups, fingerprint, is_start, split_games
+from app.game.replay_groups import duplicate_groups, fingerprint, game_build, is_start, split_games
+from app.game.replay_options import option_counts
 
 
 ACTION_KINDS = tuple(sorted(action.name for action in ACTIONS))
@@ -90,6 +91,7 @@ def _labels(entry: dict) -> dict:
 
 def _group_report(games: list[dict]) -> dict:
     counts, blockers, occurrences = Counter(), Counter(), Counter()
+    options = Counter()
     rates = []
     for game in games:
         rate = _metrics(game["counts"])["coverage_rate"]
@@ -98,6 +100,9 @@ def _group_report(games: list[dict]) -> dict:
         counts.update(game["counts"])
         blockers.update(game["blockers"])
         occurrences.update(game["blockers"].keys())
+        options.update(game["options"])
+    batches = options.total()
+    ordered = sorted(blockers, key=lambda key: (-occurrences[key], -blockers[key], key))
     return {
         "games": len(games),
         "games_with_checkpoints": len(rates),
@@ -111,9 +116,18 @@ def _group_report(games: list[dict]) -> dict:
         "by_kind": {kind: _metrics(counts, (kind,)) for kind in KINDS},
         "labels": {key: dict(Counter(g["labels"][key] for g in games))
                    for key in ("patch", "mode", "archetype")},
-        "blockers": [dict(kind=k, reason=r, detail=d, actions=n, games=occurrences[k, r, d])
-                     for (k, r, d), n in blockers.most_common()],
+        "blockers": [dict(kind=k, reason=r, detail=d, actions=blockers[k, r, d], games=occurrences[k, r, d])
+                     for k, r, d in ordered],
+        "live_options": {"batches": batches, "by_status": dict(options),
+                         "verified_rate": options["verified_scope"] / batches if batches else None},
     }
+
+
+def _build_report(games: list[dict]) -> dict:
+    groups = {}
+    for game in games:
+        groups.setdefault(game["build"], []).append(game)
+    return {**_group_report(games), "by_build": {key: _group_report(group) for key, group in groups.items()}}
 
 
 def diagnose_corpus(manifest: Path) -> dict:
@@ -135,8 +149,10 @@ def diagnose_corpus(manifest: Path) -> dict:
             raise ValueError("expected Power.log")
         stats["files"] += 1
         starts = 0
+        previous_spectators = stats["spectator_starts"]
+        previous_fragments = stats["fragments"]
         with path.open(encoding="utf-8-sig") as handle:
-            for lines in split_games(handle):
+            for lines in split_games(handle, stats=stats):
                 if not is_start(lines[0]):
                     stats["fragments"] += 1
                     # An orphan cannot supply checkpoints, but its contents
@@ -160,8 +176,10 @@ def diagnose_corpus(manifest: Path) -> dict:
                                    if r["status"] == "SKIPPED_OUT_OF_SCOPE")
                 keys.append(fingerprint(lines))
                 games.append(dict(split=split, complete=complete, labels=labels, counts=counts, blockers=blockers,
+                                  build=game_build(lines), options=option_counts(lines),
                                   partial=len(summary["partial_weapon_checks"]), failed=summary["partial_weapon_failures"]))
-        if not starts:
+        if not starts and (stats["spectator_starts"] == previous_spectators
+                           or stats["fragments"] != previous_fragments):
             stats["empty_files"] += 1
             stats["parse_errors"] += 1
 
@@ -174,13 +192,27 @@ def diagnose_corpus(manifest: Path) -> dict:
         first = min(members, key=lambda g: (SPLITS.index(g["split"]), bool(g.get("fragment")),
                                            not g.get("complete"), -sum(g.get("counts", {}).values())))
         if not first.get("fragment"):
+            # Never assign a version from a different split, an orphan, or a
+            # conflicting copy of the same event stream.
+            copies = [g for g in members if not g.get("fragment") and g["split"] == first["split"]]
+            builds = {g["build"] for g in copies}
+            if len(builds) != 1:
+                first["build"] = "unknown"
+            # A copied build line may occur later than the option it would
+            # authorize. Do not grant proof based on manifest order.
+            peers = [g["options"] for g in copies if g["complete"] == first["complete"]
+                     and g["counts"].total() == first["counts"].total()]
+            if first["build"] == "unknown" or any(peer != peers[0] for peer in peers):
+                total = max(peer.total() for peer in peers)
+                excluded = max(peer["ineligible"] for peer in peers)
+                first["options"] = +Counter(ineligible=excluded, unverified_build=total - excluded)
             kept[first["split"]].append(first)
         for game in members:
             if game is not first and not game.get("fragment"):
                 raw[game["split"]]["duplicates" if game["split"] == first["split"] else "cross_split"] += 1
     return {"schema_version": 2, "splits": {
-        name: {"observed": dict(raw[name]), "diagnostic": _group_report(batch),
-               "complete_only": _group_report([g for g in batch if g["complete"]])}
+        name: {"observed": dict(raw[name]), "diagnostic": _build_report(batch),
+               "complete_only": _build_report([g for g in batch if g["complete"]])}
         for name, batch in kept.items()}}
 
 
