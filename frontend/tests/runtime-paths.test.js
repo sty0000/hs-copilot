@@ -40,12 +40,18 @@ describe('Electron runtime directories', () => {
     })
     expect(directories.logs).toBe(path.join('C:/Users/test/AppData/Roaming/HS Copilot', 'logs'))
     expect(directories.data).toBe(path.join('C:/Users/test/AppData/Roaming/HS Copilot', 'data'))
+    expect(directories.preferences).toBe(directories.data)
   })
 
   it('keeps the selected application paths separate from read-only game logs', () => {
     const env = { HS_COPILOT_LOG_DIR: path.resolve('应用 日志'), HS_COPILOT_DATA_DIR: path.resolve('数据'), HS_LOGS_DIR: path.resolve('游戏') }
     const options = { isPackaged: false, projectRoot: path.resolve('dev') }
-    expect(getRuntimeDirectories({ ...options, env })).toEqual({ logs: env.HS_COPILOT_LOG_DIR, data: env.HS_COPILOT_DATA_DIR })
+    expect(getRuntimeDirectories({ ...options, env })).toEqual({
+      logs: env.HS_COPILOT_LOG_DIR, data: env.HS_COPILOT_DATA_DIR, preferences: env.HS_COPILOT_DATA_DIR,
+    })
+    expect(() => getRuntimeDirectories({ ...options, env: {
+      HS_LOGS_DIR: path.join(options.projectRoot, 'runtime'), HS_COPILOT_LOG_DIR: env.HS_COPILOT_LOG_DIR,
+    } })).toThrow('HS_LOGS_DIR')
     expect(getRuntimeDirectories({ ...options, env: { HS_LOGS_DIR: env.HS_LOGS_DIR } }).logs)
       .toBe(path.join(options.projectRoot, 'runtime', 'logs'))
   })
@@ -62,6 +68,7 @@ describe('Electron runtime directories', () => {
     })
     expect(directories.logs).toBe(path.join('C:/project', 'runtime', 'logs'))
     expect(directories.data).toBe(path.join('C:/project', 'backend', 'data'))
+    expect(directories.preferences).toBe(path.join('C:/project', 'runtime'))
   })
 
   it('ships a valid multi-size ICO application icon', () => {

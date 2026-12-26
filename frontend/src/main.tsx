@@ -8,6 +8,7 @@ import { CoachPanel } from './Coach'
 import { MatchHistory } from './MatchHistory'
 import { notifyTrackerMode, subscribeTrackerMode, trackerModeSnapshot, useTrackerMode } from './TrackerMode'
 import { StartupDiagnostics } from './StartupDiagnostics'
+import { OverlaySettings, useOverlayPreferences, type PreferenceState, type PreferenceChange } from './OverlaySettings'
 import { DeckPreview } from './DeckPreview'
 import { useReference } from './MatchReference'
 import type { ReferenceChange } from './deckReference'
@@ -15,6 +16,8 @@ import { canAnalyze, LogHealth, logState, turnPause, type LiveState } from './lo
 import './styles.css'
 
 declare global { interface Window { hsCopilot?: {
+  overlayPreferences?: (change?: PreferenceChange) => Promise<PreferenceState>
+  onOverlayPreferences?: (callback: (v: PreferenceState) => void) => () => void
   setAnalysisEnabled: (enabled: boolean) => void
   localHistory: (enabled?: boolean) => Promise<unknown>
   deckReference: (change?: ReferenceChange) => Promise<unknown>
@@ -317,6 +320,7 @@ export function TrackerRow({ tracker, live, ready }: { tracker: OverlayTracker; 
 }
 
 export function Overlay() {
+  const preferences = useOverlayPreferences()
   const [analysis, setAnalysis] = useState(fallback), [state, setState] = useState<any>({ turn: 1, mana: 1, completed_steps: [] }), [mode, setMode] = useState(0), [online, setOnline] = useState(false), [arenaText, setArenaText] = useState(''), [arenaPicks, setArenaPicks] = useState<any[]>([]), [packOpen, setPackOpen] = useState(false), [packType, setPackType] = useState('standard'), [pack, setPack] = useState<Pack | null>(null), [scanCandidates, setScanCandidates] = useState<any[]>([]), [message, setMessage] = useState('离线默认值；连接本机服务后显示实时数据')
   const fileInput = useRef<HTMLInputElement>(null)
   const stateRef = useRef(state)
@@ -524,7 +528,9 @@ export function Overlay() {
     <button className="refresh" disabled={!ready} onClick={() => void runAnalysis()}>重新分析</button>
   </div>
   const overlayAnalysis = <>{state.completed_steps?.length > 0 && <section className="completed-steps"><span className="eyebrow">真机步序进度</span>{state.completed_steps.map((step: string, index: number) => <div key={`${step}-${index}`}><Check size={12} /> {step}</div>)}</section>}{mode === GATED_MODE && analysis.decision && <GateSummary decision={analysis.decision} />}{mode > 0 && analysis.analysis && <section className="llm-analysis"><ModelAdvice text={analysis.analysis} />{analysis.degraded && <Badge tone="gold">已降级为本地/纯算法</Badge>}</section>}</>
-  return <main className="overlay" onMouseEnter={() => window.hsCopilot?.setIgnoreMouseEvents(false)} onMouseLeave={() => window.hsCopilot?.setIgnoreMouseEvents(true)}><header className="overlay-titlebar"><div className="brand"><Swords size={18} /><span>HS//COPILOT</span></div><div className="header-icons"><Radio size={15} /><span className={`live-dot ${online ? '' : 'offline'}`} /><button onClick={() => setPackOpen(value => !value)} title="开包保底"><PackageOpen size={15} /></button><button onClick={() => window.hsCopilot?.openDashboard()} aria-label="打开控制台"><Settings2 size={15} /></button><div className="window-controls" aria-label="悬浮窗控制"><button onClick={() => window.hsCopilot?.minimizeOverlay()} title="最小化悬浮窗" aria-label="最小化悬浮窗">−</button><button onClick={() => window.hsCopilot?.toggleOverlay()} title="隐藏悬浮窗" aria-label="隐藏悬浮窗">—</button><button className="close-overlay" onClick={() => window.hsCopilot?.closeOverlay()} title="关闭悬浮窗" aria-label="关闭悬浮窗">×</button></div></div></header>
+  return <main className="overlay" data-locked={preferences?.locked || undefined}
+    style={{ '--tracker-size': (preferences?.font ?? 12) + 'px' } as React.CSSProperties}
+    onMouseEnter={() => window.hsCopilot?.setIgnoreMouseEvents(false)} onMouseLeave={() => window.hsCopilot?.setIgnoreMouseEvents(true)}><header className="overlay-titlebar"><div className="brand"><Swords size={18} /><span>{preferences?.locked ? '穿透锁 · Alt+L' : 'HS//COPILOT'}</span></div><div className="header-icons"><Radio size={15} /><span className={`live-dot ${online ? '' : 'offline'}`} /><button onClick={() => setPackOpen(value => !value)} title="开包保底"><PackageOpen size={15} /></button><button onClick={() => window.hsCopilot?.openDashboard()} aria-label="打开控制台"><Settings2 size={15} /></button><div className="window-controls" aria-label="悬浮窗控制"><button onClick={() => window.hsCopilot?.minimizeOverlay()} title="最小化悬浮窗" aria-label="最小化悬浮窗">−</button><button onClick={() => window.hsCopilot?.toggleOverlay()} title="隐藏悬浮窗" aria-label="隐藏悬浮窗">—</button><button className="close-overlay" onClick={() => window.hsCopilot?.closeOverlay()} title="关闭悬浮窗" aria-label="关闭悬浮窗">×</button></div></div></header>
     <LogHealth online={online} logs={state.log_status} pure={pure} />
     <label className="tracker-switch"><input type="checkbox" checked={!!state.tracker_only}
       disabled={switching || !online} onChange={e => void switchTracker(e.target.checked)} />
@@ -541,7 +547,7 @@ export function Overlay() {
     {ready && analysis !== fallback && <RouteRisk route={analysis.routes[0]} />}
     {!pure && modeSelector}
     <TrackerPanel tracker={tracker} turn={state.turn} live={live} reference={reference} referenceFailed={failed}
-      draws={draws} pinned={pure} snapshot={JSON.stringify([state.service_id, state.state_revision])} />
+      draws={draws} pinned={pure} snapshot={JSON.stringify([state.service_id, state.state_revision, preferences?.locked])} />
     {!pure && <section className="state-row"><div className="mana"><span className="eyebrow">法力</span><strong>{live ? publicCount(state.mana) : '—'}</strong></div><div><span className="eyebrow">翻盘估计分（0–1）</span><strong>{ready ? estimateScore(analysis.play_to_outs?.win_probability)?.toFixed(2) ?? '未知' : '—'}</strong></div></section>}
     {packVisible && <section className="pack-panel"><div className="card-title"><PackageOpen /> 开包保底 <select value={packType} onChange={event => setPackType(event.target.value)}><option value="standard">标准卡包</option><option value="golden">金色卡包</option></select><button onClick={() => void loadPack()}><RefreshCw size={13} /></button></div><PityLine title="下一包史诗" value={probabilities?.epic} /><PityLine title="下一包传说" value={probabilities?.legendary} /><input ref={fileInput} className="file-input" type="file" accept="image/png,image/jpeg,image/webp" onChange={event => void scanFile(event.target.files?.[0])} /><div className="button-row"><button onClick={() => fileInput.current?.click()}><Upload size={13} /> ROI 扫一包</button><button onClick={() => void recordPack([{ rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'rare' }])}>4白1蓝</button><button onClick={() => void recordPack([{ rarity: 'epic' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1紫4白</button><button onClick={() => void recordPack([{ rarity: 'legendary' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1橙4白</button></div>{scanCandidates.length > 0 && <div className="scan-results">{scanCandidates.map((candidate, index) => <label key={index}>槽位 {index + 1}：<select value={candidate.rarity} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, rarity: event.target.value } : item))}><option value="common">普通</option><option value="rare">稀有</option><option value="epic">史诗</option><option value="legendary">传说</option></select><label><input type="checkbox" checked={!!candidate.golden} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, golden: event.target.checked } : item))} /> 金色</label></label>)}<button onClick={() => void recordScan()}>确认并记包</button></div>}</section>}
     {!pure && <>
@@ -590,6 +596,7 @@ export function Dashboard() {
     </>}>
       <div className="brand"><Sparkles size={20} /><span>HS//COPILOT <em>CONTROL CENTER</em></span></div>
     </StartupDiagnostics>
+    <OverlaySettings />
     <DeckPreview api={API} />
     {status && <div className="statusline">{status}</div>}
     <div className="dashboard-grid tracker-tools">

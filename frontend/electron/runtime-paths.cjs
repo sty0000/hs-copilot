@@ -28,6 +28,10 @@ function getRuntimeDirectories({ isPackaged, userDataPath, projectRoot, env = {}
     logs: directory('HS_COPILOT_LOG_DIR', path.join(projectRoot, 'runtime', 'logs')),
     data: directory('HS_COPILOT_DATA_DIR', path.join(projectRoot, 'backend', 'data')),
   }
+  // Development preferences belong to ignored runtime storage. Honour an
+  // explicit isolated data directory for all application state.
+  dirs.preferences = isPackaged || env.HS_COPILOT_DATA_DIR !== undefined
+    ? dirs.data : path.join(projectRoot, 'runtime')
   if (env.HS_LOGS_DIR) {
     const gameLogs = directory('HS_LOGS_DIR')
     for (const dir of Object.values(dirs)) {
@@ -41,9 +45,9 @@ function getRuntimeDirectories({ isPackaged, userDataPath, projectRoot, env = {}
 }
 
 // Electron screen work areas and BrowserWindow bounds are already in DIPs.
-function overlayBounds(area, current) {
-  const width = Math.min(420, area.width)
-  const height = Math.min(720, area.height)
+function overlayBounds(area, current, zoom = 1) {
+  const width = Math.min(Math.round(420 * zoom), area.width)
+  const height = Math.min(Math.round(720 * zoom), area.height)
   const right = area.x + area.width - width
   const bottom = area.y + area.height - height
   return {

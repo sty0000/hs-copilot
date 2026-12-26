@@ -50,6 +50,7 @@ def test_only_explicit_release_inputs_are_staged(workspace):
     assert "payload/backend/app/main.py" in manifest
     assert "dist/assets/index-A.js" in manifest
     assert "electron/preload.cjs" in manifest
+    assert "electron/overlay-preferences.cjs" in manifest
     config = json.loads((out / "app/package.json").read_bytes())
     assert config["build"]["win"]["signExecutable"] is False
     assert "dependencies" not in config and "scripts" not in config

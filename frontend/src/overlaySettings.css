@@ -1,0 +1,17 @@
+.overlay-settings {
+  max-width: 1180px; margin: 14px auto; color: #e4edfb; background: #141e2c;
+  border: 1px solid #293449; border-radius: 12px; font-size: 13px;
+}
+.overlay-settings summary { padding: 11px 20px; font-size: 14px; font-weight: 600; cursor: pointer; }
+.overlay-settings summary :is(span, strong) { display: inline-block; margin-left: 12px; font-size: 12px; }
+.overlay-settings summary span { color: #9ac3f1; font-weight: 400; }
+.overlay-settings summary strong { color: #f0c784; }
+.overlay-options { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; padding: 4px 20px; }
+.overlay-options label { display: inline-flex; align-items: center; gap: 8px; }
+.overlay-options :is(button, select) {
+  padding: 6px 10px; color: #c6d9f7; background: #1a283c; border: 1px solid #384e6b;
+  border-radius: 6px; font: inherit; cursor: pointer;
+}
+.overlay-options button:hover { background: #223856; }
+.overlay-options :disabled { opacity: .6; cursor: default; }
+.overlay-settings p { color: #aabbd4; margin: 8px 20px 14px; font-size: 12px; }

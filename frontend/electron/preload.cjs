@@ -6,6 +6,12 @@ contextBridge.exposeInMainWorld('hsCopilot', {
   importCards: (body) => ipcRenderer.invoke('import-cards', body),
   deckReference: (change) => ipcRenderer.invoke('deck-reference', change),
   localHistory: (enabled) => ipcRenderer.invoke('local-history', enabled),
+  overlayPreferences: (change) => ipcRenderer.invoke('overlay-preferences', change),
+  onOverlayPreferences: (callback) => {
+    const receive = (_event, state) => callback(state)
+    ipcRenderer.on('overlay-preferences-changed', receive)
+    return () => { ipcRenderer.removeListener('overlay-preferences-changed', receive) }
+  },
   coachLog: (id, data, game, serviceId, modeEpoch) =>
     ipcRenderer.invoke('coach-log', id, data, game, serviceId, modeEpoch),
   cancelCoach: (id) => ipcRenderer.send('cancel-coach', id),
