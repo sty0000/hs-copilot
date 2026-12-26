@@ -13,6 +13,7 @@ from .engine import Card, GameState, Route, replay_turn
 from .risk_eval import LinearValue, PHI_DIMENSION, evaluate_risk
 
 
+_DEFAULT_TOP_N = 3
 _DEFAULT_PROTOTYPES = (
     DeckPrototype("pressure", {"FACE_DAMAGE": 4, "CLEAR": 1, "DEVELOP": 3, "OTHER": 22}, 0.5),
     DeckPrototype("control", {"FACE_DAMAGE": 1, "CLEAR": 4, "DEVELOP": 2, "OTHER": 23}, 0.5),
@@ -138,7 +139,7 @@ def build_weighted_successors(
     belief: HierarchicalBelief | None,
     *,
     value_model: LinearValue | None = None,
-    top_n_archetypes: int = 3,
+    top_n_archetypes: int = _DEFAULT_TOP_N,
     max_scenarios: int = 12,
     threat_matrix: ThreatMatrix | None = None,
 ) -> list[tuple[GameState, float]]:
@@ -167,6 +168,17 @@ def build_weighted_successors(
             projected.append((successor, weight))
         return _limit_scenarios(projected, max_scenarios, value_model)
 
+    events = _belief_events(state, belief, top_n_archetypes)
+    if not events:
+        return [(after_route, 1.0)]
+    scenarios = [(_event_successor(after_route, event), weight) for event, weight in events]
+    return _limit_scenarios(scenarios, max_scenarios, value_model)
+
+
+def _belief_events(
+    state: GameState, belief: HierarchicalBelief | None, top_n_archetypes: int,
+) -> list[tuple[str, float]]:
+    """Keep each archetype's ordered paths until the caller chooses what to merge."""
     active_belief = _belief_for_state(belief or _default_belief(state), state)
     posterior = sorted(
         active_belief.posterior().items(),
@@ -174,13 +186,13 @@ def build_weighted_successors(
     )[:top_n_archetypes]
     posterior_total = sum(weight for _, weight in posterior)
     if posterior_total <= 0:
-        return [(after_route, 1.0)]
+        return []
 
     prototypes = {prototype.name: prototype for prototype in active_belief.prototypes}
-    scenarios: list[tuple[GameState, float]] = []
+    events: list[tuple[str, float]] = []
     deck_size = int(round(active_belief.deck_size))
     if deck_size <= 0:
-        return [(after_route, 1.0)]
+        return []
     for name, archetype_weight in posterior:
         prototype = prototypes[name]
         category_counts = _remaining_category_counts(prototype, active_belief.observed, deck_size)
@@ -192,15 +204,17 @@ def build_weighted_successors(
         event_total = sum(event_weights.values())
         event_weights["none"] = max(0.0, 1.0 - event_total)
         archetype_weight /= posterior_total
-        scenarios.extend(
-            (
-                _event_successor(after_route, event),
-                archetype_weight * weight,
-            )
-            for event, weight in event_weights.items()
-        )
+        events.extend((event, archetype_weight * weight) for event, weight in event_weights.items())
+    return events
 
-    return _limit_scenarios(scenarios, max_scenarios, value_model)
+
+def prior_event_probabilities(state: GameState) -> dict[str, float]:
+    """Default CVaR one-draw probabilities before equivalent board outcomes merge."""
+    weights: dict[str, float] = {}
+    for event, weight in _belief_events(state, None, _DEFAULT_TOP_N):
+        weights[event] = weights.get(event, 0.0) + weight
+    total = sum(weights.values())
+    return {event: weight / total for event, weight in weights.items()}
 
 
 def _limit_scenarios(scenarios, max_scenarios, value_model):
@@ -302,7 +316,7 @@ def evaluate_routes_with_cvar(
     kappa: float = 1.0,
     tau_lead: float = 0.0,
     alpha: float = 0.2,
-    top_n_archetypes: int = 3,
+    top_n_archetypes: int = _DEFAULT_TOP_N,
     max_scenarios: int = 12,
     tier3_card_ids: frozenset[str] = frozenset(),
     compiled_card_ids: frozenset[str] = frozenset(),

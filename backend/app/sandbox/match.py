@@ -119,16 +119,50 @@ def _resolve_action(state: GameState, action: Action, decks: list[list[Card]], p
     return changed
 
 
+class _PublicPlays:
+    """Track confirmed original plays privately and expose only their card IDs."""
+
+    def __init__(self, players: tuple[GameState, GameState]):
+        self._originals: dict[str, tuple[int, str]] = {}
+        self._played: list[list[str]] = [[], []]
+        for player, state in enumerate(players):
+            for card in (*state.hand, *state.deck):
+                key = card.instance_id
+                if not isinstance(key, str) or not key.strip() or key in self._originals:
+                    raise ValueError("public history requires globally unique hand and deck instance IDs")
+                self._originals[key] = player, card.card_id
+
+    def record(self, player: int, action: Action, changed: GameState) -> None:
+        if action.kind != "play" or action.source_ref is None:
+            return
+        key = action.source_ref.instance_id
+        # A rejected action leaves the source in hand. A bounced replay has
+        # already consumed its original observation, unlike a second copy.
+        if not key or any(card.instance_id == key for card in changed.hand):
+            return
+        if self._originals.get(key) == (player, action.card_id):
+            _, card_id = self._originals.pop(key)
+            self._played[player].append(card_id)
+
+    def opponent_of(self, player: int) -> list[str]:
+        return self._played[1 - player].copy()
+
+
 def _run_mini_hs_match(
     left: GameState,
     right: GameState | None,
     max_turns: int,
     policies: tuple[ActionPolicy | Callable[[GameState, list[Action]], int], ...],
     max_actions_per_turn: int,
+    public_history: bool,
 ) -> SandboxMatch:
     """Run deterministic per-player turns with draw, fatigue, refresh, and hero power."""
     initial_a = left.copy()
     initial_b = (right or GameState()).copy()
+    history = _PublicPlays((initial_a, initial_b)) if public_history else None
+    if history is not None:
+        for initial in (initial_a, initial_b):
+            initial.match_id = initial.ranked_deck_id = None
     start_turn = max(1, initial_a.turn)
     health = [initial_a.hero_health, initial_b.hero_health]
     hands = [initial_a.hand, initial_b.hand]
@@ -177,6 +211,7 @@ def _run_mini_hs_match(
             game_mode=initial_a.game_mode,
             ranked_deck_id=initial_a.ranked_deck_id if player == 0 else initial_b.ranked_deck_id,
             played_cards=played_cards[player],
+            opponent_played_cards=history.opponent_of(player) if history is not None else [],
             hero_power_cost=hero_power[player][0],
             hero_power_damage=hero_power[player][1],
             hero_power_available=hero_power[player][2],
@@ -242,6 +277,8 @@ def _run_mini_hs_match(
                 index = 0 if forced_pass else _select_index(policies[player], actor_state, options)
                 action = options[index]
                 changed = _resolve_action(actor_state, action, decks, player)
+                if history is not None:
+                    history.record(player, action, changed)
                 health[player] = changed.hero_health
                 health[opponent] = changed.opponent_health
                 hands[player] = changed.hand
@@ -294,6 +331,7 @@ def run_match(
     policy_b: ActionPolicy | Callable[[GameState, list[Action]], int] | None = None,
     *,
     mini_hs: bool = False,
+    public_history: bool = False,
     max_actions_per_turn: int = 12,
 ) -> SandboxMatch:
     """Run an alternating, headless match; a policy can only return a legal index.
@@ -301,14 +339,18 @@ def run_match(
     The compact game engine represents a single side's view. The ``right`` state
     supplies player B's private opening hand/deck; public health and boards remain
     synchronized by flipping the active player's perspective after each move.
+    Opt-in mini-HS public history requires opaque instance IDs assigned
+    independently of shuffle order, seed and deck selection by the caller.
     """
     if max_turns < 1:
         raise ValueError("max_turns must be at least 1")
     if isinstance(max_actions_per_turn, bool) or not isinstance(max_actions_per_turn, int) or max_actions_per_turn < 1:
         raise ValueError("max_actions_per_turn must be a positive integer")
     policies = (policy_a or StrategyPolicy("快攻"), policy_b or StrategyPolicy("控场"))
+    if public_history and not mini_hs:
+        raise ValueError("public_history requires mini_hs")
     if mini_hs:
-        return _run_mini_hs_match(left, right, max_turns, policies, max_actions_per_turn)
+        return _run_mini_hs_match(left, right, max_turns, policies, max_actions_per_turn, public_history)
     state_a = left.copy()
     start_turn = max(1, state_a.turn)
     state_a.turn = start_turn
