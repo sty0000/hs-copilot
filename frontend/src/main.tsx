@@ -14,6 +14,8 @@ import './styles.css'
 declare global { interface Window { hsCopilot?: {
   setAnalysisEnabled: (enabled: boolean) => void
   localHistory: (enabled?: boolean) => Promise<unknown>
+  coachLog: (id: number, data: ArrayBuffer, game: number, serviceId: string, modeEpoch: number) => Promise<unknown>
+  cancelCoach: (id: number) => void
   importCards: (body: string) => Promise<{ ok: boolean; result: { imported?: number; detail?: string } }>
   openDashboard: () => void; toggleOverlay: () => void; minimizeOverlay: () => void; closeOverlay: () => void
   onAnalyze: (callback: () => void) => () => void; setIgnoreMouseEvents: (ignore: boolean) => void
