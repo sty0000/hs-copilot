@@ -13,8 +13,15 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class Summon:
+    card_id: str
+    attack: int
+    health: int
+
+
+@dataclass(frozen=True)
 class FixedPlay:
-    token: str = ""
+    token: Summon | None = None
     enchantment: str = ""
     draw: bool = False
 
@@ -22,18 +29,20 @@ class FixedPlay:
         """Apply only the extra effect, after the engine has played the card."""
         if self.token:
             index = next(i for i, unit in enumerate(board) if unit.card_id == str(source))
-            board.insert(index + 1, Card("summon", self.token, attack=2, health=1, card_type="MINION",
+            board.insert(index + 1, Card("summon", self.token.card_id, attack=self.token.attack,
+                                         health=self.token.health, card_type="MINION",
                                          can_attack=False, attacks_remaining=0))
         if self.enchantment:
             unit = next(unit for unit in board if unit.card_id == str(target))
             unit.health += 2
 
 
-DRAGONLING = FixedPlay(token="EX1_025t")
+DRAGONLING = FixedPlay(token=Summon("EX1_025t", 2, 1))
+BOAR = FixedPlay(token=Summon("CS2_boar", 1, 1))
 SIDEKICK = FixedPlay(enchantment="ULD_191e")
 SHIELD = FixedPlay(enchantment="CS2_004e", draw=True)
 GENERATORS = {
-    "EX1_025": DRAGONLING, "ULD_191": SIDEKICK, "CORE_ULD_191": SIDEKICK,
+    "EX1_025": DRAGONLING, "CS2_196": BOAR, "ULD_191": SIDEKICK, "CORE_ULD_191": SIDEKICK,
     "CS2_004": SHIELD, "CORE_CS2_004": SHIELD,
 }
 # These minions have no immediate play effect. Their later deaths stay outside
@@ -57,7 +66,10 @@ def fixed_play(pre: Snapshot, actor: Entity | None, target: int, position: int |
     board = pre.board(actor.owner)
     if bool(actor.tag(T.DEATHRATTLE)) != (actor.card_id in DEFERRED_DEATHRATTLES):
         return None
-    if bool(actor.tag(T.BATTLECRY)) != (rule in (DRAGONLING, SIDEKICK)):
+    summons = rule is not None and rule.token is not None
+    if bool(actor.tag(T.BATTLECRY)) != (summons or rule == SIDEKICK):
+        return None
+    if rule == BOAR and (actor.tag(T.COST), actor.tag(T.ATK), actor.tag(T.HEALTH)) != (3, 2, 3):
         return None
     if rule == SHIELD:
         if actor.kind != CardType.SPELL or not pre.zone(actor.owner, Zone.DECK):
@@ -70,7 +82,7 @@ def fixed_play(pre: Snapshot, actor: Entity | None, target: int, position: int |
             return None
         if (position is None and board) or (position is not None and not 0 <= position <= len(board)):
             return None
-        if len(board) + 1 + int(rule == DRAGONLING) > 7:
+        if len(board) + 1 + int(summons) > 7:
             return None
     if rule and rule.enchantment:
         unit = next((e for e in board if e.eid == target), None)

@@ -472,8 +472,9 @@ def _public_creation(block, pre, post, play: FixedPlay) -> int | None:
     powers = [item for item in block.packets if isinstance(item, packets.Block) and item.type == BlockType.POWER]
     if len(powers) != 1 or _id(powers[0].entity) != source:
         return None
+    expected_id = play.token.card_id if play.token else play.enchantment
     if (created.zone != Zone.PLAY or created.owner != pre.entities[source].owner
-            or created.tag(T.CREATOR) != source or created.card_id != (play.token or play.enchantment)):
+            or created.tag(T.CREATOR) != source or created.card_id != expected_id):
         return None
     if play.token:
         if (created.kind != CardType.MINION or _mechanic(created) or created.tag(T.ATTACHED)
@@ -650,6 +651,17 @@ def _block_reason(block, pre, post, play=None, created=None, opponent_draw=False
             if isinstance(item, packets.FullEntity) and eid not in pre.entities:
                 if e and e.zone in (Zone.PLAY, Zone.GRAVEYARD) and e.kind == CardType.ENCHANTMENT:
                     return _Skip(Reason.GENERATED, "block.new_enchantment")
+                if block.type == BlockType.PLAY and actor and actor.zone == Zone.HAND:
+                    played = post.entities.get(actor.eid)
+                    if (played and played.zone == Zone.PLAY and played.card_id == actor.card_id
+                            and played.kind == CardType.MINION and not played.tag(T.SECRET)):
+                        # Only classify the publicly played source. The identity
+                        # and contents of the generated hand card are irrelevant.
+                        if (actor.card_id in {"CORE_EX1_193", "CORE_KAR_069"}
+                                and e and e.zone == Zone.HAND and e.owner == actor.owner):
+                            return _Skip(Reason.GENERATED, "block.opaque_hand_generation")
+                        if actor.card_id in GENERATORS and GENERATORS[actor.card_id].token:
+                            return _Skip(Reason.GENERATED, "block.unconfirmed_summon")
                 return _Skip(Reason.GENERATED, "block.new_entity")
             if e and e.zone in (Zone.PLAY, Zone.SECRET, Zone.GRAVEYARD):
                 if swing and e.kind == CardType.WEAPON and e.owner == actor.owner:
