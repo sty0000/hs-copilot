@@ -3,13 +3,99 @@ import json
 import pytest
 
 from scripts import diagnose_replay_coverage as coverage
-from test_powerlog_diff import change, opening, strike
+from test_powerlog_diff import change, opening, record, strike
 
 
 def corpus(root, entries):
     path = root / "manifest.json"
     path.write_text(json.dumps(entries), encoding="utf8")
     return path
+
+
+def test_log_builds_are_grouped_after_dedup_independently_of_manifest_patch(tmp_path):
+    def game(build, damage):
+        return opening() + [record(f"BuildNumber={build}", "DebugPrintGame")] + strike(damage)
+
+    first = game(101, 4) + [change(1, "STATE", "COMPLETE")]
+    (tmp_path / "old.log").write_text("".join(first + game(202, 5)), encoding="utf8")
+    (tmp_path / "new.log").write_text("".join(first).replace("Number=101", "Number=303"), encoding="utf8")
+    entries = [{"path": "old.log", "split": "regression", "patch": "1.0"},
+               {"path": "new.log", "split": "heldout"}]
+    splits = coverage.diagnose_corpus(corpus(tmp_path, entries))["splits"]
+    assert splits["heldout"]["observed"]["cross_split"] == 1
+    assert splits["heldout"]["diagnostic"]["by_build"] == {}
+    diag = splits["regression"]["diagnostic"]
+    assert diag["labels"]["patch"] == {"1.0": 2}
+    assert set(diag["by_build"]) == {"101", "202"}
+    assert diag["by_build"]["202"]["divergence_count"] == 1
+    assert diag["live_options"]["verified_rate"] is None
+    assert splits["regression"]["complete_only"]["by_build"] == {"101": diag["by_build"]["101"]}
+    for key in ("games", "total_checkpoints", "matched", "divergence_count", "skipped_count"):
+        assert sum(b[key] for b in diag["by_build"].values()) == diag[key]
+
+
+def test_ambiguous_copies_do_not_prove_a_live_build_in_either_order(tmp_path):
+    from test_live_projection import scene
+
+    entries = []
+    for build in (258741, 258742):
+        path = tmp_path / f"{build}.log"
+        path.write_text("".join(scene(build=build)), encoding="utf8")
+        entries.append({"path": path.name, "split": "development"})
+    for order in (entries, entries[::-1]):
+        group = coverage.diagnose_corpus(corpus(tmp_path, order))["splits"]["development"]["diagnostic"]
+        assert set(group["by_build"]) == {"unknown"}
+        assert group["live_options"] == {"batches": 1, "by_status": {"unverified_build": 1}, "verified_rate": 0}
+
+
+def test_blocker_ranking_counts_games_before_repeated_actions():
+    from collections import Counter
+
+    def batch(**counts):
+        return dict(counts=Counter(), options=Counter(), partial=0, failed=0,
+                    labels=coverage._labels({}),
+                    blockers=Counter({("PLAY", "unsupported", key): n for key, n in counts.items()}))
+
+    rows = coverage._group_report([batch(a=1, b=5), batch(a=1, c=5)])["blockers"]
+    assert [(r["detail"], r["games"], r["actions"]) for r in rows] == [
+        ("a", 2, 2), ("b", 1, 5), ("c", 1, 5)]
+
+
+def test_relocated_build_and_postgame_options_cannot_change_verification_by_file_order(tmp_path):
+    from test_live_projection import options, scene
+
+    end = [change(1, "STATE", "COMPLETE")]
+    copies = [scene() + end,
+              scene(build=None) + [record("BuildNumber=258741", "DebugPrintGame")] + end + options()]
+    entries = []
+    for index, lines in enumerate(copies):
+        path = tmp_path / f"{index}.log"
+        path.write_text("".join(lines), encoding="utf8")
+        entries.append({"path": path.name, "split": "regression"})
+    for order in (entries, entries[::-1]):
+        report = coverage.diagnose_corpus(corpus(tmp_path, order))["splits"]["regression"]["diagnostic"]
+        assert report["live_options"] == {"batches": 1, "by_status": {"unverified_build": 1}, "verified_rate": 0}
+
+
+def test_spectator_batches_are_excluded_before_splitting_and_deduplicating(tmp_path):
+    from test_live_projection import scene
+
+    watched = ["D 01:02:03.0000000 ================== Start Spectator Game\n", *scene(),
+               "D 01:02:04.0000000 ================== End Spectator Game\n"]
+    assert not coverage.option_counts(watched)
+    (tmp_path / "mixed.log").write_text("".join(watched + scene(build=123)), encoding="utf8")
+    path = corpus(tmp_path, [{"path": "mixed.log", "split": "regression"}])
+    group = coverage.diagnose_corpus(path)["splits"]["regression"]
+    assert group["observed"]["spectator_starts"] == group["observed"]["starts"] == 1
+    assert set(group["diagnostic"]["by_build"]) == {"123"}
+    assert group["diagnostic"]["live_options"]["verified_rate"] == 0
+    (tmp_path / "watch.log").write_text("".join(watched), encoding="utf8")
+    both = corpus(tmp_path, [{"path": name, "split": "regression"} for name in ("watch.log", "mixed.log")])
+    out = tmp_path / "report.json"
+    assert coverage.main(["--corpus", str(both), "--output", str(out)]) == 0
+    stats = json.loads(out.read_bytes())["splits"]["regression"]["observed"]
+    assert stats["spectator_starts"] == 2 and stats["starts"] == 1
+    assert stats["empty_files"] == stats["parse_errors"] == 0
 
 
 def test_corpus_preserves_old_diagnostics_without_promoting_partial_games(tmp_path, capsys):
