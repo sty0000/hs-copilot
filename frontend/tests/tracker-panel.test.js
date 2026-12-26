@@ -91,6 +91,47 @@ describe('public overlay', () => {
     expect(html(false)).not.toContain('01:19')
   })
 
+  it('shows confirmed plays newest first without merging copies or guessing the opening turn', () => {
+    const play_history = Object.freeze([
+      { turn: null, side: 'me', card_id: 'A' },
+      { turn: 3, side: 'opponent', card_id: 'B', name: 'PRIVATE', entity_id: 'HIDDEN' },
+      { turn: 3, side: 'me', card_id: 'A' },
+    ])
+    const data = { ...tracker, play_history }
+    const page = html(true, data)
+    const list = page.match(/<ol class="play-history".*?<\/ol>/)?.[0]
+    expect(list).toContain('tabindex="0"')
+    expect(list).toContain('aria-label="已确认出牌，从新到旧"')
+    expect(list.match(/class="card-label"/g)).toHaveLength(3)
+    expect(list.replace(/<[^>]+>/g, '')).toBe('第 3 回合己方免费牌第 3 回合对方随从回合未知己方免费牌')
+    expect(page).not.toMatch(/PRIVATE|HIDDEN/)
+    expect(page.indexOf('play-history')).toBeLessThan(page.indexOf('played-cards'))
+    expect(page).toContain('免费牌 ×2')
+    expect(page).toContain('重连后可能缺少早期记录')
+    expect(html(false, data)).toContain('上次快照 · 新 → 旧')
+    expect(html(true, data)).toEqual(page)
+  })
+
+  it('keeps the public totals without projecting missing, malformed or unconfirmed plays', () => {
+    const play = { turn: 4, side: 'opponent', card_id: 'B' }
+    for (const play_history of [
+      undefined, [], {}, [null], [play, play], [{ ...play, card_id: 'A' }],
+      [play, { ...play, card_id: 'PRIVATE' }], [{ ...play, side: 'unknown' }],
+      ...[0, -1, 1.2, '3', undefined].map(turn => [{ ...play, turn }]),
+    ]) {
+      const page = html(true, { ...tracker, play_history })
+      expect(page).not.toMatch(/play-history|PRIVATE/)
+      if (play_history && play_history.length !== 0) expect(page).toContain('逐条记录无法核对')
+      expect(page).toContain('免费牌 ×2')
+    }
+    const counts = { own_played_counts: { B: 1 }, opponent_played_counts: { B: 1 } }
+    expect(html(true, { ...counts, play_history: [play, { ...play, side: 'me' }] })).toContain('play-history')
+    expect(html(true, { ...counts, play_history: [play, play] })).not.toContain('play-history')
+    for (const opponent_played_counts of [null, undefined, { B: '1' }, { B: 1.5 }]) {
+      expect(html(true, { ...tracker, opponent_played_counts, play_history: [play] })).not.toContain('play-history')
+    }
+  })
+
   it('blocks every analysis mode in tracker-only mode before fetch', async () => {
     const state = { tracker_only: true, log_status: { status: 'live', connected: true, last_event_at: Date.now()/1000, stale_after_seconds: 30 } }
     const fetch = vi.fn()

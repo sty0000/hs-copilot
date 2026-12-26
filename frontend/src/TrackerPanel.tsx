@@ -5,6 +5,7 @@ import type { DrawEvent } from './recentDraws'
 import './tracker.css'
 
 type Odds = { card_id: string; remaining: number; next_draw: number | null; within_draws: number | null }
+type PublicPlay = { turn: number | null; side: 'me' | 'opponent'; card_id: string }
 const sources = { deck: '抽取', returned: '回手', generated: '生成', unknown: '来源未知' }
 const triggers = { spell: '施法必触发', minion: '下怪必触发', attack: '攻击相关', other: '其他' }
 type Trigger = keyof typeof triggers
@@ -28,6 +29,7 @@ export type PublicTracker = {
   held_cards?: { turns: number; source: keyof typeof sources }[]
   own_played_counts?: Record<string, number>
   opponent_played_counts?: Record<string, number>
+  play_history?: PublicPlay[]
   secret_slots?: { candidates: Trigger[]; excluded: Trigger[] }[]
 }
 
@@ -95,6 +97,26 @@ function supportsHorizons(groups: Odds[], table: PublicTracker['draw_odds'], bas
   })
 }
 
+function recentPlays(tracker: PublicTracker): PublicPlay[] {
+  const history = tracker.play_history
+  if (!Array.isArray(history) || !history.length) return []
+  // The timeline must never introduce a name or a copy outside the public totals.
+  const remaining = {
+    me: new Map(Object.entries(tracker.own_played_counts ?? {})),
+    opponent: new Map(Object.entries(tracker.opponent_played_counts ?? {})),
+  }
+  for (const play of history) {
+    if (!play || (play.side !== 'me' && play.side !== 'opponent') ||
+        (play.turn !== null && (!Number.isSafeInteger(play.turn) || play.turn < 1)) ||
+        typeof play.card_id !== 'string' || !play.card_id.trim()) return []
+    const side = remaining[play.side]
+    const copies = side.get(play.card_id) ?? 0
+    if (!Number.isSafeInteger(copies) || copies < 1) return []
+    side.set(play.card_id, copies - 1)
+  }
+  return history.slice().reverse()
+}
+
 export function TurnStrip({ tracker, turn, live }: { tracker: PublicTracker; turn: number; live: boolean }) {
   const { elapsed_seconds, board_attack, fatigue } = tracker
   return <div className="turn-strip">
@@ -131,13 +153,14 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   const compact = layout === 'compact' || (layout === 'auto' && rows.length > 10)
   const inspector = useCardInspector(JSON.stringify([snapshot, live, manual, compact, estimate, include]))
   const recent = live && draws ? draws : []
+  const history = recentPlays(tracker)
   const drawText = recent.map(e => name(e.card_id)).join('、')
   const rowStyle = (row: Odds) => ({
     className: row.remaining === 0 ? 'depleted' : undefined,
     'data-drawn': recent.some(e => e.card_id === row.card_id) || undefined,
   })
-  function played(side: string, counts: Record<string, number> = {}) {
-    const entries = Object.entries(counts)
+  function played(side: string, counts?: Record<string, number>) {
+    const entries = Object.entries(counts ?? {})
     return <p className="played-cards">{side} · {entries.length ? entries.map(([id, n], i) =>
       <React.Fragment key={id}>{i > 0 && '、'}{inspector.label(id, name(id), side, n)}</React.Fragment>
     ) : '暂无'}</p>
@@ -216,7 +239,23 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
     {secret_slots.map((slot, index) => <p key={index}>奥秘候选 {index + 1} · {slot.candidates.map(t => triggers[t]).join(' / ')}
       {!!slot.excluded.length && <small> 已排除 {slot.excluded.map(t => triggers[t]).join('、')}</small>}
     </p>)}
-    <details onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}><summary>双方公开出牌</summary>
+    <details onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
+      <summary>双方公开出牌{history.length > 0 && <small>{!live && '上次快照 · '}新 → 旧</small>}</summary>
+      {tracker.play_history != null && <p><small>
+        {history.length === 0 && (!Array.isArray(tracker.play_history) || tracker.play_history.length > 0)
+          ? '逐条记录无法核对，仅显示汇总。'
+          : '仅列本次同步中确认牌名的打出。重连后可能缺少早期记录。'}
+      </small></p>}
+      {history.length > 0 && <ol className="play-history" tabIndex={0} aria-label="已确认出牌，从新到旧">
+        {history.map(({ turn, side, card_id }, i) => {
+          const index = history.length - i - 1
+          return <li key={index}>
+            <span>{turn === null ? '回合未知' : `第 ${turn} 回合`}</span>
+            <b data-side={side}>{side === 'me' ? '己方' : '对方'}</b>
+            {inspector.label(card_id, name(card_id), `play-${index}`)}
+          </li>
+        })}
+      </ol>}
       {played('己方', tracker.own_played_counts)}{played('对方', tracker.opponent_played_counts)}
     </details>
     {inspector.popup}

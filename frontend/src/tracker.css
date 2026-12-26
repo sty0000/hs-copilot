@@ -16,6 +16,20 @@
 .tracker-panel small { color: #a0afc7; font-size: 11px; }
 .tracker-panel summary small { float: right; }
 .tracker-panel p { margin: 6px 10px 9px; color: #c5d1e4; overflow-wrap: anywhere; }
+.play-history {
+  list-style: none; margin: 0; padding: 0; max-height: min(14em, 32vh); overflow-y: auto;
+  line-height: 1.5; color: #e9edf5; border-bottom: 1px solid #293952;
+}
+.play-history:focus-visible { outline: 2px solid #91c6ff; outline-offset: -2px; }
+.play-history li {
+  display: grid; align-items: baseline; grid-template-columns: 5em 2.25em minmax(0, 1fr);
+  gap: 8px; padding: 4px 10px; overflow-wrap: anywhere;
+}
+.play-history li:nth-child(odd) { background: #172233; }
+.play-history li > span { color: #b5c6df; }
+.play-history [data-side=me] { color: #82d9ba; }
+.play-history [data-side=opponent] { color: #f2c481; }
+.tracker-panel .play-history .card-label { white-space: normal; overflow-wrap: anywhere; }
 .held-row span { border-radius: 4px; color: #b8cdf5; background: #1e2c42; padding: 3px 5px; }
 .held-row b { color: #fff; margin-right: 5px; }
 .overlay .state-row, .overlay .tracker-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
