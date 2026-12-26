@@ -91,10 +91,11 @@ def fixed_play(pre: Snapshot, actor: Entity | None, target: int, position: int |
                 return None
             weapon, = weapons
             attack, durability = pre.weapon(actor.owner)
+            maxima = {weapon.tag(t) for t in (T.HEALTH, T.DURABILITY) if t in weapon.tags}
             # Only the unmodified dagger. No inferred attack, copied weapon,
             # other attachment, or unrelated hero attack bonus.
             if (weapon.card_id != "CS2_082" or attack != 1 or durability not in (1, 2)
-                    or weapon.tags.get(T.DURABILITY, weapon.tag(T.HEALTH)) != 2
+                    or maxima != {2}
                     or hero.tag(T.ATK) != attack or weapon.keywords
                     or any(weapon.tag(t) for t in (T.TRIGGER_VISUAL, T.AURA, T.COPIED_FROM_ENTITY_ID,
                                                     *TRANSFORM_TAGS))

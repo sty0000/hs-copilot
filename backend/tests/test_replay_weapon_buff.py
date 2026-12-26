@@ -66,6 +66,19 @@ def test_poison_predicts_attack_and_preserves_remaining_durability(changes):
     assert check(**changes)["divergence_count"] == 1
 
 
+def test_poison_requires_consistent_maximum_durability_before_cast():
+    assert check(weapon_tags={"DURABILITY": 2})["matched"] == 1
+    assert check(weapon_tags={"DURABILITY": 3})["skipped_count"] == 1
+
+
+@pytest.mark.parametrize("tag", ["HEALTH", "DURABILITY"])
+def test_poison_verifies_both_durability_sources_when_present(tag):
+    report = check(weapon_tags={"DURABILITY": 2}, extra=[change(6, tag, 3)])
+    assert report["divergence_count"] == 1
+    assert report["divergences"][0]["fields"]["actor.weapon_max_" + tag.lower()] == {
+        "predicted": 2, "actual": 3}
+
+
 @pytest.mark.parametrize("changes", [
     {"creator": 4}, {"attached": 4}, {"target": 6}, {"existing": True},
     {"has_weapon": False}, {"visible_attack": False}, {"hero_known": False}, {"current": False},

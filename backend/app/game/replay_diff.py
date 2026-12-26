@@ -1072,8 +1072,13 @@ def _differences(cp, me, other):
         if cp.play.weapon_id:
             check("actor.hero_attack", cp.pre.hero(me).tag(T.ATK) + cp.play.weapon_attack,
                   cp.post.hero(me).tag(T.ATK))
-            check("actor.weapon_damage", cp.pre.entities[cp.play.weapon_id].tag(T.DAMAGE),
-                  cp.post.entities[cp.play.weapon_id].tag(T.DAMAGE))
+            before = cp.pre.entities[cp.play.weapon_id]
+            observed = cp.post.entities[cp.play.weapon_id]
+            check("actor.weapon_damage", before.tag(T.DAMAGE), observed.tag(T.DAMAGE))
+            # Snapshot.weapon() prefers DURABILITY, so compare both sources
+            # independently when the log supplies redundant maximums.
+            for tag in (T.HEALTH, T.DURABILITY):
+                check(f"actor.weapon_max_{tag.name.lower()}", before.tags.get(tag), observed.tags.get(tag))
         elif not cp.play.draw:
             check("actor.position", (cp.position or 0) + 1, cp.post.entities[cp.source].tag(T.ZONE_POSITION))
     if cp.kind == "TURN":
