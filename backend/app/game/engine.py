@@ -14,6 +14,7 @@ from hslog.parser import LogParser
 from hslog.player import PlayerReference, coerce_to_entity_id
 
 from .instances import CardInstances
+from .live_projection import LiveEvidence
 from .tracker import TrackerCounters
 from .powerlog import KEYWORDS as POWER_KEYWORDS, LOG_RECORD, PARSE_ERRORS, initial_tags
 
@@ -137,6 +138,7 @@ class GameState:
     opponent_weapon_durability: int = 0
     hero_can_attack: bool = True
     hero_attacks_remaining: int = 1
+    live_evidence: dict[str, int | str | None] | None = None
 
     @property
     def coverage_ratio(self) -> float:
@@ -437,6 +439,7 @@ class StreamingStateAdapter:
         self.last_gated_summary: dict[str, Any] | None = None
         self._last_reviewed_match = None
         self._hslog_parser: LogParser | None = None
+        self.live_evidence = LiveEvidence()
         self._spectating = False
         self.parse_error = False
         self.instances = CardInstances()
@@ -481,7 +484,7 @@ class StreamingStateAdapter:
             self.log_health = "stale"
         extra = (
             self.mode_epoch, self.parse_error, self.awaiting_player, self.action_player, self.log_health, self._loaded_ids,
-            self.deck_unavailable,
+            self.deck_unavailable, self.live_evidence.epoch,
             self.counters.enemy_fatigue, tuple(self.completed_steps[-20:]), self.opponent_evidence(),
             tuple((slot, tuple(sorted(excluded))) for slot, excluded in self.counters.secrets.items()),
             tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn)
@@ -505,10 +508,15 @@ class StreamingStateAdapter:
         return self._turn_evidence if self.state.current_player == self._turn_evidence else "unknown"
 
     def apply(self, event: dict[str, Any] | str, log_name: str = "Power.log") -> GameState:
-        if isinstance(event, str) and log_name.lower() == "power.log":
-            self.consume_power_line(event)
-        else:
-            self._apply_event(self._parse_line(event) if isinstance(event, str) else event)
+        try:
+            if isinstance(event, str) and log_name.lower() == "power.log":
+                self.consume_power_line(event)
+            else:
+                self._apply_event(self._parse_line(event) if isinstance(event, str) else event)
+        finally:
+            # Even a partially applied manual event cannot establish log evidence.
+            if self._hslog_parser is not None:
+                self.live_evidence.invalidate()
         self.sync_revision()
         return self.state
 
@@ -526,7 +534,10 @@ class StreamingStateAdapter:
             event = self._parse_line(line)
             if self._hslog_parser is not None and event.get("type") in {"GAME_OVER", "GAME_END", "MATCH_END"}:
                 return False  # A simplified event cannot settle a real game.
-            return self._apply_event(event)
+            consumed = self._apply_event(event)
+            if consumed and self._hslog_parser is not None:
+                self.live_evidence.invalidate()
+            return consumed
         if record["stream"] != "GameState":
             return False
         if record["method"] == "DebugPrintPower" and record["body"].strip() == "CREATE_GAME":
@@ -536,7 +547,7 @@ class StreamingStateAdapter:
         if self._hslog_parser is None or self.parse_error:
             return False
         try:
-            return self._apply_power_line(line, record["body"])
+            return self._apply_power_line(line, record["body"], record["method"])
         except PARSE_ERRORS:
             # A damaged game cannot provide reliable recommendations. Never log the raw line.
             self.parse_error = True
@@ -735,7 +746,7 @@ class StreamingStateAdapter:
         self.events.append(event)
         return True
 
-    def _apply_power_line(self, line: str, body: str) -> bool:
+    def _apply_power_line(self, line: str, body: str, method: str) -> bool:
         parser = self._hslog_parser
         assert parser is not None
         # hslog 1.20 mutates the current packet for each tag= line. Consume the
@@ -743,7 +754,10 @@ class StreamingStateAdapter:
         ps = parser._parsing_state
         previous_block = ps.current_block
         packet = parser.read_line(line)
-        if body.startswith("GameEntity EntityID="):
+        self.live_evidence.observe(method, body, packet, isinstance(previous_block, packets.Block))
+        if isinstance(packet, packets.ResetGame) or body.strip() == "RESET_GAME":
+            self.live_evidence.invalidate()
+        elif body.startswith("GameEntity EntityID="):
             self._game_entity = coerce_to_entity_id(ps.game_packet.entity)
         elif body.startswith("Player EntityID="):
             player = ps.entity_packet
@@ -764,6 +778,10 @@ class StreamingStateAdapter:
             self._update_tag(eid, tag, value)
         elif isinstance(packet, (packets.FullEntity, packets.ShowEntity, packets.ChangeEntity)):
             eid = coerce_to_entity_id(packet.entity)
+            # Tracker tags survive reveals. Never use a previous identity's
+            # stats as evidence for a newly revealed instance.
+            if self._entity_tags.get(eid):
+                self.live_evidence.stale_instances.add(eid)
             if isinstance(packet, packets.ChangeEntity):
                 self._non_original.add(eid)
             self._entity_cards[eid] = packet.card_id or ""
@@ -780,12 +798,15 @@ class StreamingStateAdapter:
                 # Named player tags carry a lazy reference. Never guess whose
                 # resources or turn an unresolved name represents.
                 if ref.entity_id not in self._player_entities:
+                    self.live_evidence.invalidate()
                     return False
                 ref = coerce_to_entity_id(ref)
             if not isinstance(ref, int):
+                self.live_evidence.invalidate()
                 return False
             self._update_tag(ref, packet.tag, packet.value)
         elif isinstance(packet, packets.HideEntity):
+            self.live_evidence.stale_instances.add(packet.entity)
             self._entity_cards.pop(packet.entity, None)
             self._update_tag(packet.entity, T.ZONE, packet.zone)
         elif isinstance(packet, packets.Option) and packet.optype == "option" and packet.type == OptionType.POWER:
@@ -845,6 +866,8 @@ class StreamingStateAdapter:
         if tag == T.PLAYSTATE and eid in self._player_entities and value in (PlayState.WON, PlayState.LOST, PlayState.TIED):
             self._terminal_states.setdefault(eid, set()).add(value)
         previous_zone = tags.get(T.ZONE)
+        if tag == T.ZONE and previous_zone == Zone.PLAY and value in (Zone.HAND, Zone.DECK):
+            self.live_evidence.stale_instances.add(eid)
         if tag in (T.ZONE, T.CONTROLLER) and tags.get(tag) and tags[tag] != value:
             tags.pop(T.ZONE_POSITION, None)
         if tag == T.ZONE and previous_zone != value and value in (Zone.HAND, Zone.DECK, Zone.SECRET):

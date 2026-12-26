@@ -55,7 +55,7 @@ class AnalysisTicket:
         state = adapter.state.copy()
         if adapter.counters.secrets:
             state.secrets = ["unknown"] * len(adapter.counters.secrets)
-        return state
+        return adapter.live_evidence.project(adapter, state)
 
     def finish(self, adapter: StreamingStateAdapter) -> dict[str, Any]:
         if self.live and (adapter.sync_revision() != self.state_revision or adapter.active_analysis is not self):
