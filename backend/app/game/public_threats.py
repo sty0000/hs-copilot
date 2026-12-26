@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections import Counter
 from pathlib import Path
@@ -25,26 +26,69 @@ def _category(cid: str, row: dict) -> str:
     return "none"
 
 
-def _lists(store, path: Path):
-    rows = list(store.archetypes().items())
-    if path.is_file() and path.stat().st_size <= 256_000:
-        try:
-            extra = json.loads(path.read_text(encoding="utf-8-sig"))
-            if isinstance(extra, list):
-                rows.extend((row.get("name"), row) for row in extra if isinstance(row, dict))
-        except (OSError, ValueError, RecursionError):
-            pass
-    unique = set()
+def _build(value) -> int | None:
+    if type(value) is int:
+        return value if 0 < value < 10**9 else None
+    if isinstance(value, str) and re.fullmatch("[1-9][0-9]{0,8}", value):
+        return int(value)
+    return None
+
+
+def _format(value) -> str | None:
+    if type(value) not in (str, int):
+        return None
+    return {"1": "wild", "2": "standard", "wild": "wild", "standard": "standard"}.get(str(value).lower())
+
+
+def _optional_rows(path: Path, report: dict) -> list:
+    try:
+        if not path.is_file():
+            return []
+        with path.open("rb") as handle:
+            payload = handle.read(256_001)
+        extra = json.loads(payload.decode("utf-8-sig")) if len(payload) <= 256_000 else None
+        if isinstance(extra, list):
+            return extra
+    except (OSError, ValueError, RecursionError):
+        pass
+    report["invalid"] += 1
+    return []
+
+
+def _lists(store, path: Path, report: dict):
+    rows = [(name, row) for name, row in store.archetypes().items() if isinstance(row, dict) and "cards" in row]
+    rows.extend((row.get("name") if isinstance(row, dict) else None, row) for row in _optional_rows(path, report))
+    unique = {}
     for name, row in rows:
         ids = row.get("cards") if isinstance(row, dict) else None
         if (not isinstance(ids, list) or len(ids) not in (30, 40)
-                or not all(type(key) is int and 0 < key < 2**31 for key in ids)):
+                or not all(type(key) is int and 0 < key < 2**31 for key in ids)
+                or max(Counter(ids).values()) > 2):
+            report["invalid"] += 1
+            continue
+        report["sizes"][str(len(ids))] += 1
+        # Scope first. A stale duplicate must never shadow a current list.
+        if (_build(row.get("build", row.get("patch"))) != report["build"]
+                or ("patch" in row and _build(row["patch"]) != report["build"])
+                or _format(row.get("format")) != report["format"]
+                or ("game_type" in row and row["game_type"] != report["game_type"])):
+            report["outdated"] += 1
             continue
         key = tuple(sorted(ids))
         if key in unique:
+            report["duplicates"] += 1
             continue
-        unique.add(key)
-        cards = store.resolve_deck_ids(ids)
+        unique[key] = name
+    matches = store.deck_id_matches(key for ids in unique for key in ids)
+    for ids, name in unique.items():
+        cards = []
+        for key in ids:
+            values = matches[key]
+            if len(values) == 1 and values[0]:
+                report["mapped"] += 1
+                cards.append(values[0])
+            else:
+                report["ambiguous" if len(values) > 1 else "missing"] += 1
         if len(cards) == len(ids) and all(cards):
             label = name.strip() if isinstance(name, str) else ""
             # Keep source URLs, generated keys and arbitrary titles out of the summary.
@@ -53,18 +97,48 @@ def _lists(store, path: Path):
             yield label, Counter(cards)
 
 
-def public_threats(store, observations: tuple[str, ...], deck_size: int, path: Path) -> ThreatMatrix | None:
-    """Compare only compatible lists, preserving copy counts and a neutral remainder."""
-    if not observations or deck_size <= 0:
-        return None
+def assess_threats(store, observations: tuple[str, ...], deck_size: int, path: Path,
+                   metadata: dict) -> tuple[ThreatMatrix | None, dict]:
+    """Report aggregate sample health without returning any deck rows or private labels."""
+    mode = metadata.get("GameType")
+    report = {
+        "build": _build(metadata.get("BuildNumber")),
+        "format": {"FT_STANDARD": "standard", "FT_WILD": "wild"}.get(metadata.get("FormatType")),
+        "game_type": mode if mode in ("GT_RANKED", "GT_CASUAL", "GT_VS_AI") else None,
+        "sizes": {"30": 0, "40": 0}, "invalid": 0, "outdated": 0, "duplicates": 0,
+        "mapped": 0, "missing": 0, "ambiguous": 0, "mapping_rate": None,
+        "usable": 0, "candidates": 0, "observations": len(observations),
+    }
+    if not all(report[field] for field in ("build", "format", "game_type")):
+        return None, dict(report, status="missing_context")
+    if not observations:
+        return None, dict(report, status="no_evidence")
+    if deck_size <= 0:
+        return None, dict(report, status="empty_deck")
     seen = Counter(observations)
     try:
-        lists = [(name, deck) for name, deck in _lists(store, path) if seen <= deck and deck != seen]
+        available = list(_lists(store, path, report))
+        total = report["mapped"] + report["missing"] + report["ambiguous"]
+        report["mapping_rate"] = report["mapped"] / total if total else None
+        report["usable"] = len(available)
+        if not available:
+            return None, dict(report, status="no_samples")
+        lists = [(name, deck) for name, deck in available if seen <= deck and deck != seen]
+        report["candidates"] = len(lists)
         if not lists:
-            return None
-        rows = store.get_public_cards_by_ids({cid for _, deck in lists for cid in deck})
+            return None, dict(report, status="no_match")
+        ids = {cid for _, deck in lists for cid in deck}
+        rows = store.get_public_cards_by_ids(ids)
+        if rows.keys() != ids:
+            return None, dict(report, status="unavailable")
+        matrix = _matrix(lists, observations, rows)
     except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError, RecursionError):
-        return None
+        return None, dict(report, status="unavailable")
+    return matrix, dict(report, status="active" if matrix else "no_signal")
+
+
+def _matrix(lists, observations, rows):
+    seen = Counter(observations)
     prototypes = {f"{i}:{name}": deck for i, (name, deck) in enumerate(lists)}
     profiles = []
     for name, deck in prototypes.items():

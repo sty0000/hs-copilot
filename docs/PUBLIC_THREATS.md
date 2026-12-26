@@ -4,21 +4,33 @@
 
 ## 准备样本
 
-优先复用本地知识库已有的完整流派牌表。也可以在应用数据目录（由 `HS_COPILOT_DATA_DIR` 指定时取该目录）放置可选的 `threat_decks.json`，下次分析生效。文件为 UTF-8 JSON 数组，最多 256000 字节。每项含 `name` 和 `cards`。后者是完整 30 或 40 个正整数 dbfId，按副本逐张列出，不含备牌。名称用不超过 10 个汉字或字母数字。请选用当前模式和版本的参考牌组，系统不自动识别样本时效。下列示例从已导入的本地知识库导出一份，输出路径须未占用。
+优先复用本地知识库已有的完整流派牌表。也可以在应用数据目录（由 `HS_COPILOT_DATA_DIR` 指定时取该目录）放置可选的 `threat_decks.json`，下次分析生效。文件为 UTF-8 JSON 数组，最多 256000 字节。每项需包含以下字段。
+
+- `cards` 为 30 或 40 个正整数 dbfId，按副本逐张列出，不含备牌，每个编号最多两张。这里只检查样本形状及映射，无法据此判断当前版本的构筑合法性。
+- `build` 为样本采集时已确认的游戏构建号。旧字段 `patch` 仅接受同样的纯构建号，两者同时存在时必须一致。不要把点分版本或今天的构建号套给旧样本。
+- `format` 为 standard 或 wild，也接受牌码的 2 或 1。仅对天梯、休闲或练习的明确日志上下文启用。可选 `game_type` 进一步限定为 GT_RANKED、GT_CASUAL 或 GT_VS_AI 之一。
+
+可选的 `name` 用不超过 10 个汉字或字母数字，仅填流派名。下例保留本机样本已有的来源信息，输出路径须未占用。
 
 ```python
 import json
 
 def export_samples(store, path):
-    rows = [{"name": name, "cards": row["cards"]} for name, row in store.archetypes().items()
-            if isinstance(row.get("cards"), list) and len(row["cards"]) in (30, 40)]
+    keys = ("cards", "build", "patch", "format", "game_type")
+    rows = [{"name": name, **{k: row[k] for k in keys if k in row}}
+            for name, row in store.archetypes().items()
+            if isinstance(row.get("cards"), list) and len(row["cards"]) in (30, 40)
+            and "format" in row and ("build" in row or "patch" in row)]
     with path.open("x", encoding="utf-8") as out:
         json.dump(rows, out, ensure_ascii=False)
 ```
 
-## 估算边界
+## 诊断与估算边界
+
+实时门控响应的 `threat_diagnostics` 提供匿名统计。缺少可核实的版本或模式、没有公开证据、牌库为空时不加载样本。此时零计数表示未检查。进入样本检查后，`sizes` 统计形状有效的牌表，`invalid` 记录错误输入，`outdated` 记录版本或模式不符及缺证，`duplicates` 统计同范围内的重复牌表。`mapping_rate` 按筛选和去重后的副本计，分母为 `mapped`、`missing`、`ambiguous` 之和，零分母留空。`usable` 为完整映射数，`candidates` 为与公开出牌相容且仍有余牌的样本数。只有 `active` 表示估计可用。日志构建号与样本相符也不保证本地卡库最新。
 
 - 只有确认来自对方牌库、带可靠实体编号的公开出牌才进入后验。同一实体回手重打只计一次，排除生成、转控及身份变化的实例。普通出牌历史独立保留。客户端请求提供的出牌列表不参与推断。
+- 牌表样本可包含 40 张。实时对手牌库计数仍按 30 张起算，计数归零时会保守停用估计，无法据此推断对手的起始牌数。
 - 无法完整映射到本机卡库的牌表跳过。同一牌表按副本去重，排除不能解释所有采信出牌的样本。其余牌表等先验，用原始牌表的卡牌份数更新相对权重。每套减去已见副本后，再对剩余类别占比加权。假设其他未观测牌随机离开牌库，实际换牌、检索、洗牌和出牌偏好都可能导致偏差。
 - 直伤和群伤采用[显式效果列表](../backend/app/game/public_threats.py)，随从按公开卡面类型识别，剩余质量落到无已知事件。CVaR 沿用一次直伤 5 点、清场、增加 4/4 随从或无事发生四种近似情景。权重只用一次。下抽估计无法说明当前持牌、费用是否足够或真实胜率。面板原有的下回合风险条仍为引擎启发值。
 - 无匹配、无已知类别、牌库已空或缺少采信记录时使用原有风险路径，不显示这两行。单独注入的测试锚点和威胁惩罚不混入实时估计。样本名称只用于本地展示。
