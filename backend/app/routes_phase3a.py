@@ -47,7 +47,7 @@ def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter,
              and (adapter.log_valid_until is None or time.time() < adapter.log_valid_until))
     exact = (exact and size is not None and bool(deck.card_ids) and deck.complete and fresh and not adapter.state.game_over
              and sum(counts.values()) == size
-             and not adapter.awaiting_player and not adapter.parse_error)
+             and not adapter.awaiting_player and not adapter.waiting_first_options and not adapter.parse_error)
     return {
         "deck_size": size, "draws": draws, "exact": exact,
         "known_remaining": sum(counts.values()) if deck.card_ids else None,
