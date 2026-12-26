@@ -117,6 +117,54 @@ function recentPlays(tracker: PublicTracker): PublicPlay[] {
   return history.slice().reverse()
 }
 
+export function publicPlays(tracker: PublicTracker) {
+  // Validate the entire public record before splitting it into views.
+  const all = recentPlays(tracker)
+  return { all, me: all.filter(p => p.side === 'me'), opponent: all.filter(p => p.side === 'opponent') }
+}
+
+const playSides = { all: '全部', me: '己方', opponent: '对方' }
+type PlaySide = keyof typeof playSides
+
+function PlayHistory({ plays, name, inspector, totals }: {
+  plays: ReturnType<typeof publicPlays>
+  name: (id: string) => string
+  inspector: ReturnType<typeof useCardInspector>
+  totals: (side: PublicPlay['side']) => React.ReactNode
+}) {
+  const group = React.useId()
+  const [side, select] = useState<PlaySide>('all')
+  const rows = plays[side]
+  return <>
+    <div className="play-filter" role="radiogroup" aria-label="按打出方筛选">
+      {(['all', 'me', 'opponent'] as const).map(value =>
+        <label key={value}>
+          <input type="radio" name={group} value={value} checked={side === value}
+            onChange={() => { inspector.dismiss(); select(value) }} />
+          <span>{playSides[value]} {plays[value].length}</span>
+        </label>)}
+    </div>
+    {rows.length > 0
+      ? <ol className="play-history" key={side} tabIndex={0}
+        aria-label={side === 'all' ? '已确认出牌，从新到旧' : `${playSides[side]}已确认出牌，从新到旧`}>
+        {rows.map(({ turn, side: player, card_id }, i) => {
+          const index = rows.length - i - 1
+          return <li key={index}>
+            <span>{turn === null ? '回合未知' : `第 ${turn} 回合`}</span>
+            <b data-side={player}>{playSides[player]}</b>
+            {inspector.label(card_id, name(card_id), `play-${side}-${index}`)}
+          </li>
+        })}
+      </ol>
+      : <p role="status">暂无{playSides[side]}出牌明细，可查看下方汇总。</p>}
+    <details className="play-totals" onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
+      <summary>按牌名汇总</summary>
+      {side !== 'opponent' && totals('me')}
+      {side !== 'me' && totals('opponent')}
+    </details>
+  </>
+}
+
 export function TurnStrip({ tracker, turn, live }: { tracker: PublicTracker; turn: number; live: boolean }) {
   const { elapsed_seconds, board_attack, fatigue } = tracker
   return <div className="turn-strip">
@@ -126,9 +174,9 @@ export function TurnStrip({ tracker, turn, live }: { tracker: PublicTracker; tur
   </div>
 }
 
-export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, pinned, snapshot, draws }: {
+export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, pinned, snapshot, draws, playScope }: {
   tracker: PublicTracker; turn: number; live: boolean; reference?: ReferenceState; referenceFailed?: boolean
-  pinned?: boolean; snapshot?: string; draws?: DrawEvent[]
+  pinned?: boolean; snapshot?: string; draws?: DrawEvent[]; playScope?: string
 }) {
   const [layout, chooseLayout, temporary] = useDeckSetting('hs-copilot.deck-layout.v1', ['auto', 'compact', 'table'])
   const [include, chooseDepleted, unsaved] = useDeckSetting('hs-copilot.depleted.v1', ['hide', 'show'])
@@ -151,15 +199,18 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   const rows = [...cards, ...empty].sort((a, b) =>
     cost(a.card_id) - cost(b.card_id) || name(a.card_id).localeCompare(name(b.card_id), 'zh-CN'))
   const compact = layout === 'compact' || (layout === 'auto' && rows.length > 10)
-  const inspector = useCardInspector(JSON.stringify([snapshot, live, manual, compact, estimate, include]))
+  const inspector = useCardInspector(JSON.stringify([snapshot, playScope, live, manual, compact, estimate, include]))
   const recent = live && draws ? draws : []
-  const history = recentPlays(tracker)
+  const plays = publicPlays(tracker)
+  const history = plays.all
   const drawText = recent.map(e => name(e.card_id)).join('、')
   const rowStyle = (row: Odds) => ({
     className: row.remaining === 0 ? 'depleted' : undefined,
     'data-drawn': recent.some(e => e.card_id === row.card_id) || undefined,
   })
-  function played(side: string, counts?: Record<string, number>) {
+  function played(player: PublicPlay['side']) {
+    const side = playSides[player]
+    const counts = player === 'me' ? tracker.own_played_counts : tracker.opponent_played_counts
     const entries = Object.entries(counts ?? {})
     return <p className="played-cards">{side} · {entries.length ? entries.map(([id, n], i) =>
       <React.Fragment key={id}>{i > 0 && '、'}{inspector.label(id, name(id), side, n)}</React.Fragment>
@@ -244,19 +295,11 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
       {tracker.play_history != null && <p><small>
         {history.length === 0 && (!Array.isArray(tracker.play_history) || tracker.play_history.length > 0)
           ? '逐条记录无法核对，仅显示汇总。'
-          : '仅列本次同步中确认牌名的打出。重连后可能缺少早期记录。'}
+          : '明细只统计已确认牌名的出牌。重连后可能缺少早期记录。'}
       </small></p>}
-      {history.length > 0 && <ol className="play-history" tabIndex={0} aria-label="已确认出牌，从新到旧">
-        {history.map(({ turn, side, card_id }, i) => {
-          const index = history.length - i - 1
-          return <li key={index}>
-            <span>{turn === null ? '回合未知' : `第 ${turn} 回合`}</span>
-            <b data-side={side}>{side === 'me' ? '己方' : '对方'}</b>
-            {inspector.label(card_id, name(card_id), `play-${index}`)}
-          </li>
-        })}
-      </ol>}
-      {played('己方', tracker.own_played_counts)}{played('对方', tracker.opponent_played_counts)}
+      {history.length > 0
+        ? <PlayHistory key={playScope} plays={plays} name={name} inspector={inspector} totals={played} />
+        : <>{played('me')}{played('opponent')}</>}
     </details>
     {inspector.popup}
   </section>
