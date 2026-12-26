@@ -55,6 +55,11 @@ def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter,
     exact = (exact and size is not None and bool(deck.card_ids) and deck.complete and fresh and not adapter.state.game_over
              and sum(counts.values()) == size
              and not adapter.awaiting_player and not adapter.waiting_first_options and not adapter.parse_error)
+    # Uniform draws depend on the number of copies, not on card identity.
+    odds = {
+        copies: (hand_probability(copies, size, 1), hand_probability(copies, size, draws))
+        for copies in set(counts.values())
+    } if exact else {}
     return {
         "deck_size": size, "draws": draws, "exact": exact,
         "known_remaining": sum(counts.values()) if deck.card_ids else None,
@@ -63,10 +68,24 @@ def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter,
         "depleted": sorted(set(deck.card_ids) - counts.keys()) if exact else [],
         "cards": [
             {"card_id": cid, "remaining": copies,
-             "next_draw": hand_probability(copies, size, 1) if exact else None,
-             "within_draws": hand_probability(copies, size, draws) if exact else None}
+             "next_draw": odds[copies][0] if exact else None,
+             "within_draws": odds[copies][1] if exact else None}
             for cid, copies in sorted(counts.items()) if deck.card_ids
         ],
+    }
+
+
+def _draw_odds(remaining: dict[str, Any]) -> dict[str, dict[str, float]]:
+    """Expand only the overlay snapshot, reusing its default draw horizon."""
+    if not remaining["exact"]:
+        return {}
+    groups = {row["remaining"]: row["within_draws"] for row in remaining["cards"] if row["remaining"] > 0}
+    return {
+        str(copies): {
+            str(n): default if n == remaining["draws"] else hand_probability(copies, remaining["deck_size"], n)
+            for n in range(2, 11)
+        }
+        for copies, default in groups.items()
     }
 
 
@@ -113,6 +132,7 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
             "own_played_counts": _count_card_ids(own_played),
             "known_remaining_in_loaded_deck": remaining["known_remaining"],
             "remaining_deck": remaining,
+            "draw_odds": _draw_odds(remaining),
             "draw_epoch": adapter.draw_epoch if track_draws else None,
             "recent_draws": adapter.recent_draws if track_draws else [],
             **({"manual_reference": True} if adapter.manual_reference else {}),
