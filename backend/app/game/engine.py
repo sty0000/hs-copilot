@@ -4,6 +4,7 @@ import json
 import math
 import re
 import time
+from collections import deque
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Iterable
@@ -423,6 +424,7 @@ class StreamingStateAdapter:
 
     def __init__(self) -> None:
         self._game_number = 0
+        self.draw_epoch = 0
         self.tracker_only = False
         self.mode_epoch = 0
         self.state_revision = 0
@@ -456,6 +458,9 @@ class StreamingStateAdapter:
         self._spectating = False
         self.parse_error = False
         self.instances = CardInstances()
+        self.draw_epoch += 1
+        self._pending_draws: set[int] = set()
+        self._recent_draws: deque[tuple[int, str]] = deque(maxlen=10)
         self._deck_draws: set[int] = set()
         self._concealed_ids: set[int] = set()
         self._non_original: set[int] = set()
@@ -479,6 +484,16 @@ class StreamingStateAdapter:
         self._player_entities: dict[int, int] = {}
         self._my_player_id: int | None = None
         self._terminal_states: dict[int, set[int]] = {}
+
+    @property
+    def recent_draws(self) -> list[dict[str, int | str]]:
+        """Return confirmed friendly draws in confirmation order, without entity IDs."""
+        return [{"seq": seq, "card_id": cid} for seq, cid in self._recent_draws]
+
+    def _record_draw(self, card_id: str) -> None:
+        if not (self.state.game_over or self.parse_error or self.awaiting_player or self.waiting_first_options):
+            seq = self._recent_draws[-1][0] + 1 if self._recent_draws else 1
+            self._recent_draws.append((seq, card_id))
 
     def power_outcome(self) -> str:
         """Read only final player tags, never guess from health or the opponent."""
@@ -738,7 +753,19 @@ class StreamingStateAdapter:
             origin = "generated"
         if zone == "PLAY" and previous and previous.zone == "PLAY" and previous.controller == owner:
             return
+        # Compact replays can omit the initial deck, but an observed prior zone
+        # must agree with the DRAW. Never infer a draw from current hand contents.
+        self._pending_draws.discard(eid)
+        from_deck = (previous.controller == "me" and previous.zone == "DECK" if previous
+                     else origin_hint != "generated" and event.get("origin") in (None, "deck")
+                     and not event.get("creator") and not event.get("copied_from_entity_id"))
+        drawn = (self._hslog_parser is None and source == "DECK" and from_deck and owner == "me"
+                 and event.get("visible", True) in (True, "true", "1")
+                 and event.get("controller") in (None, "me", "self", 1, "1")
+                 and event.get("transformed", False) in (False, "false", "0"))
         item = self.instances.move(eid, cid, owner, zone, self.state.turn, origin=origin)
+        if drawn and cid and item.card_id == cid:
+            self._record_draw(cid)
         self.sync_deck_size()
         if zone == "PLAY":
             eligible = (explicit and ((was_in_hand and eid in self._deck_draws) or origin_hint == "deck")
@@ -891,6 +918,7 @@ class StreamingStateAdapter:
             if self._entity_tags.get(eid):
                 self.live_evidence.stale_instances.add(eid)
             if isinstance(packet, packets.ChangeEntity):
+                self._pending_draws.discard(eid)
                 self._non_original.add(eid)
                 self.live_evidence.stale_instances.add(eid)
             self._entity_tags.setdefault(eid, {}).update(initial_tags(packet))
@@ -1023,6 +1051,7 @@ class StreamingStateAdapter:
         if tag == T.ZONE and previous_zone == Zone.PLAY and value in (Zone.HAND, Zone.DECK):
             self.live_evidence.stale_instances.add(eid)
         if tag in (T.ZONE, T.CONTROLLER) and tags.get(tag) and tags[tag] != value:
+            self._pending_draws.discard(eid)
             tags.pop(T.ZONE_POSITION, None)
         if tag == T.ZONE and previous_zone != value and value in (Zone.HAND, Zone.DECK, Zone.SECRET):
             # This can precede perspective binding. Moving to PLAY alone does
@@ -1030,6 +1059,11 @@ class StreamingStateAdapter:
             self._concealed_ids.add(eid)
         if tag == T.ZONE and previous_zone == Zone.DECK and value == Zone.HAND:
             self._deck_draws.add(eid)
+            # A SHOW_ENTITY can follow the zone change in a later poll. Only
+            # bind a pending draw if we knew the perspective at the transition.
+            if (self._zone_snapshot_ready and not self.waiting_first_options
+                    and self._my_player_id is not None and tags.get(T.CONTROLLER) == self._my_player_id):
+                self._pending_draws.add(eid)
         if tag == T.CONTROLLER and tags.get(tag) and tags[tag] != value:
             self._hand_arrivals.pop(eid, None)
             if previous_zone == Zone.HAND:
@@ -1047,6 +1081,7 @@ class StreamingStateAdapter:
                              T.REAL_TIME_TRANSFORM):
             self._non_original.add(eid)
             if tag != T.CREATOR:
+                self._pending_draws.discard(eid)
                 self.live_evidence.stale_instances.add(eid)
             if tag in (T.CREATOR, T.COPIED_FROM_ENTITY_ID):
                 self._opponent_plays.pop(eid, None)
@@ -1134,6 +1169,9 @@ class StreamingStateAdapter:
             before = (existing.zone, existing.controller, existing.origin) if existing else None
             item = self.instances.move(eid, card_id, "me" if own else "opponent",
                                        Zone(zone).name, self._entered_turn.get(eid, self.state.turn), origin=origin)
+            if own and zone == Zone.HAND and eid in self._pending_draws and card_id and item.card_id == card_id:
+                self._pending_draws.remove(eid)
+                self._record_draw(card_id)
             if not own and zone == Zone.HAND:
                 # A zone move may precede identification of the local player.
                 # CREATOR describes origin, not necessarily the most recent draw.

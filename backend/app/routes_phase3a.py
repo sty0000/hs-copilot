@@ -46,7 +46,7 @@ def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter,
         # Suppress the automatic list and odds, but keep the measured zone size.
         # Only the local reference route can read the temporary projection.
         return {"deck_size": adapter.public_deck_size, "draws": draws, "exact": False,
-                "known_remaining": None, "cards": []}
+                "known_remaining": None, "cards": [], "depleted": []}
     deck = mode_adapter.state.decks
     counts, exact = adapter.instances.remaining(deck.card_ids)
     size = adapter.public_deck_size
@@ -58,6 +58,9 @@ def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter,
     return {
         "deck_size": size, "draws": draws, "exact": exact,
         "known_remaining": sum(counts.values()) if deck.card_ids else None,
+        # Only the initial list defines what can be exhausted. Keep zero rows
+        # separate from live copies and their probability groups.
+        "depleted": sorted(set(deck.card_ids) - counts.keys()) if exact else [],
         "cards": [
             {"card_id": cid, "remaining": copies,
              "next_draw": hand_probability(copies, size, 1) if exact else None,
@@ -73,6 +76,8 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
     own_played = list(getattr(state, "own_played_cards", state.played_cards))
     opponent_played = list(getattr(state, "opponent_played_cards", []))
     remaining = remaining_deck(adapter, mode_adapter)
+    track_draws = not (adapter.parse_error or adapter.awaiting_player or adapter.waiting_first_options
+                        or state.game_over)
     gated_summary = None if adapter.tracker_only else adapter.last_gated_summary
     if gated_summary is not None and (gated_summary.get("match_id") != state.match_id
                                       or gated_summary.get("state_revision") != revision):
@@ -108,6 +113,8 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
             "own_played_counts": _count_card_ids(own_played),
             "known_remaining_in_loaded_deck": remaining["known_remaining"],
             "remaining_deck": remaining,
+            "draw_epoch": adapter.draw_epoch if track_draws else None,
+            "recent_draws": adapter.recent_draws if track_draws else [],
             **({"manual_reference": True} if adapter.manual_reference else {}),
             **adapter.counters.snapshot(adapter),
             "opponent_played_count": len(opponent_played),

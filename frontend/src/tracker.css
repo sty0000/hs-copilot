@@ -65,6 +65,17 @@
   padding: 0 5px 0 0; background: #172233; border-bottom: 1px solid #0f1622;
 }
 .deck-grid li:hover { background: #233651; }
+.draw-tools {
+  display: flex; align-items: center; gap: 8px; padding: 4px 9px; min-height: 25px;
+  font-size: 11px; color: #a9bcd5;
+}
+.draw-tools span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.draw-tools strong { color: #84ebcc; font-size: 12px; }
+.draw-tools label { display: flex; align-items: center; gap: 5px; margin-left: auto; white-space: nowrap; cursor: pointer; }
+.draw-tools input { margin: 0; accent-color: #73dbb5; }
+.tracker-panel .depleted { color: #9daec7; background: #0c121c; }
+.tracker-panel .depleted :is(b, td:nth-child(3)) { color: #98a7bd; }
+.tracker-panel [data-drawn] { color: #a1f6dc; background: #163b3e; box-shadow: inset 3px 0 #72dbb7; }
 .deck-grid li span:first-child {
   color: #c1ddff; font-weight: 600; min-width: 22px; text-align: center; background: #203959; line-height: 18px;
 }

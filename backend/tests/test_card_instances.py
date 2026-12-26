@@ -28,20 +28,44 @@ def test_same_name_generated_bounce_shuffle_and_duplicate_events():
         return next((row["remaining"] for row in report["cards"] if row["card_id"] == "A"), 0)
 
     assert move("DRAW", 10) == move("DRAW", 10) == 1
+    assert not remaining_deck(adapter, modes)["depleted"]
     assert move("GENERATE", 11) == 1
     assert move("PLAY_CARD", 11) == 1
     assert adapter.state.own_drawn_cards == ["A"]
     assert move("DRAW", 12) == move("PLAY_CARD", 10) == 0
+    assert remaining_deck(adapter, modes)["depleted"] == ["A"]
     adapter.apply("TURN_START turn=4")
     assert move("RETURN_TO_HAND", 10) == move("PLAY_CARD", 10) == 0
     assert adapter.instances.cards[10].entered_turn == 4
     assert move("SHUFFLE_INTO_DECK", 11) == move("SHUFFLE_INTO_DECK", 11) == 1
+    assert not remaining_deck(adapter, modes)["depleted"]
     assert move("SHUFFLE_INTO_DECK", 10) == 2
     assert move("DRAW", 11) == 1
     assert move("DRAW", 10) == 0
+    assert remaining_deck(adapter, modes)["depleted"] == ["A"]
     assert len(adapter.state.hand) == 3
     adapter.apply("GAME_START match_id=next")
     assert not adapter.instances.cards and not adapter.state.hand
+
+
+def test_depleted_only_for_verified_starting_cards_and_never_a_probability_row():
+    adapter, modes = setup_deck()
+    for eid, cid in enumerate(("A", "B", "C", "A", "D"), 1):
+        adapter.apply(f"DRAW entity_id={eid} card_id={cid}")
+    adapter.apply("GENERATE entity_id=6 card_id=EXTRA")
+    adapter.apply("SHUFFLE_INTO_DECK entity_id=6 card_id=EXTRA")
+    assert remaining_deck(adapter, modes)["cards"] == [
+        {"card_id": "EXTRA", "remaining": 1, "next_draw": 1.0, "within_draws": 1.0}
+    ]
+    adapter.apply("DRAW entity_id=6 card_id=EXTRA")
+    deck = remaining_deck(adapter, modes)
+    assert deck["exact"] and deck["depleted"] == list("ABCD")
+    assert not deck["cards"] and deck["deck_size"] == 0
+    for key, value in (("log_health", "stale"), ("deck_unavailable", True), ("parse_error", True)):
+        before = getattr(adapter, key)
+        setattr(adapter, key, value)
+        assert remaining_deck(adapter, modes)["depleted"] == []
+        setattr(adapter, key, before)
 
 
 def test_opponent_draw_is_anonymous_and_does_not_change_our_odds():

@@ -23,6 +23,40 @@ const render = (tracker, props) => renderToStaticMarkup(createElement(TrackerPan
 const grid = 'class="deck-grid"'
 afterEach(() => vi.unstubAllGlobals())
 
+it.each(['table', 'compact'])('shows exhausted originals separately from %s odds and highlights drawn copies', layout => {
+  const tracker = fixture()
+  tracker.remaining_deck.depleted = ['GONE']
+  tracker.faces.GONE = { name: '耗尽样本', cost: 4 }
+  const draws = [{ seq: 1, card_id: 'C1' }, { seq: 2, card_id: 'GONE' }, { seq: 3, card_id: 'GONE' }]
+  const initial = render(tracker, { draws })
+  expect(initial).not.toContain('×0')
+  expect(initial).toContain('刚抽到 · 卡牌1、耗尽样本、耗尽样本')
+  expect(initial.match(/data-drawn=/g)).toHaveLength(1)
+  vi.stubGlobal('localStorage', { getItem: key => key === 'hs-copilot.depleted.v1' ? 'show' : layout })
+  const all = render(tracker, { draws })
+  expect(all).toContain('剩余牌表 · 15 种')
+  expect(all).toContain('×0')
+  expect(all.match(/data-drawn=/g)).toHaveLength(2)
+  expect(all).toContain('class="depleted"')
+  expect(all).toContain('4.5%')
+  expect(all).not.toContain('余 0')
+  expect(all.indexOf('title="耗尽样本"')).toBeLessThan(all.indexOf('title="卡牌1"'))
+  expect(render(tracker, { draws, live: false })).not.toMatch(/刚抽到|耗尽样本|显示耗尽牌|data-drawn/)
+  expect(render({ ...tracker, manual_reference: true })).not.toMatch(/耗尽样本|显示耗尽牌/)
+  tracker.remaining_deck.exact = false
+  expect(render(tracker)).not.toMatch(/耗尽样本|显示耗尽牌/)
+})
+
+it('labels an empty deck even with exhausted names visible', () => {
+  vi.stubGlobal('localStorage', { getItem: () => 'show' })
+  const tracker = fixture(0)
+  tracker.remaining_deck.depleted = ['GONE']
+  const page = render(tracker)
+  expect(page).toContain('牌库已空')
+  expect(page).toContain('×0')
+  expect(page).not.toMatch(/%|余 0|1 种/)
+})
+
 it.each([11, 15, 30, 40])('keeps all %i distinct cards, including zero cost and unknown faces', kinds => {
   const page = render(fixture(kinds))
   expect(page).toContain(grid)

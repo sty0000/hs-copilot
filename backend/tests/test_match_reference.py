@@ -87,6 +87,8 @@ def match(power, tmp_path, monkeypatch, request):
 def test_match_reference_counts_only_main_cards_and_restores_auto(match, power):
     auto = match.get("/api/deck/remaining").json()
     assert auto["exact"] and all(row["card_id"].startswith("AUTO") for row in auto["cards"])
+    assert auto["depleted"] == ["C0", "C1", "C2"]
+    assert match.get("/api/state").json()["live_tracker"]["faces"]["C0"] == {"name": "Face0", "cost": 0}
     size = auto["deck_size"] + 3
     before = read(match)
     assert before["eligible"] and not before["active"]
@@ -103,11 +105,15 @@ def test_match_reference_counts_only_main_cards_and_restores_auto(match, power):
     assert not main.router.inference_enabled
     for public in (state["live_tracker"]["remaining_deck"], match.get("/api/deck/remaining").json()):
         assert not public["exact"] and public["cards"] == [] and public["deck_size"] == size - 3
+        assert public["depleted"] == []
     assert all(token not in json.dumps(state) for token in ("PRIVATE", "Face10", '"C10"', code(size)))
     assert select(match, None)["active"] is False
     assert match.get("/api/deck/remaining").json() == auto
     previous = select(match, code(size))
     append(match, power, *draw(9))
+    tracker = match.get("/api/state").json()["live_tracker"]
+    assert tracker["recent_draws"] == [{"seq": 1, "card_id": "C3"}]
+    assert tracker["faces"] == {"C3": {"name": "Face3", "cost": 3}}
     assert sum(row["remaining"] for row in read(match)["cards"]) == size - 4
     assert match.post(URL, headers=LOCAL, json=change(previous, None)).status_code == 409
     assert read(match)["active"]
