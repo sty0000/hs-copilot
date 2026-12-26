@@ -7,6 +7,20 @@ $env:PYTHONPATH = "backend"
 .\.venv\Scripts\python.exe -m hs_benchmark.ablation --output scores.json --prompts prompts.json --mirror-pairs 8 --seed 5
 ```
 
+## 单独检查候选召回
+
+```powershell
+$env:PYTHONPATH = "backend"
+.\.venv\Scripts\python.exe -m hs_benchmark.ablation --recall --output recall.json
+```
+
+`--recall` 单独使用，不接收提示导出、回答或镜像对战。输出 `planner-recall-v1`，连续测量三批，每批按 K 为 1、3、5 重新规划。每个 K 分开报告 17 道原题和全部 15 道有手牌的首牌降级题（`all_partial`）。`fixed_partial` 按 `FIXED_PROBES` 复用其中固定 11 题的同一次结果。每组的 `gate3_case_ids` 列出实际进入无回答桩的题号，单独统计两臂提示满足配对条件的题。批次重复不增加独立题数。
+
+- 每题的 `trace` 记录 DFS 和候选筛选计数。按返回顺序在完整原题上独立复演所有路线，`wins` 记录我方存活且对手阵亡的结果。复演命中不赋予降级路线斩杀认证。
+- `reachable_rate` 和 `top1_rate` 只在可斩杀题中统计至少一条命中和规划器首条命中的比例。含陷阱题的全组另计 `any_correct`、`top1_correct`、`gate_correct`，分别表示有匹配标注的候选、首条匹配、门控最终选择匹配的题数。分母为空时比例为 null。
+- `gate3_attempts` 按实际调用无回复桩的题数统计。K 为 1 时仅给门控一条候选。逐题保留实际门控结果和回退原因。顶层 `partial_hand_probe` 另跑一次旧协议的 K 为 3 的对照，`eligible` 只统计可导出成对提示的题目。无真实回答时配对收益为 null。
+- `latency_ms` 以各组逐题耗时的最近秩报告 p50 和 p95。搜索、风险计算分别计时，总耗时从开始规划到门控返回，含构造公开场面和离线桩，不含独立评分。`search_timeouts` 统计规划超时。离线无局面更新，过期响应数 `stale_responses` 为 null。
+
 ## 如何解读
 
 - `puzzles` 用 classic v1 和 v2 的 17 道固定题。规则策略用内置节奏启发式逐步出招，上限 64 步。Beam 取 `plan_routes` 首选，包含优先搜斩杀的 DFS，默认宽度 8、深度 3、时间预算约 220 ms。CVaR 使用同一批至多 3 条候选，保留 Gate 1 完整匹配的斩杀，否则按默认风险情景的 `j_risk` 排序。逐步独立复演全部原始候选，遇到空候选、非法动作、结束回合或终局后继续行动时直接报错。不接入实战牌表或对手后验。
