@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Activity, AlertTriangle, BrainCircuit, Check, Copy, Gauge, Library, PackageOpen, Plus, Radio, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Swords, Trash2, Upload } from 'lucide-react'
 import { motion } from 'framer-motion'
-import { TrackerPanel, type PublicTracker } from './TrackerPanel'
+import { TrackerPanel, TurnStrip, type PublicTracker } from './TrackerPanel'
 import { CoachPanel } from './Coach'
 import { MatchHistory } from './MatchHistory'
 import { notifyTrackerMode, subscribeTrackerMode, trackerModeSnapshot, useTrackerMode } from './TrackerMode'
@@ -528,13 +528,16 @@ export function Overlay() {
       纯记牌模式 <small>{switching ? '切换中' : state.tracker_only ? '模型与战术建议已关闭' : '仅本次服务有效'}</small>
     </label>
     {switchError && <div role="alert" className="notice">切换失败，请确认服务状态</div>}
-    <TrackerRow tracker={tracker} live={live} ready={ready} />
+    <div className="tracker-pinned">
+      <TrackerRow tracker={tracker} live={live} ready={ready} />
+      {pure && <TurnStrip turn={state.turn} live={live} tracker={tracker} />}
+    </div>
     {ready && <div className="notice">{message}</div>}
     {pause && <div className="notice" role="status">{pause}</div>}
     {ready && overlayAnalysis}
     {ready && analysis !== fallback && <RouteRisk route={analysis.routes[0]} />}
     {!pure && modeSelector}
-    <TrackerPanel tracker={tracker} turn={state.turn} live={live} reference={reference} referenceFailed={failed} />
+    <TrackerPanel tracker={tracker} turn={state.turn} live={live} reference={reference} referenceFailed={failed} pinned={pure} />
     {!pure && <section className="state-row"><div className="mana"><span className="eyebrow">法力</span><strong>{live ? publicCount(state.mana) : '—'}</strong></div><div><span className="eyebrow">翻盘估计分（0–1）</span><strong>{ready ? estimateScore(analysis.play_to_outs?.win_probability)?.toFixed(2) ?? '未知' : '—'}</strong></div></section>}
     {packVisible && <section className="pack-panel"><div className="card-title"><PackageOpen /> 开包保底 <select value={packType} onChange={event => setPackType(event.target.value)}><option value="standard">标准卡包</option><option value="golden">金色卡包</option></select><button onClick={() => void loadPack()}><RefreshCw size={13} /></button></div><PityLine title="下一包史诗" value={probabilities?.epic} /><PityLine title="下一包传说" value={probabilities?.legendary} /><input ref={fileInput} className="file-input" type="file" accept="image/png,image/jpeg,image/webp" onChange={event => void scanFile(event.target.files?.[0])} /><div className="button-row"><button onClick={() => fileInput.current?.click()}><Upload size={13} /> ROI 扫一包</button><button onClick={() => void recordPack([{ rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'rare' }])}>4白1蓝</button><button onClick={() => void recordPack([{ rarity: 'epic' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1紫4白</button><button onClick={() => void recordPack([{ rarity: 'legendary' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1橙4白</button></div>{scanCandidates.length > 0 && <div className="scan-results">{scanCandidates.map((candidate, index) => <label key={index}>槽位 {index + 1}：<select value={candidate.rarity} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, rarity: event.target.value } : item))}><option value="common">普通</option><option value="rare">稀有</option><option value="epic">史诗</option><option value="legendary">传说</option></select><label><input type="checkbox" checked={!!candidate.golden} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, golden: event.target.checked } : item))} /> 金色</label></label>)}<button onClick={() => void recordScan()}>确认并记包</button></div>}</section>}
     {!pure && <>

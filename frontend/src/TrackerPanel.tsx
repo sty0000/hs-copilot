@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useState } from 'react'
 import type { ReferenceState } from './deckReference'
 import './tracker.css'
 
@@ -26,14 +26,60 @@ export type PublicTracker = {
   secret_slots?: { candidates: Trigger[]; excluded: Trigger[] }[]
 }
 
-const odds = (value: number | null) => value == null ? '—' : (value * 100).toFixed(1) + '%'
+const probability = (value: number | null): value is number => value != null && Number.isFinite(value) && value >= 0 && value <= 1
+const odds = (value: number | null) => probability(value) ? (value * 100).toFixed(1) + '%' : '—'
 const pair = (values?: number[]) => values?.join(' / ') ?? '—'
 const clock = (sec: number) => [Math.floor(sec / 60), sec % 60].map(n => String(n).padStart(2, '0')).join(':')
 
-export function TrackerPanel({ tracker, turn, live, reference, referenceFailed }: {
+const layoutKey = 'hs-copilot.deck-layout.v1'
+type Layout = 'auto' | 'compact' | 'table'
+
+function readLayout(): Layout {
+  try {
+    const value = localStorage.getItem(layoutKey)
+    if (value === 'compact' || value === 'table') return value
+  } catch { /* Keep the layout switch usable without storage. */ }
+  return 'auto'
+}
+
+function groupedOdds(rows: Odds[]) {
+  // For uniform draws without replacement the odds depend only on copies left.
+  const groups = new Map<number, Odds>()
+  for (const row of rows) {
+    const prior = groups.get(row.remaining)
+    if (!Number.isSafeInteger(row.remaining) || row.remaining <= 0 ||
+        !probability(row.next_draw) || !probability(row.within_draws) || row.within_draws < row.next_draw ||
+        (prior && (prior.next_draw !== row.next_draw || prior.within_draws !== row.within_draws))) return []
+    groups.set(row.remaining, row)
+  }
+  return [...groups.values()].sort((a, b) => a.remaining - b.remaining)
+}
+
+export function TurnStrip({ tracker, turn, live }: { tracker: PublicTracker; turn: number; live: boolean }) {
+  const { elapsed_seconds, board_attack, fatigue } = tracker
+  return <div className="turn-strip">
+    <b>第 {turn} 回合 · {live && elapsed_seconds != null ? clock(elapsed_seconds) : '—'}</b>
+    <span title="己方 / 对方随从面板攻击力">场攻 {pair(board_attack)}</span>
+    <span title="己方 / 对方疲劳计数">疲劳 {pair(fatigue)}</span>
+  </div>
+}
+
+export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, pinned }: {
   tracker: PublicTracker; turn: number; live: boolean; reference?: ReferenceState; referenceFailed?: boolean
+  pinned?: boolean
 }) {
-  const { elapsed_seconds, board_attack, fatigue, held_cards = [], secret_slots = [] } = tracker
+  const [layout, setLayout] = useState(readLayout)
+  const [temporary, setTemporary] = useState(false)
+  function chooseLayout(value: Layout) {
+    setLayout(value)
+    try {
+      localStorage.setItem(layoutKey, value)
+      setTemporary(false)
+    } catch {
+      setTemporary(true)
+    }
+  }
+  const { held_cards = [], secret_slots = [] } = tracker
   const manual = tracker.manual_reference
   const estimate = manual && live && reference?.active && reference.eligible &&
     reference.cards.reduce((n, card) => n + card.remaining, 0) === tracker.zone_counts?.own_deck
@@ -47,20 +93,40 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed }
     cost(a.card_id) - cost(b.card_id) || name(a.card_id).localeCompare(name(b.card_id), 'zh-CN'))
   const played = (counts: Record<string, number> = {}) =>
     Object.entries(counts).map(([id, n]) => name(id) + (n > 1 ? ' ×' + n : '')).join('、') || '暂无'
-  const visibleOdds = live && deck?.exact
+  const compact = layout === 'compact' || (layout === 'auto' && rows.length > 10)
+  const groups = live && deck?.exact === true && Number.isSafeInteger(deck.draws) && deck.draws >= 1
+    ? groupedOdds(rows) : []
+  const visibleOdds = groups.length > 0
   const referenceNotice = !live ? '等待日志恢复同步' : reference?.reason ||
     (referenceFailed ? '手选牌表读取失败，正在重试' : estimate ? '牌库已空' : '正在核对手选牌表')
   const ordered = tracker.hand_order_known === true && tracker.zone_counts?.opponent_hand === held_cards.length
   const slots = ordered ? held_cards : [...held_cards].sort((a, b) => b.turns - a.turns)
   return <section className="tracker-panel" aria-label="公开记牌">
-    <div className="turn-strip">
-      <b>第 {turn} 回合 · {live && elapsed_seconds != null ? clock(elapsed_seconds) : '—'}</b>
-      <span title="己方 / 对方随从面板攻击力">场攻 {pair(board_attack)}</span>
-      <span title="己方 / 对方疲劳计数">疲劳 {pair(fatigue)}</span>
-    </div>
-    <details open>
-      <summary>剩余牌表 <small>{manual ? '本局手选 · 仅估算' : !live ? '上次快照' : !deck?.exact ? '牌表待核实' : '均匀抽牌概率'}</small></summary>
-      {rows.length > 0 ? <div className="deck-scroll">
+    {!pinned && <TurnStrip turn={turn} live={live} tracker={tracker} />}
+    <details open className="deck-list">
+      <summary>剩余牌表{rows.length > 0 && ` · ${rows.length} 种`} <small>{manual ? '本局手选 · 仅估算'
+        : !live ? '上次快照' : visibleOdds ? '均匀抽牌概率' : deck?.exact && !rows.length ? '牌库已空' : '牌表待核实'}</small></summary>
+      <select className="deck-layout" aria-label="余牌布局" value={layout}
+        onChange={e => chooseLayout(e.target.value as Layout)}>
+        <option value="auto">自动</option><option value="compact">双栏</option><option value="table">明细</option>
+      </select>
+      {temporary && <p role="status">布局仅本次生效。</p>}
+      {rows.length > 0 && compact ? <>
+        <ol className="deck-grid" aria-label="按费用从低到高，先左栏后右栏" tabIndex={0}
+          style={{ gridTemplateRows: `repeat(${Math.ceil(rows.length / 2)}, var(--row-height))` }}>
+          {rows.map(row => <li key={row.card_id}>
+            <span>{faces[row.card_id]?.cost ?? '—'}</span>
+            <span title={name(row.card_id)}>{name(row.card_id)}</span>
+            <b>×{row.remaining}</b>
+          </li>)}
+        </ol>
+        {visibleOdds && <div className="copy-odds" title="按每种牌的剩余张数，显示均匀不放回抽取时至少抽中一张的概率">
+          下抽 / {deck?.draws} 抽内
+          {groups.map(row => <span key={row.remaining}>
+            <b>余 {row.remaining}</b> {odds(row.next_draw)} / {odds(row.within_draws)}
+          </span>)}
+        </div>}
+      </> : rows.length > 0 ? <div className="deck-scroll">
         <table><thead><tr><th>费用</th><th>卡牌</th><th>余</th>{!manual && <><th>下抽</th><th>{deck?.draws} 抽内</th></>}</tr></thead>
           <tbody>{rows.map(row => <tr key={row.card_id}>
             <td>{faces[row.card_id]?.cost ?? '—'}</td><td title={name(row.card_id)}>{name(row.card_id)}</td>
