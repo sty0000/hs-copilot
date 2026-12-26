@@ -305,7 +305,10 @@ def test_gated_api_default_cvar_triggers_gate3_for_uncompiled_tier3(client, monk
     response = test_client.post(
         "/api/llm/analysis/gated",
         json={
-            "state": contested_payload(),
+            "state": {"mana": 1, "hand": [
+                {"card_id": "c_strong", "name": "强牌", "cost": 1, "attack": 5, "health": 5},
+                {"card_id": "TIER3_UNCOMPILED", "name": "三阶牌", "cost": 1, "attack": 1, "health": 1},
+            ]},
             "endpoint": "fake",
             "delta_close": 0.01,
             "tier3_card_ids": ["TIER3_UNCOMPILED"],

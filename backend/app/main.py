@@ -11,8 +11,7 @@ from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from app.analysis_state import AnalysisTicket
-from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, card_from_payload, monte_carlo_outs, plan_routes
+from app.game import StreamingStateAdapter, anti_lethal, monte_carlo_outs, plan_routes
 from app.knowledge import DATABASE_PATH, KnowledgeStore, ensure_data_dir, get_database_path
 from app.knowledge.secrets import SecretEncryptionError
 from app.knowledge.paths import TEMPLATE_DATABASE_PATH
@@ -20,7 +19,7 @@ from app.llm import AsyncDAG, DAGNode, LLMEndpoint, LLMRequest, LLMRouter, sched
 from app.llm.llama_manager import LlamaServerManager
 from app.logs import HearthstoneLogWatcher, LogModeAdapter
 from app.logs.live import LiveLogs
-from app.routes_phase3a import add_phase3a_routes, coach_guard, state_snapshot
+from app.routes_phase3a import add_phase3a_routes, begin_analysis, coach_guard, state_snapshot
 from app.training import qlora_config
 
 
@@ -100,12 +99,6 @@ class LogEventRequest(BaseModel):
     event: dict[str, Any] | str
 
 
-def state_from_payload(payload: dict[str, Any]) -> GameState:
-    def cards(items: list[dict[str, Any]]) -> list[Any]:
-        return [card_from_payload(item) for item in items]
-    return GameState(turn=int(payload.get("turn", 1)), mana=int(payload.get("mana", 1)), hero_health=int(payload.get("hero_health", 30)), opponent_health=int(payload.get("opponent_health", 30)), hand=cards(payload.get("hand", [])), board=cards(payload.get("board", [])), opponent_board=cards(payload.get("opponent_board", [])), deck_size=int(payload.get("deck_size", 30)), opponent_deck_size=int(payload.get("opponent_deck_size", 30)))
-
-
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     return {"status": "ok", "offline": True, "endpoint": router.active}
@@ -163,9 +156,9 @@ async def apply_log_event(request: LogEventRequest) -> dict[str, Any]:
 
 @app.post("/api/analyze", dependencies=[coach])
 async def analyze(request: AnalyzeRequest) -> dict[str, Any]:
-    ticket = AnalysisTicket.begin(adapter, request.state, request.analysis_request_id)
-    state = ticket.live_copy(adapter) if ticket.live else state_from_payload(request.state)
+    ticket, state = begin_analysis(adapter, mode_adapter, request.state, request.analysis_request_id)
     routes = plan_routes(state, request.strategy)
+    ticket.require_routes(routes)
     risk = anti_lethal(state)
     outs = monte_carlo_outs(state)
     return {**ticket.finish(adapter), "mode": request.mode, "routes": [route_to_dict(route) for route in routes], "anti_lethal": risk, "play_to_outs": {"win_probability": outs, "trials": 500, "method": "heuristic"}, "sources": ["effect_simulator", "beam_search", "anti_lethal"]}

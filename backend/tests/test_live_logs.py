@@ -101,7 +101,60 @@ def test_player_reference_updates_resources_and_only_game_turn_sets_clock():
     adapter.apply(record("TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1"))
     assert adapter.state.current_player == "opponent"
     adapter.apply(record("TAG_CHANGE Entity=FixturePlayer tag=CURRENT_PLAYER value=1"))
+    assert adapter.action_player == "unknown"  # Two active flags during handoff.
+    adapter.apply(record("TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=0"))
     assert adapter.state.current_player == "me"
+
+
+def test_turn_evidence_is_independent_of_perspective_and_lapses_on_handoff():
+    adapter = StreamingStateAdapter()
+    for line in [*opening(), *local_action()]:
+        adapter.apply(line)
+    assert not adapter.awaiting_player and adapter.action_player == "unknown"
+    adapter.apply(record("TAG_CHANGE Entity=3 tag=CURRENT_PLAYER value=1"))
+    assert adapter.action_player == "me"
+    revision = adapter.state_revision
+    adapter.apply(record("TAG_CHANGE Entity=3 tag=CURRENT_PLAYER value=0"))
+    assert adapter.action_player == "unknown" and adapter.state_revision > revision
+    adapter.apply(record("TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1"))
+    assert adapter.action_player == "opponent"
+    adapter.apply(record("CREATE_GAME"))
+    assert adapter.action_player == "unknown"
+
+
+def test_turn_and_player_changes_across_polls_do_not_reuse_old_evidence():
+    adapter = StreamingStateAdapter()
+    for line in [*opening(), *local_action(), record("TAG_CHANGE Entity=3 tag=CURRENT_PLAYER value=1")]:
+        adapter.apply(line)
+    assert adapter.action_player == "me"
+    adapter.apply(record("TAG_CHANGE Entity=1 tag=TURN value=4"))
+    adapter.apply(record("TAG_CHANGE Entity=3 tag=RESOURCES value=6"))
+    assert adapter.action_player == "unknown"
+    adapter.apply(record("TAG_CHANGE Entity=3 tag=CURRENT_PLAYER value=0"))
+    adapter.apply(record("TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1"))
+    assert adapter.action_player == "opponent"
+    adapter.apply("TURN_START turn=5 player=me")
+    assert adapter.action_player == "opponent"
+    # The flags can also precede the global turn marker.
+    adapter.apply(record("TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=0"))
+    adapter.apply(record("TAG_CHANGE Entity=3 tag=CURRENT_PLAYER value=1"))
+    adapter.apply(record("TAG_CHANGE Entity=1 tag=TURN value=5"))
+    assert adapter.action_player == "me"
+    adapter.apply(record("TAG_CHANGE Entity=1 tag=TURN value=6"))
+    assert adapter.action_player == "unknown"
+
+
+def test_simplified_turn_requires_explicit_player_and_cannot_survive_new_game():
+    adapter = StreamingStateAdapter()
+    assert adapter.action_player == "unknown"
+    adapter.apply("TURN_START turn=3 player=me")
+    assert adapter.action_player == "me"
+    adapter.apply("TURN_START turn=4")
+    assert adapter.action_player == "unknown"
+    adapter.apply("TURN_START turn=5 player=opponent")
+    assert adapter.action_player == "opponent"
+    adapter.apply("GAME_START match_id=other")
+    assert adapter.action_player == "unknown"
 
 
 def test_reconnect_counts_actual_slots_even_when_earlier_draws_are_missing():

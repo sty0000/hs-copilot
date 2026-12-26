@@ -47,6 +47,8 @@ class OfflineRouter(LLMRouter):
 def overlay(store):
     app, router = FastAPI(), OfflineRouter()
     adapter, mode = StreamingStateAdapter(), LogModeAdapter()
+    adapter.apply("TURN_START turn=1 player=me")
+    adapter.log_health = "live"
     add_phase3a_routes(app, get_store=lambda: store, adapter=adapter, mode_adapter=mode, router=router)
     with TestClient(app) as client:
         yield client, router, adapter, mode

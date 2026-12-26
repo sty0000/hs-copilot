@@ -4,7 +4,7 @@ import { Activity, AlertTriangle, BrainCircuit, Check, Copy, Gauge, Library, Pac
 import { motion } from 'framer-motion'
 import { TrackerPanel, type PublicTracker } from './TrackerPanel'
 import { CoachPanel } from './Coach'
-import { canAnalyze, LogHealth, logState } from './logHealth'
+import { canAnalyze, LogHealth, logState, turnPause, type LiveState } from './logHealth'
 import './styles.css'
 
 declare global { interface Window { hsCopilot?: { openDashboard: () => void; toggleOverlay: () => void; minimizeOverlay: () => void; closeOverlay: () => void; onAnalyze: (callback: () => void) => () => void; setIgnoreMouseEvents: (ignore: boolean) => void } } }
@@ -91,7 +91,9 @@ function gatedResult(result: GatedResponse): Analysis {
 export async function requestOverlayAnalysis(mode: number, state: Record<string, unknown>, kbContext = false,
     requestId: string = crypto.randomUUID()): Promise<Analysis> {
   if (state.tracker_only) throw new Error("纯记牌模式已停用分析")
-  const live = Number.isSafeInteger(state.state_revision)
+  const live = ['state_revision', 'log_status', 'tracker_only', 'live_tracker', 'completed_steps', 'analysis_request_id']
+    .some(field => field in state)
+  if (live && !canAnalyze(state)) throw new Error('实时局面不可分析，请刷新')
   const stamp = live ? { analysis_request_id: requestId } : {}
   const validate = (result: any) => {
     if (live && (result?.state_revision !== state.state_revision || result?.analysis_request_id !== requestId)) {
@@ -142,19 +144,27 @@ export function GateSummary({ decision }: { decision: GateDecision }) {
   </section>
 }
 
-type LiveStamp = { state_revision?: number; analysis_request_id?: string | null; match_id?: string }
+type LiveStamp = LiveState & { analysis_request_id?: string | null; match_id?: string }
+
+export function trackerSnapshot(snapshot: LiveStamp, reply: { tracker_only: boolean; state_revision: number }) {
+  // A mode acknowledgement has no board or active player for its revision.
+  return { ...snapshot, tracker_only: reply.tracker_only, state_revision: reply.state_revision,
+    current_player: reply.state_revision === snapshot.state_revision ? snapshot.current_player : 'unknown',
+    analysis_request_id: null }
+}
 
 export function currentAnalysis(snapshot: LiveStamp, latest: LiveStamp, token: string) {
   // HTTP can complete before the WebSocket echoes the new request ID. Reject
   // a third ID because another client has already superseded this request.
-  return snapshot.match_id === latest.match_id && snapshot.state_revision === latest.state_revision
+  return canAnalyze(latest) && snapshot.match_id === latest.match_id && snapshot.state_revision === latest.state_revision
     && (latest.analysis_request_id === snapshot.analysis_request_id || latest.analysis_request_id === token)
 }
 
-function Overlay() {
+export function Overlay() {
   const [analysis, setAnalysis] = useState(fallback), [state, setState] = useState<any>({ turn: 1, mana: 1, deck_size: 30, hand: [], completed_steps: [] }), [mode, setMode] = useState(0), [online, setOnline] = useState(false), [arenaText, setArenaText] = useState(''), [arenaPicks, setArenaPicks] = useState<any[]>([]), [packOpen, setPackOpen] = useState(false), [packType, setPackType] = useState('standard'), [pack, setPack] = useState<Pack | null>(null), [scanCandidates, setScanCandidates] = useState<any[]>([]), [message, setMessage] = useState('离线默认值；连接本机服务后显示实时数据')
   const fileInput = useRef<HTMLInputElement>(null)
   const stateRef = useRef(state)
+  const onlineRef = useRef(false)
   const modeRef = useRef(mode)
   const lastRequest = useRef(0)
   const displayedRequest = useRef<string | null>(null)
@@ -176,8 +186,7 @@ function Overlay() {
       const result = await post('/api/tracker/mode', { enabled })
       if (result.tracker_only !== enabled) throw new Error()
       if (result.state_revision < stateRef.current.state_revision) return
-      const updated = { ...stateRef.current, tracker_only: enabled, state_revision: result.state_revision,
-        analysis_request_id: null }
+      const updated = trackerSnapshot(stateRef.current, result)
       stateRef.current = updated
       setState(updated)
     } catch {
@@ -191,7 +200,7 @@ function Overlay() {
   const kbRef = useRef(false)
   const loadPack = useCallback(async () => { try { const response = await safeFetch(`/api/packs/stats?pack_type_id=${encodeURIComponent(packType)}`); setPack(response.packs?.[0] || null) } catch { setPack(null) } }, [packType])
   const runAnalysis = useCallback(async () => {
-    if (switchingRef.current || !canAnalyze(stateRef.current)) return
+    if (!onlineRef.current || switchingRef.current || !canAnalyze(stateRef.current)) return
     const requestId = ++lastRequest.current
     const token = crypto.randomUUID()
     const snapshot = stateRef.current
@@ -199,7 +208,7 @@ function Overlay() {
     setAnalysis(fallback)
     try {
       const result = await requestOverlayAnalysis(modeRef.current, snapshot, kbRef.current, token)
-      if (requestId !== lastRequest.current || !canAnalyze(stateRef.current)
+      if (requestId !== lastRequest.current || !onlineRef.current
           || !currentAnalysis(snapshot, stateRef.current, token)) return
       displayedRequest.current = token
       setAnalysis(result)
@@ -228,6 +237,8 @@ function Overlay() {
     let firstLive = true
     const accept = (next: typeof state, connected: boolean) => {
       if (disposed) return
+      // A queued frame can predate the tracker acknowledgement on this connection.
+      if (connected && onlineRef.current && next.state_revision < stateRef.current.state_revision) return
       if (!connected || !canAnalyze(next) || next.match_id !== stateRef.current.match_id
           || next.state_revision !== stateRef.current.state_revision
           || (displayedRequest.current && next.analysis_request_id !== displayedRequest.current)) {
@@ -237,11 +248,12 @@ function Overlay() {
         setMessage('点击重新分析或按 Alt+A')
       }
       stateRef.current = next
+      onlineRef.current = connected
       setState(next)
       setOnline(connected)
-      if (firstLive && connected && logState(next.log_status) === 'live') {
+      if (firstLive && connected && !switchingRef.current && canAnalyze(next)) {
         firstLive = false
-        if (modeRef.current === 0 && canAnalyze(next)) void runAnalysis()
+        if (modeRef.current === 0) void runAnalysis()
       }
     }
     const connect = () => {
@@ -279,6 +291,7 @@ function Overlay() {
     const unsub = window.hsCopilot?.onAnalyze(() => { void runAnalysis() })
     return () => {
       disposed = true
+      onlineRef.current = false
       lastRequest.current++
       window.clearTimeout(reconnectTimer)
       window.clearTimeout(heartbeatTimer)
@@ -295,6 +308,7 @@ function Overlay() {
   const renderAnalysis = () => { if (!analysis.analysis) return null; if (typeof analysis.analysis === 'string') return <p>{analysis.analysis}</p>; return <div><p><strong>裁判解读：</strong>{analysis.analysis.recommended}</p><p><strong>节奏：</strong>{analysis.analysis.tempo}</p><p><strong>防守：</strong>{analysis.analysis.defense}</p></div> }
   const risk = analysis.anti_lethal || fallback.anti_lethal
   const ready = online && !pure && canAnalyze(state)
+  const pause = online && !pure && logState(state.log_status) === 'live' && turnPause(state)
   const tracker: OverlayTracker = ready ? state.live_tracker || {} :
     { ...state.live_tracker, gate3: undefined, candidate_coverage: null }
   const packVisible = packOpen || state.game_mode === 'pack_opening', probabilities = pack?.golden_pack_policy === 'all_golden' ? pack?.probabilities?.golden : pack?.probabilities?.normal
@@ -318,6 +332,7 @@ function Overlay() {
     </label>
     {switchError && <div role="alert" className="notice">切换失败，请确认服务状态</div>}
     {ready && <div className="notice">{message}</div>}
+    {pause && <div className="notice" role="status">{pause}</div>}
     {ready && overlayAnalysis}
     {ready && analysis !== fallback && <section className={`risk ${risk.level}`}><div><span className="eyebrow">NEXT TURN THREAT</span><b>{percent(risk.risk)}</b></div><AlertTriangle size={20} /><div className="risk-bar"><i style={{ width: `${(risk.risk || 0) * 100}%` }} /></div></section>}
     <section className="tracker-row" aria-label="对局追踪"><div><span className="eyebrow">己方牌库</span><strong>{tracker.deck_size ?? state.deck_size ?? '—'}</strong></div><div><span className="eyebrow">己方已打出</span><strong>{tracker.own_played_count ?? 0}</strong></div><div><span className="eyebrow">对手已打出</span><strong>{tracker.opponent_played_count ?? 0}</strong></div>{tracker.candidate_coverage && <div><span className="eyebrow">候选覆盖</span><strong>{tracker.candidate_coverage}</strong></div>}{tracker.gate3?.status && tracker.gate3.status !== 'not_run' && <div><span className="eyebrow">Gate 3</span><strong>{tracker.gate3?.reranked ? '已重排' : tracker.gate3?.status}</strong></div>}</section>
@@ -329,7 +344,7 @@ function Overlay() {
     <section className="section-title"><div><span className="eyebrow">TACTICAL ROUTES · {analysis.sources?.join(', ') || '暂无结果'}</span><h2>本回合决策</h2></div><Badge tone={ready ? 'green' : 'gold'}><Activity size={12} /> {ready ? '同步中' : state.game_over ? '已结束' : '已暂停'}</Badge></section>
     <section className="routes">{ready && analysis.routes.map((route, index) => <RouteCard route={route} routeIndex={index} primary={index === 0} key={index} onToggle={toggleStep} />)}</section>
     <details className="arena"><summary>竞技场三选一 · 支持模糊名称</summary><div className="arena-form"><textarea value={arenaText} onChange={event => setArenaText(event.target.value)} placeholder="输入三张卡牌名称，以逗号或换行分隔" /><button onClick={() => void suggestArena()}>评分</button></div>{arenaPicks.map((pick, index) => <p key={index}>{index + 1}. {pick.name} · {Number(pick.score).toFixed(2)} <small>{pick.reasons?.join('、')}</small></p>)}</details></>}
-    <footer>{!pure && <div className="shortcut"><kbd>Alt</kbd>+<kbd>A</kbd> 分析</div>}<span className="bug-hint">只读日志与局部图片；未执行客户端操作</span></footer></main>
+    <footer>{ready && <div className="shortcut"><kbd>Alt</kbd>+<kbd>A</kbd> 分析</div>}<span className="bug-hint">只读日志与局部图片；未执行客户端操作</span></footer></main>
 }
 
 function Dashboard() {

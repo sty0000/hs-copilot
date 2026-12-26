@@ -9,7 +9,7 @@ from app.llm.ranking import RiskAnchors, anchors_from_risk_evaluation
 
 from .belief import DeckPrototype, HierarchicalBelief, hypergeometric_draw_probability
 from .bayesian_threats import ThreatMatrix
-from .engine import Action, Card, GameState, Route, apply_action
+from .engine import Card, GameState, Route, replay_turn
 from .risk_eval import LinearValue, PHI_DIMENSION, evaluate_risk
 
 
@@ -40,9 +40,12 @@ def _belief_for_state(belief: HierarchicalBelief, state: GameState) -> Hierarchi
 
 
 def _apply_route(state: GameState, route: Route) -> GameState:
-    result = state
-    for action in route.actions:
-        result = apply_action(result, action)
+    # A hold anchor has no actions. Otherwise score only an executable turn.
+    if not route.actions:
+        return state
+    result = replay_turn(state, route.actions)
+    if result is None:
+        raise ValueError("risk route must be executable in a single turn")
     return result
 
 
@@ -147,7 +150,7 @@ def build_weighted_successors(
     if top_n_archetypes < 1 or max_scenarios < 1:
         raise ValueError("top_n_archetypes and max_scenarios must be positive")
     after_route = _apply_route(state, route)
-    if after_route.opponent_health <= 0:
+    if after_route.game_over or min(after_route.hero_health, after_route.opponent_health) <= 0:
         return [(after_route, 1.0)]
 
     if threat_matrix is not None:

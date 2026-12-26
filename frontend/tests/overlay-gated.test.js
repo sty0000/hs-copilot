@@ -2,9 +2,14 @@ import React from 'react'
 import fs from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { currentAnalysis, GATED_MODE, GateSummary, requestOverlayAnalysis } from '../src/main'
+import { currentAnalysis, GATED_MODE, GateSummary, requestOverlayAnalysis, trackerSnapshot } from '../src/main'
+import { canAnalyze } from '../src/logHealth'
 
 const state = { hand: ['A'], board: [{ card_id: 'B', attack: 2 }], turn: 3 }
+const live = () => ({
+  ...state, current_player: 'me', hero_health: 30, opponent_health: 5,
+  log_status: { status: 'live', connected: true, last_event_at: Date.now() / 1000, stale_after_seconds: 30 },
+})
 const response = {
   gate: 'gate3', chosen_line_id: 1, risk_anchor_source: 'cvar', reason: '先破盾',
   routes: [
@@ -22,10 +27,16 @@ function serve(data, ok = true) {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('Overlay gated analysis', () => {
+  it('waits for a full snapshot if the tracker reply outruns the socket', () => {
+    const snapshot = { ...live(), tracker_only: true, state_revision: 3 }
+    const reply = { tracker_only: false, state_revision: 4 }
+    expect(canAnalyze(trackerSnapshot(snapshot, reply))).toBe(false)
+    expect(canAnalyze(trackerSnapshot({ ...snapshot, ...reply }, reply))).toBe(true)
+  })
   it('renders both evidence lines from the accepted gate response without changing the engine risk', async () => {
     const lines = ['公开出牌 3 张 · 控制倾向', '原型下一抽估计 · 清场 12%']
     serve({ ...response, threat_explanation: lines, state_revision: 12, analysis_request_id: 'new' })
-    const result = await requestOverlayAnalysis(GATED_MODE, { ...state, state_revision: 12 }, false, 'new')
+    const result = await requestOverlayAnalysis(GATED_MODE, { ...live(), state_revision: 12 }, false, 'new')
     const html = renderToStaticMarkup(React.createElement(GateSummary, { decision: result.decision }))
     expect(html).toContain(`<div>${lines[0]}</div><div>${lines[1]}</div>`)
     expect(result.anti_lethal.risk).toBe(0.2)
@@ -45,10 +56,11 @@ describe('Overlay gated analysis', () => {
   })
 
   it('accepts HTTP before the socket echo but rejects another request, match or revision', () => {
-    const snapshot = { analysis_request_id: 'old', state_revision: 12, match_id: 'game' }
+    const snapshot = { ...live(), analysis_request_id: 'old', state_revision: 12, match_id: 'game' }
     expect(currentAnalysis(snapshot, snapshot, 'new')).toBe(true)
     expect(currentAnalysis(snapshot, { ...snapshot, analysis_request_id: 'new' }, 'new')).toBe(true)
-    for (const change of [{ analysis_request_id: 'other' }, { state_revision: 13 }, { match_id: 'next' }]) {
+    for (const change of [{ analysis_request_id: 'other' }, { state_revision: 13 }, { match_id: 'next' },
+      { current_player: 'opponent' }, { hero_health: 0 }, { tracker_only: true }, { log_status: undefined }]) {
       expect(currentAnalysis(snapshot, { ...snapshot, ...change }, 'new')).toBe(false)
     }
   })
@@ -119,7 +131,7 @@ describe('Overlay gated analysis', () => {
   })
 
   it.each([0, 1, GATED_MODE])('requires both freshness stamps in live mode %i', async mode => {
-    const current = { ...state, state_revision: 22 }
+    const current = { ...live(), state_revision: 22 }
     const valid = { ...response, state_revision: 22, analysis_request_id: 'r1' }
     const fetch = serve(valid)
     await requestOverlayAnalysis(mode, current, false, 'r1')
@@ -128,6 +140,15 @@ describe('Overlay gated analysis', () => {
       serve({ ...valid, ...bad })
       await expect(requestOverlayAnalysis(mode, current, false, 'r1')).rejects.toThrow('Stale analysis')
     }
+  })
+
+  it.each([0, 1, GATED_MODE])('never submits an ineligible live snapshot in mode %i', async mode => {
+    const fetch = serve(response)
+    for (const change of [{ current_player: 'unknown' }, { opponent_health: 0 }, { state_revision: undefined }]) {
+      await expect(requestOverlayAnalysis(mode, { ...live(), state_revision: 12, ...change })).rejects.toThrow()
+    }
+    await expect(requestOverlayAnalysis(mode, { ...state, live_tracker: {} })).rejects.toThrow()
+    expect(fetch).not.toHaveBeenCalled()
   })
 
   it('does not retry unavailable gated analysis through another endpoint', async () => {

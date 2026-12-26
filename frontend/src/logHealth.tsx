@@ -20,8 +20,29 @@ export function logState(logs?: LogStatus, now = Date.now()): keyof typeof label
   return now < (logs.last_event_at + logs.stale_after_seconds) * 1000 ? 'live' : 'stale'
 }
 
-export function canAnalyze(state: { log_status?: LogStatus; game_over?: boolean; tracker_only?: boolean }) {
-  return !state.tracker_only && !state.game_over && logState(state.log_status) === 'live'
+export type LiveState = {
+  log_status?: LogStatus
+  game_over?: boolean
+  tracker_only?: boolean
+  state_revision?: number
+  current_player?: 'me' | 'opponent' | 'unknown'
+  hero_health?: number
+  opponent_health?: number
+}
+
+export function turnPause(state: LiveState) {
+  const { hero_health, opponent_health } = state
+  if (state.game_over || (hero_health !== undefined && hero_health <= 0)
+      || (opponent_health !== undefined && opponent_health <= 0)) return '对局已结束'
+  if (state.current_player === 'opponent') return '对手回合，继续记牌'
+  if (state.current_player !== 'me') return '等待日志确认行动方，继续记牌'
+  if (!Number.isFinite(hero_health) || !Number.isFinite(opponent_health)
+      || !Number.isSafeInteger(state.state_revision)) return '等待完整局面，继续记牌'
+  return null
+}
+
+export function canAnalyze(state: LiveState) {
+  return !state.tracker_only && logState(state.log_status) === 'live' && !turnPause(state)
 }
 
 export function LogHealth({ online, logs, pure }: { online: boolean; logs?: LogStatus; pure?: boolean }) {

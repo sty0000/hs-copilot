@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import pytest
 
 from app.game import Action, Card, GameState, Route, apply_action
 from app.game.belief import DeckPrototype, HierarchicalBelief
@@ -50,6 +51,22 @@ def test_lethal_route_short_circuits_to_single_successor():
     assert successors[0][0].opponent_health == 0
     assert successors[0][0].hero_health == state.hero_health
     assert successors[0][1] == 1.0
+
+
+def test_invalid_turn_cannot_acquire_a_risk_score():
+    state = GameState(mana=2, opponent_health=1, hero_power_available=True, hero_power_damage=1)
+    end = Action("pass")
+    lethal = Action("hero_power", target="enemy_hero")
+    for actions in ([end, lethal], [lethal, end], [end, end], [Action("attack", "missing")]):
+        with pytest.raises(ValueError, match="single turn"):
+            evaluate_routes_with_cvar(state, [Route("bad", actions, 0)])
+
+
+def test_friendly_death_does_not_simulate_an_opponent_turn():
+    state = GameState(hero_health=1, deck_size=0, hand=[Card("draw", "Draw", effects={"draw"})])
+    route = Route("fatigue", [Action("play", "draw")], 0)
+    outcomes = build_weighted_successors(state, route, belief())
+    assert len(outcomes) == 1 and outcomes[0][0].hero_health == 0
 
 
 def test_real_cvar_can_reverse_surface_score_and_gate_selection():

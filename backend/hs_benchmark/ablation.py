@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import replace
 from pathlib import Path
 
 from app.game.engine import (
@@ -17,7 +16,14 @@ from .gate_pairs import Replies, gate_pair, parse_replies
 from .runner import load_cards, load_scenarios
 
 
+def _acting(state: GameState) -> bool:
+    return (not state.game_over and state.current_player == "me"
+            and min(state.hero_health, state.opponent_health) > 0)
+
+
 def _rule(state: GameState) -> Action:
+    if not _acting(state):
+        raise ValueError("no rule decision outside our turn")
     legal = legal_actions(state)
     return legal[StrategyPolicy().choose_action(state, legal)]
 
@@ -28,7 +34,7 @@ def _rules_turn(state: GameState) -> list[Action]:
         action = _rule(state)
         actions.append(action)
         state = apply_action(state, action)
-        if action.kind == "pass" or min(state.hero_health, state.opponent_health) <= 0:
+        if action.kind == "pass" or not _acting(state):
             return actions
     raise ValueError("rule policy did not end its turn")
 
@@ -38,7 +44,7 @@ def _replay(state: GameState, actions: list[Action]) -> bool:
     if not actions:
         raise ValueError("missing decision")
     for index, action in enumerate(actions):
-        if min(state.hero_health, state.opponent_health) <= 0 or action not in legal_actions(state):
+        if not _acting(state) or action not in legal_actions(state):
             raise ValueError("invalid action in selected line")
         if action.kind == "pass":
             if index != len(actions) - 1:
@@ -52,18 +58,13 @@ def _replay(state: GameState, actions: list[Action]) -> bool:
 
 
 def _routes(state: GameState) -> list[Route]:
-    # Search pads some lines with pass. Never score an action after a pass.
-    routes = []
-    for route in plan_routes(state, max_routes=3):
-        actions = route.actions
-        stop = next((i for i, a in enumerate(actions) if a.kind == "pass"), len(actions))
-        if any(a.kind != "pass" for a in actions[stop:]):
-            continue
-        actions = actions[:stop + 1]
-        if actions and not any(r.actions == actions for r in routes):
-            routes.append(replace(route, actions=actions))
+    # Exercise the same candidates as live analysis. Reject regressions instead
+    # of silently changing the denominator or the line IDs sent to Gate 3.
+    routes = plan_routes(state, max_routes=3)
     if not routes:
         raise ValueError("no usable single-turn candidate")
+    for route in routes:
+        _replay(state, route.actions)
     return routes
 
 
