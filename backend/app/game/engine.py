@@ -564,6 +564,7 @@ class StreamingStateAdapter:
             self.deck_unavailable, self.live_evidence.epoch,
             self._zone_snapshot_ready, self._has_starting_size, self.waiting_first_options,
             self.counters.enemy_fatigue, len(self.counters.plays), len(self.counters.deaths),
+            len(self.counters.returns),
             tuple(self.completed_steps[-20:]), self.opponent_evidence(),
             tuple((slot, tuple(sorted(excluded))) for slot, excluded in self.counters.secrets.items()),
             tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn,
@@ -907,13 +908,25 @@ class StreamingStateAdapter:
         # delta, never mark a whole packet done or walk the growing tree again.
         ps = parser._parsing_state
         previous_block = ps.current_block
+        packet = parser.read_line(line)
+        # Only a direct move is evidence of a return. Entity snapshots can
+        # initialize a hidden zone without showing how the card got there.
+        destination = None
+        if isinstance(packet, packets.TagChange) and packet.tag == T.ZONE:
+            destination = packet.value
+        elif isinstance(packet, packets.HideEntity):
+            destination = packet.zone
+        hidden_ref = packet.entity if destination in (Zone.HAND, Zone.DECK, Zone.SECRET) else None
         if self._pending_identity and method == "DebugPrintPower" and not body.startswith("tag="):
-            # The preceding entity packet is complete and did not replace its zone.
             eid, pending = self._pending_identity
             self._pending_identity = None
-            self._apply_identity(eid, pending, previous_block)
-            self._project_entity(eid)
-        packet = parser.read_line(line)
+            # Never promote an identity immediately followed by concealment.
+            if hidden_ref != eid:
+                self._apply_identity(eid, pending, previous_block)
+                self._project_entity(eid)
+        if isinstance(hidden_ref, int) and destination in (Zone.HAND, Zone.DECK):
+            if row := self._board_departure(hidden_ref):
+                self.counters.returns.append((*row, Zone(destination).name))
         if ps.current_block is not previous_block:
             explicit_end = method == "DebugPrintPower" and body in {"BLOCK_END", "ACTION_END"}
             self._death_boundary(previous_block, ps.current_block, explicit_end)
@@ -983,7 +996,8 @@ class StreamingStateAdapter:
                 return False
             if (packet.tag == T.ZONE and packet.value == Zone.GRAVEYARD and self._death_waves
                     and previous_block is self._death_waves[-1].block):
-                self._observe_death(ref)
+                if row := self._board_departure(ref):
+                    self._death_waves[-1].rows.append(row)
             self._update_tag(ref, packet.tag, packet.value)
         elif isinstance(packet, packets.HideEntity):
             self.live_evidence.stale_instances.add(packet.entity)
@@ -1135,7 +1149,7 @@ class StreamingStateAdapter:
             self._turn_entity = eid
         tags[tag] = value
         if tag in (T.ZONE, T.CONTROLLER):
-            self._observe_play(eid)
+            self._observe_play(eid, self._hslog_parser._parsing_state.current_block)
         if (not self._zone_snapshot_ready and tags.get(T.ZONE) == Zone.DECK
                 and tags.get(T.CONTROLLER) in self._player_entities.values()):
             self._opening_deck_owners.add(tags[T.CONTROLLER])
@@ -1257,7 +1271,7 @@ class StreamingStateAdapter:
         if play and play.block.entity == eid and not play.confirmed:
             play.revealed = packet.card_id if reveal and block is play.block else None
             if reveal:
-                self._observe_play(eid)
+                self._observe_play(eid, block)
         if reveal and self._entity_tags[eid].get(T.ZONE) in (Zone.PLAY, Zone.GRAVEYARD):
             self._concealed_ids.discard(eid)
 
@@ -1273,7 +1287,7 @@ class StreamingStateAdapter:
                 and current.type == BlockType.DEATHS):
             self._death_waves.append(_DeathWave(current))
 
-    def _observe_death(self, eid: int) -> None:
+    def _board_departure(self, eid: int) -> tuple[int | None, str, str | None] | None:
         """Freeze only the public board immediately before leaving PLAY."""
         tags = self._entity_tags.get(eid, {})
         controller = tags.get(T.CONTROLLER)
@@ -1281,19 +1295,19 @@ class StreamingStateAdapter:
                 or self.state.game_over or tags.get(T.ZONE) != Zone.PLAY
                 or tags.get(T.CARDTYPE) != CardType.MINION or eid in self._untyped_changes
                 or tags.get(T.PENDING_TRANSFORM_TO_CARD)):
-            return
+            return None
         own = controller == self._my_player_id
         board = self.state.board if own else self.state.opponent_board
         card = self._visible_cards.get(eid)
-        # A death can be public even when the name is missing. Never look
+        # A move can be public even when the name is missing. Never look
         # back into hand/deck packets or fill it in from a later reveal.
-        name = None
+        card_id = None
         if (eid not in self._concealed_ids and card is not None and any(c is card for c in board)
                 and card.card_id.strip().upper() not in {"", "?", "UNKNOWN", "UNKNOWN_CARD"}):
-            name = card.card_id
-        self._death_waves[-1].rows.append((self.counters.numbered_turn, "me" if own else "opponent", name))
+            card_id = card.card_id
+        return self.counters.numbered_turn, "me" if own else "opponent", card_id
 
-    def _observe_play(self, eid: int) -> None:
+    def _observe_play(self, eid: int, block) -> None:
         """Freeze the identity at public resolution, before a bounce or transformation."""
         play = self._hand_play
         if not play or play.block.entity != eid or play.confirmed:
@@ -1305,7 +1319,7 @@ class StreamingStateAdapter:
         if (tags.get(T.CONTROLLER) != play.controller or tags.get(T.CARDTYPE) == CardType.HERO_POWER
                 or (zone != Zone.HAND and not destination)):
             self._hand_play = None
-        elif destination and self._hslog_parser._parsing_state.current_block is play.block:
+        elif destination and block is play.block:
             # Never take an opposing identity from a cached hand/deck packet.
             play.confirmed = self._entity_cards.get(eid) if own else play.revealed
             if not own and play.confirmed:
