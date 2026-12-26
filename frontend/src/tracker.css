@@ -6,8 +6,9 @@
 .tracker-switch small { margin-left: auto; color: #8dcaaf; }
 .tracker-panel {
   background: #101724; border: 1px solid #283448; border-radius: 10px;
-  font-size: 12px; font-variant-numeric: tabular-nums; margin: 10px 0;
+  font-size: var(--tracker-size, 12px); font-variant-numeric: tabular-nums; margin: 10px 0;
 }
+.overlay[data-locked] .tracker-panel { pointer-events: none; }
 .turn-strip { color: #b3c7e2; justify-content: space-between; padding: 10px; }
 .turn-strip b { color: #82d9ba; }
 .tracker-panel summary, .held-row { border-top: 1px solid #253043; padding: 8px 10px; }
@@ -19,7 +20,7 @@
 .held-row b { color: #fff; margin-right: 5px; }
 .overlay .state-row, .overlay .tracker-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .overlay .tracker-pinned { position: sticky; top: 0; z-index: 2; background: #121723; border-radius: 9px; }
-.tracker-pinned .turn-strip { font-size: 12px; padding: 0 9px 8px; font-variant-numeric: tabular-nums; }
+.tracker-pinned .turn-strip { font-size: var(--tracker-size, 12px); padding: 0 9px 8px; font-variant-numeric: tabular-nums; }
 .overlay:has(.tracker-switch input:checked) { padding: 10px 12px; }
 .overlay:has(.tracker-switch input:checked) :is(header, .notice) { margin-bottom: 5px; }
 .overlay:has(.tracker-switch input:checked) :is(.tracker-row, .tracker-switch, .tracker-panel) { margin: 5px 0; }
@@ -27,8 +28,8 @@
   grid-column: 1 / -1; width: 100%; table-layout: fixed; border-spacing: 0;
   border: 1px solid #283448; border-radius: 9px; font-variant-numeric: tabular-nums;
 }
-.zone-counts th { font-size: 12px; font-weight: 500; padding: 4px 0; color: #b3c7e2; }
-.zone-counts td { font-size: 15px; font-weight: 650; text-align: center; }
+.zone-counts th { font-size: var(--tracker-size, 12px); font-weight: 500; padding: 4px 0; color: #b3c7e2; }
+.zone-counts td { font-size: calc(var(--tracker-size, 12px) + 3px); font-weight: 650; text-align: center; }
 .zone-counts tbody tr:first-child { background: #142532; }
 .zone-counts tbody tr:first-child th { color: #82d9ba; }
 .zone-counts tbody tr:last-child th { color: #f2c481; }
@@ -51,7 +52,7 @@
 .deck-list { position: relative; }
 .deck-list summary { padding-right: 78px; }
 .deck-list[open]:has(.odds-help) summary { padding-right: 214px; }
-.deck-controls { position: absolute; top: 4px; right: 6px; display: flex; align-items: center; gap: 6px; }
+.deck-controls { position: absolute; top: 4px; right: 6px; display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .deck-controls select {
   padding: 2px 6px; border: 1px solid #344760; border-radius: 5px;
   font: inherit; background: #182334; color: #cee0fa; cursor: pointer;
@@ -60,13 +61,16 @@
   font: inherit; color: #9edbc8; padding: 2px 0; background: none; border: 0; cursor: help;
 }
 .deck-controls .odds-help:is(:hover, [aria-expanded=true]) { text-decoration: underline; }
-@media (max-width: 360px) {
+@media (max-width: 380px) {
+  .deck-list summary { font-size: 12px; }
+  .deck-scroll tr > :nth-child(2) { width: 34%; }
+  .deck-scroll tr > :last-child { padding-right: 4px; }
   .deck-list[open]:has(.odds-help) summary { padding-right: 176px; }
   .deck-controls { gap: 4px; font-size: 11px; }
   .deck-controls select { padding: 3px 1px; }
 }
 .deck-grid {
-  --row-height: 20px;
+  --row-height: calc(var(--tracker-size, 12px) + 8px);
   display: grid; grid-auto-flow: column; grid-template-columns: repeat(2, minmax(0, 1fr));
   list-style: none; margin: 0; padding: 0 5px; column-gap: 6px;
   overflow-y: auto; max-height: clamp(140px, 100vh - 320px, 480px);
@@ -81,7 +85,7 @@
   font-size: 11px; color: #a9bcd5;
 }
 .draw-tools span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.draw-tools strong { color: #84ebcc; font-size: 12px; }
+.draw-tools strong { color: #84ebcc; font-size: var(--tracker-size, 12px); }
 .draw-tools label { display: flex; align-items: center; gap: 5px; margin-left: auto; white-space: nowrap; cursor: pointer; }
 .draw-tools input { margin: 0; accent-color: #73dbb5; }
 .tracker-panel .depleted { color: #9daec7; background: #0c121c; }
@@ -91,5 +95,5 @@
   color: #c1ddff; font-weight: 600; min-width: 22px; text-align: center; background: #203959; line-height: 18px;
 }
 .deck-grid b, .copy-odds b { color: #eeca8c; font-weight: 600; }
-.copy-odds { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 6px 9px; color: #acc1df; font-size: 11px; }
+.copy-odds { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 6px 9px; color: #acc1df; font-size: calc(var(--tracker-size, 12px) - 1px); }
 .copy-odds span { white-space: nowrap; color: #92ddc6; }

@@ -12,7 +12,7 @@ from stage_python import stage_python
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SHELL = ("main.cjs", "preload.cjs", "runtime-paths.cjs")
+SHELL = ("main.cjs", "preload.cjs", "runtime-paths.cjs", "overlay-preferences.cjs")
 PUBLIC = ("backend/app/game/calibrated_weights.json",
           "resources/pipelines/arena_draft.json", "resources/pipelines/pack_opening.json")
 

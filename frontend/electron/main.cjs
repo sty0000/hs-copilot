@@ -3,13 +3,18 @@ const { spawn } = require('child_process')
 const fs = require('fs')
 const path = require('path')
 const {
-  getPythonExecutable, getRuntimeDirectories, rendererUrl, overlayBounds, ignoreOverlayMouse, canSendAnalysis,
+  getPythonExecutable, getRuntimeDirectories, rendererUrl, ignoreOverlayMouse, canSendAnalysis,
 } = require('./runtime-paths.cjs')
+const {
+  readPreferences, writePreferences, updatePreferences, overlayPlacement, watchOverlayMoves,
+} = require('./overlay-preferences.cjs')
 
 let overlay
 let dashboard
 let backendProcess
-let passthroughLocked = false
+let preferences
+let preferencesSaved = true
+let preferencesRevision = 0
 let hovering = false
 let analysisEnabled = false
 let analysisRegistered = false
@@ -100,7 +105,7 @@ function appUrl(route) {
 
 function applyInteraction() {
   if (!overlay || overlay.isDestroyed()) return
-  overlay.setIgnoreMouseEvents(ignoreOverlayMouse(passthroughLocked, hovering), { forward: true })
+  overlay.setIgnoreMouseEvents(ignoreOverlayMouse(preferences.locked, hovering), { forward: true })
 }
 
 function syncShortcut() {
@@ -117,11 +122,43 @@ function syncShortcut() {
   }
 }
 
+function placement() {
+  const saved = preferences.position
+  const display = saved
+    ? screen.getDisplayMatching({ ...saved, width: Math.round(420 * preferences.scale / 100),
+        height: Math.round(720 * preferences.scale / 100) })
+    : dashboard && !dashboard.isDestroyed() && !dashboard.isMinimized()
+      ? screen.getDisplayMatching(dashboard.getBounds()) : screen.getPrimaryDisplay()
+  return overlayPlacement(display.workArea, preferences)
+}
+
 function fitOverlay() {
   if (!overlay || overlay.isDestroyed() || overlay.isMinimized()) return
+  const { bounds, zoom } = placement()
   const current = overlay.getBounds()
-  const display = screen.getDisplayMatching(current)
-  overlay.setBounds(overlayBounds(display.workArea, current))
+  if (Object.keys(bounds).some(key => current[key] !== bounds[key])) overlay.setBounds(bounds)
+  overlay.setOpacity(preferences.opacity / 100)
+  overlay.webContents.setZoomFactor(zoom)
+}
+
+function preferenceState() {
+  const { scale, font, opacity, locked } = preferences
+  return { scale, font, opacity, locked, revision: preferencesRevision, saved: preferencesSaved }
+}
+
+function applyPreferences(next) {
+  preferences = next
+  preferencesRevision++
+  fitOverlay()
+  applyInteraction()
+  preferencesSaved = writePreferences(runtimeDirectories().preferences, preferences)
+  for (const [window, route] of [[dashboard, 'dashboard'], [overlay, 'overlay']]) {
+    if (window && !window.isDestroyed() && !window.webContents.isDestroyed() &&
+        window.webContents.getURL() === appUrl(route)) {
+      window.webContents.send('overlay-preferences-changed', preferenceState())
+    }
+  }
+  return preferenceState()
 }
 
 function fromOverlay(event) {
@@ -131,15 +168,19 @@ function fromOverlay(event) {
 }
 
 function createOverlay() {
-  const display = screen.getDisplayMatching(dashboard.getBounds())
+  const { bounds, zoom } = placement()
   const window = new BrowserWindow({
-    ...overlayBounds(display.workArea),
+    ...bounds,
+    opacity: preferences.opacity / 100,
     frame: false,
     transparent: true,
     alwaysOnTop: true,
     resizable: false,
     show: false,
-    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true },
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true,
+      zoomMode: 'isolated', zoomFactor: zoom,
+    },
   })
   overlay = window
   const reset = () => {
@@ -155,6 +196,10 @@ function createOverlay() {
   })
   window.webContents.on('render-process-gone', reset)
   window.webContents.on('did-finish-load', syncShortcut)
+  window.webContents.on('did-finish-load', fitOverlay)
+  watchOverlayMoves(window, position => {
+    if (window === overlay) applyPreferences({ ...preferences, position })
+  })
   window.on('hide', () => {
     hovering = false
     applyInteraction()
@@ -210,6 +255,9 @@ function createWindows() {
 
 app.whenReady().then(() => {
   startBackend()
+  const directory = runtimeDirectories().preferences
+  try { fs.mkdirSync(directory, { recursive: true }) } catch { preferencesSaved = false }
+  preferences = readPreferences(directory)
   createWindows()
   for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) {
     screen.on(event, fitOverlay)
@@ -217,8 +265,7 @@ app.whenReady().then(() => {
   globalShortcut.register('Alt+H', toggleOverlay)
   globalShortcut.register('Alt+L', () => {
     if (!overlay || overlay.isDestroyed() || !overlay.isVisible() || overlay.isMinimized()) return
-    passthroughLocked = !passthroughLocked
-    applyInteraction()
+    applyPreferences({ ...preferences, locked: !preferences.locked })
   })
 })
 
@@ -227,6 +274,14 @@ function fromDashboard(event) {
     event.senderFrame && event.senderFrame === dashboard.webContents.mainFrame &&
     event.senderFrame.url === appUrl('dashboard')
 }
+
+ipcMain.handle('overlay-preferences', (event, change) => {
+  if (change === undefined && (fromDashboard(event) || fromOverlay(event))) return preferenceState()
+  if (!fromDashboard(event)) throw new Error('请从本机控制台修改悬浮窗设置')
+  const next = updatePreferences(preferences, change)
+  if (!next) throw new Error('悬浮窗设置无效')
+  return applyPreferences(next)
+})
 
 ipcMain.handle('coach-log', async (event, id, data, game, serviceId, modeEpoch) => {
   if (!fromDashboard(event) || !Number.isSafeInteger(id) || id <= 0 ||
