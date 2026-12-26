@@ -79,7 +79,8 @@ function startBackend() {
   const logFd = fs.openSync(backendLogPath, 'a')
   const dataDirectory = runtimeDirectories().data
   fs.mkdirSync(dataDirectory, { recursive: true })
-  backendProcess = spawn(python, ['-B', '-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8765'], {
+  // Keep local search terms out of the desktop access log. Preserve error logs.
+  backendProcess = spawn(python, ['-B', '-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8765', '--no-access-log'], {
     cwd: backendDirectory,
     env: { ...process.env, HS_COPILOT_ROOT: root, HS_COPILOT_DATA_DIR: dataDirectory, PYTHONPATH: backendDirectory },
     windowsHide: true,

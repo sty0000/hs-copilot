@@ -8,6 +8,8 @@ import { CoachPanel } from './Coach'
 import { MatchHistory } from './MatchHistory'
 import { notifyTrackerMode, subscribeTrackerMode, trackerModeSnapshot, useTrackerMode } from './TrackerMode'
 import { StartupDiagnostics } from './StartupDiagnostics'
+import { CardSearch } from './CardSearch'
+import { useDashboardRead } from './dashboardRead'
 import { OverlaySettings, useOverlayPreferences, type PreferenceState, type PreferenceChange } from './OverlaySettings'
 import { DeckPreview } from './DeckPreview'
 import { useReference } from './MatchReference'
@@ -559,25 +561,62 @@ export function Overlay() {
 
 export function Dashboard() {
   const trackerMode = useTrackerMode(API)
-  const [matches, setMatches] = useState<any[]>([]), [bugs, setBugs] = useState<any[]>([]), [cards, setCards] = useState<any[]>([]), [query, setQuery] = useState(''), [note, setNote] = useState({ title: '', body: '' }), [weights, setWeights] = useState({ face_damage: 1, board: 1, resource: 1, safety: 1 }), [strategy, setStrategy] = useState('节奏'), [deck, setDeck] = useState<any>(null), [llama, setLlama] = useState<any>({ running: false }), [endpoints, setEndpoints] = useState<any[]>([]), [endpoint, setEndpoint] = useState<any>({ name: 'cloud-custom', base_url: 'https://api.example.com/v1', model: 'cloud-model', api_key: '', api_key_env: '', supports_thinking: false, location: 'cloud' }), [status, setStatus] = useState(''), [packTypes, setPackTypes] = useState<any[]>([]), [packType, setPackType] = useState('standard'), [pack, setPack] = useState<Pack | null>(null), [openings, setOpenings] = useState<any[]>([]), [calibration, setCalibration] = useState({ finish: 'normal', rarity: 'legendary', offset: 0 }), [newType, setNewType] = useState({ id: '', name: '' }), [pipelines, setPipelines] = useState<any[]>([])
-  const loadEndpoints = useCallback(async () => { try { const data = await safeFetch('/api/llm/endpoints'); setEndpoints(data.endpoints || []) } catch { setEndpoints([]) } }, [])
-  const loadPacks = useCallback(async () => { try { const [typeData, statData, pipelineData] = await Promise.all([safeFetch('/api/packs/types'), safeFetch(`/api/packs/stats?pack_type_id=${encodeURIComponent(packType)}`), safeFetch('/api/vision/pipelines')]); setPackTypes(typeData.types || []); setPack(statData.packs?.[0] || null); setOpenings(statData.openings || []); setPipelines(pipelineData.pipelines || []) } catch { setPack(null) } }, [packType])
-  const load = useCallback(async () => { try { const [history, bugData, llamaData, strategyData] = await Promise.all([safeFetch('/api/matches'), safeFetch('/api/knowledge/overrides'), safeFetch('/api/llm/llama/status'), safeFetch(`/api/strategy/weights?strategy=${encodeURIComponent(strategy)}`)]); setMatches(history.matches || []); setBugs(bugData.overrides || []); setLlama(llamaData); if (strategyData?.weights) setWeights({ face_damage: Number(strategyData.weights.face_damage ?? 1), board: Number(strategyData.weights.board ?? 1), resource: Number(strategyData.weights.resource ?? 1), safety: Number(strategyData.weights.safety ?? 1) }) } catch { setStatus('控制台数据未完整加载，请在服务恢复后刷新页面') } }, [strategy])
-  useEffect(() => { void load(); void loadPacks(); void loadEndpoints() }, [load, loadPacks, loadEndpoints])
-  useEffect(() => { const timer = query.trim() ? setTimeout(() => { void safeFetch(`/api/knowledge/cards?q=${encodeURIComponent(query)}&limit=12`).then(data => setCards(data.cards || [])).catch(() => setCards([])) }, 200) : undefined; if (!query.trim()) setCards([]); return () => { if (timer) clearTimeout(timer) } }, [query])
-  const updateWeight = (key: keyof typeof weights, value: number) => setWeights(old => ({ ...old, [key]: value }))
+  const [matches, setMatches] = useState<any[]>([]), [bugs, setBugs] = useState<any[]>([]), [note, setNote] = useState({ title: '', body: '' }), [weights, setWeights] = useState({ face_damage: 1, board: 1, resource: 1, safety: 1 }), [strategy, setStrategy] = useState('节奏'), [deck, setDeck] = useState<any>(null), [llama, setLlama] = useState<any>({ running: false }), [endpoints, setEndpoints] = useState<any[]>([]), [endpoint, setEndpoint] = useState<any>({ name: 'cloud-custom', base_url: 'https://api.example.com/v1', model: 'cloud-model', api_key: '', api_key_env: '', supports_thinking: false, location: 'cloud' }), [status, setStatus] = useState(''), [packTypes, setPackTypes] = useState<any[]>([]), [packType, setPackType] = useState('standard'), [pack, setPack] = useState<Pack | null>(null), [openings, setOpenings] = useState<any[]>([]), [calibration, setCalibration] = useState({ finish: 'normal', rarity: 'legendary', offset: 0 }), [newType, setNewType] = useState({ id: '', name: '' }), [pipelines, setPipelines] = useState<any[]>([])
+  const { serviceId } = trackerMode
+  const editingWeights = useRef(false)
+  const { refresh: loadEndpoints, failed: endpointsFailed, ready: endpointsReady } = useDashboardRead(serviceId, useCallback(async () => {
+    const data = await safeFetch('/api/llm/endpoints')
+    return () => setEndpoints(data.endpoints || [])
+  }, []))
+  const { refresh: loadCatalog, failed: catalogFailed, ready: catalogReady } = useDashboardRead(serviceId, useCallback(async () => {
+    const [typeData, pipelineData] = await Promise.all([safeFetch('/api/packs/types'), safeFetch('/api/vision/pipelines')])
+    return () => {
+      const types = typeData.types || []
+      setPackTypes(types)
+      setPackType(current => types.some((type: { id: string }) => type.id === current) ? current : 'standard')
+      setPipelines(pipelineData.pipelines || [])
+    }
+  }, []))
+  const { refresh: loadStats, failed: packsFailed, ready: statsReady } = useDashboardRead(catalogReady ? serviceId : undefined, useCallback(async () => {
+    const statData = await safeFetch(`/api/packs/stats?pack_type_id=${encodeURIComponent(packType)}`)
+    return () => {
+      setPack(statData.packs?.[0] || null)
+      setOpenings(statData.openings || [])
+    }
+  }, [packType]))
+  const loadPacks = () => { loadCatalog(); loadStats() }
+  const { refresh: load, failed: dataFailed, ready: dataReady } = useDashboardRead(serviceId, useCallback(async () => {
+    const [history, bugData, llamaData, strategyData] = await Promise.all([
+      safeFetch('/api/matches'), safeFetch('/api/knowledge/overrides'), safeFetch('/api/llm/llama/status'),
+      safeFetch(`/api/strategy/weights?strategy=${encodeURIComponent(strategy)}`),
+    ])
+    return () => {
+      setMatches(history.matches || [])
+      setBugs(bugData.overrides || [])
+      setLlama(llamaData)
+      const w = strategyData?.weights
+      if (w && !editingWeights.current) setWeights({
+        face_damage: Number(w.face_damage ?? 1), board: Number(w.board ?? 1),
+        resource: Number(w.resource ?? 1), safety: Number(w.safety ?? 1),
+      })
+    }
+  }, [strategy]))
+  const updateWeight = (key: keyof typeof weights, value: number) => {
+    editingWeights.current = true
+    setWeights(old => ({ ...old, [key]: value }))
+  }
   const learn = async () => { try { await post(`/api/strategy/weights/${encodeURIComponent(strategy)}/tune`, { weights, source: 'dashboard_manual' }); const result = await post(`/api/strategy/weights/${encodeURIComponent(strategy)}/learn`, { base: weights }); setWeights(result.weights); setStatus(`策略已学习并保存（版本 ${result.version}）`) } catch { setStatus('策略学习需要本机策略 REST 端点') } }
   const buildDeck = async () => { try { const result = await post('/api/deck/build', { hero_id: 7, strategy, mode: 'standard', collection: [] }); setDeck(result); setStatus('卡组已由本机卡牌库构筑') } catch { setStatus('自动构筑需要已初始化的本地卡牌库') } }
   const startLlama = async () => { if (trackerMode.pure) return; try { const result = await post('/api/llm/llama/start', {}); setLlama(result); setStatus('本地 llama-server 已启动') } catch { setStatus('本地 llama-server 启动失败') } }
   const stopLlama = async () => { try { const result = await post('/api/llm/llama/stop', {}); setLlama(result); setStatus('本地 llama-server 已停止') } catch { setStatus('本地 llama-server 停止失败') } }
-  const saveEndpoint = async () => { try { await post('/api/llm/endpoints', { ...endpoint, api_key: endpoint.api_key || undefined }); setStatus('LLM 端点配置已提交本机服务'); await loadEndpoints() } catch { setStatus('端点配置仅保留在界面') } }
+  const saveEndpoint = async () => { try { await post('/api/llm/endpoints', { ...endpoint, api_key: endpoint.api_key || undefined }); setStatus('LLM 端点配置已提交本机服务'); loadEndpoints() } catch { setStatus('端点配置仅保留在界面') } }
   const testEndpoint = async (name: string) => { if (trackerMode.pure) return; try { await post('/api/llm/endpoints/test', { name }); setStatus('连通测试成功') } catch { setStatus('端点连通测试失败') } }
   const bindCloud = async (name: string) => { try { await post('/api/llm/bindings', { cloud_endpoint: name }); setStatus(`已绑定云端主端点：${name}`) } catch { setStatus('绑定云端端点失败') } }
-  const removeEndpoint = async (name: string) => { try { await safeFetch(`/api/llm/endpoints/${encodeURIComponent(name)}`, { method: 'DELETE' }); await loadEndpoints() } catch { setStatus('删除端点失败') } }
+  const removeEndpoint = async (name: string) => { try { await safeFetch(`/api/llm/endpoints/${encodeURIComponent(name)}`, { method: 'DELETE' }); loadEndpoints() } catch { setStatus('删除端点失败') } }
   const addNote = async (event: React.FormEvent) => { event.preventDefault(); try { await post('/api/knowledge/overrides', { title: note.title, text: note.body, status: 'active' }); setNote({ title: '', body: '' }); void load() } catch { setStatus('速记仅在本机服务在线时保存') } }
-  const addPackType = async () => { try { await post('/api/packs/types', newType); setNewType({ id: '', name: '' }); await loadPacks() } catch { setStatus('卡包类型需要唯一 ID 和名称') } }
-  const calibrate = async () => { try { await post('/api/packs/calibrate', { pack_type_id: packType, ...calibration, offset: Number(calibration.offset) }); await loadPacks() } catch { setStatus('历史垫包校准失败') } }
-  const reloadPipelines = async () => { try { await post('/api/vision/reload', {}); await loadPacks(); setStatus('只读视觉 Pipeline 已热重载') } catch { setStatus('Pipeline 热重载失败') } }
+  const addPackType = async () => { try { await post('/api/packs/types', newType); setNewType({ id: '', name: '' }); loadPacks() } catch { setStatus('卡包类型需要唯一 ID 和名称') } }
+  const calibrate = async () => { try { await post('/api/packs/calibrate', { pack_type_id: packType, ...calibration, offset: Number(calibration.offset) }); loadPacks() } catch { setStatus('历史垫包校准失败') } }
+  const reloadPipelines = async () => { try { await post('/api/vision/reload', {}); loadPacks(); setStatus('只读视觉 Pipeline 已热重载') } catch { setStatus('Pipeline 热重载失败') } }
   const probabilities = pack?.golden_pack_policy === 'all_golden' ? pack?.probabilities?.golden : pack?.probabilities?.normal
   return <main className="dashboard">
     <StartupDiagnostics api={API} controls={<>
@@ -600,20 +639,37 @@ export function Dashboard() {
     <DeckPreview api={API} />
     {status && <div className="statusline">{status}</div>}
     <div className="dashboard-grid tracker-tools">
-      <article><div className="card-title"><Search /> 查牌与速记</div><div className="searchbox"><Search size={15} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索卡牌名称、效果…" /></div>{cards.slice(0, 3).map(card => <div className="list-row" key={card.card_id}><strong>{card.name}</strong><small>{card.text}</small></div>)}<form className="note-form" onSubmit={addNote}><input value={note.title} onChange={event => setNote({ ...note, title: event.target.value })} placeholder="速记标题" required /><textarea value={note.body} onChange={event => setNote({ ...note, body: event.target.value })} placeholder="机制或复盘结论" required /><button className="ghost-btn">保存速记</button></form></article>
+      <article><div className="card-title"><Search /> 查牌与速记</div><CardSearch api={API} serviceId={serviceId} /><form className="note-form" onSubmit={addNote}><input value={note.title} onChange={event => setNote({ ...note, title: event.target.value })} placeholder="速记标题" required /><textarea value={note.body} onChange={event => setNote({ ...note, body: event.target.value })} placeholder="机制或复盘结论" required /><button className="ghost-btn">保存速记</button></form></article>
       <MatchHistory api={API} />
     </div>
     <details className="extra-tools" open={!trackerMode.pure}>
       <summary>更多工具 · 构筑、复盘、开包与设置</summary>
+      {(dataFailed || endpointsFailed || packsFailed || catalogFailed) && <div role="status" className="statusline">
+        部分工具数据未更新
+        <button type="button" className="ghost-btn" onClick={() => {
+          if (dataFailed) load()
+          if (endpointsFailed) loadEndpoints()
+          if (catalogFailed) loadCatalog()
+          if (packsFailed) loadStats()
+        }}>重试读取</button>
+      </div>}
       <div className="dashboard-grid">
         {!trackerMode.pure && <CoachPanel />}
-        <article><div className="card-title"><Library /> 自动构筑</div><div className="form-row"><select value={strategy} onChange={event => setStrategy(event.target.value)}><option>快攻</option><option>节奏</option><option>控场</option><option>贪婪</option></select><button className="ghost-btn" onClick={() => void buildDeck()}>自动构筑</button></div>{deck && <button className="copy-btn" onClick={() => void navigator.clipboard.writeText(deck.deckstring)}><Copy size={14} />复制 Deckstring</button>}</article>
+        <article><div className="card-title"><Library /> 自动构筑</div><div className="form-row"><select value={strategy} onChange={event => { editingWeights.current = false; setStrategy(event.target.value) }}><option>快攻</option><option>节奏</option><option>控场</option><option>贪婪</option></select><button className="ghost-btn" onClick={() => void buildDeck()}>自动构筑</button></div>{deck && <button className="copy-btn" onClick={() => void navigator.clipboard.writeText(deck.deckstring)}><Copy size={14} />复制 Deckstring</button>}</article>
+        {dataReady && <>
         <article><div className="card-title"><Activity /> 真实对局 <Badge tone="green">{matches.length} 场</Badge></div>{matches.slice(0, 4).map((match, index) => <div className="list-row" key={match.match_id || index}><strong>{match.opponent_class || '对手未知'}</strong><span>{match.result || '未记录'}</span><small>{trackerMode.pure ? null : match.notes || match.match_id}</small></div>)}</article>
         <article><div className="card-title"><AlertTriangle /> Bug 审核</div>{bugs.slice(0, 4).map((bug, index) => <div className="list-row" key={bug.id || index}><strong>{bug.title || bug.text}</strong><button onClick={() => void post(`/api/knowledge/overrides/${bug.id}/resolve`, {}).then(load)}>核销</button></div>)}</article>
         <article><div className="card-title"><Gauge /> 策略权重</div>{(['face_damage', 'board', 'resource', 'safety'] as const).map(key => <label className="weight-row" key={key}><span>{key}</span><input type="range" min="0" max="2" step="0.1" value={weights[key]} onChange={event => updateWeight(key, Number(event.target.value))} /><strong>{weights[key].toFixed(1)}</strong></label>)}<button className="ghost-btn" onClick={() => void learn()}>从对局学习</button><button className="ghost-btn" onClick={() => void post(`/api/strategy/weights/${encodeURIComponent(strategy)}/restore/${(weights as any).version || 1}`, {})}>恢复历史版本</button></article>
+        </>}
+        {endpointsReady && dataReady &&
         <article><div className="card-title"><BrainCircuit /> LLM 端点 <Badge tone={llama.running ? 'green' : 'gold'}>{llama.running ? '运行中' : '未启动'}</Badge><button className="ghost-btn" onClick={() => void startLlama()} disabled={trackerMode.pure || llama.running}>启动本地 llama</button><button className="ghost-btn" onClick={() => void stopLlama()} disabled={!llama.running}>停止</button></div><div className="segmented"><button className={endpoint.location === 'local' ? 'selected' : ''} onClick={() => setEndpoint({ ...endpoint, location: 'local' })}>本地</button><button className={endpoint.location === 'cloud' ? 'selected' : ''} onClick={() => setEndpoint({ ...endpoint, location: 'cloud' })}>云端</button></div><label className="check-row"><input type="checkbox" checked={endpoint.supports_thinking} onChange={event => setEndpoint({ ...endpoint, supports_thinking: event.target.checked })} />允许 thinking</label><input className="field" value={endpoint.name} onChange={event => setEndpoint({ ...endpoint, name: event.target.value })} placeholder="端点名称" /><input className="field" value={endpoint.model} onChange={event => setEndpoint({ ...endpoint, model: event.target.value })} placeholder="模型名称" /><input className="field" type="password" value={endpoint.api_key} onChange={event => setEndpoint({ ...endpoint, api_key: event.target.value })} placeholder="API Key（留空不覆盖）" /><input className="field" value={endpoint.api_key_env} onChange={event => setEndpoint({ ...endpoint, api_key_env: event.target.value })} placeholder="API Key 环境变量名（可选）" /><input className="field" value={endpoint.base_url} onChange={event => setEndpoint({ ...endpoint, base_url: event.target.value })} placeholder="OpenAI-Compatible Base URL" /><button className="ghost-btn" onClick={() => void saveEndpoint()}>保存端点</button>{endpoints.map(item => <div className="list-row" key={item.name}><strong>{item.name}</strong><small>{item.model} · API Key {item.has_api_key ? '已设置' : '未设置'}</small><button onClick={() => void bindCloud(item.name)}>设为云端主端点</button><button disabled={trackerMode.pure} onClick={() => void testEndpoint(item.name)}>测试连通</button><button onClick={() => void removeEndpoint(item.name)}><Trash2 size={12} /></button></div>)}</article>
-        <article className="pack-dashboard"><div className="card-title"><PackageOpen /> 开包统计与保底</div><div className="form-row"><select value={packType} onChange={event => setPackType(event.target.value)}>{packTypes.map(type => <option value={type.id} key={type.id}>{type.name}</option>)}</select><button onClick={() => void loadPacks()}><RefreshCw size={13} /></button></div><PityLine title="史诗" value={probabilities?.epic} /><PityLine title="传说" value={probabilities?.legendary} /><p className="muted">实测粉尘：{pack?.observed?.dust ?? 0} · 传说欧非差：{pack?.luck?.legendary_delta ?? 0}</p><div className="form-row"><input value={newType.id} onChange={event => setNewType({ ...newType, id: event.target.value })} placeholder="新卡包 ID" /><input value={newType.name} onChange={event => setNewType({ ...newType, name: event.target.value })} placeholder="名称" /><button onClick={() => void addPackType()}><Plus size={13} /></button></div><div className="form-row"><select value={calibration.finish} onChange={event => setCalibration({ ...calibration, finish: event.target.value })}><option value="normal">普通</option><option value="golden">金色</option></select><select value={calibration.rarity} onChange={event => setCalibration({ ...calibration, rarity: event.target.value })}><option value="epic">史诗</option><option value="legendary">传说</option></select><input type="number" value={calibration.offset} onChange={event => setCalibration({ ...calibration, offset: Number(event.target.value) })} /><button onClick={() => void calibrate()}>校准</button></div>{openings.map(opening => <div className="list-row" key={opening.id}><small>{opening.opened_at}</small><span>{opening.pulls.map((pull: any) => pull.rarity).join(' / ')}</span><button onClick={() => void safeFetch(`/api/packs/open/${opening.id}`, { method: 'DELETE' }).then(() => void loadPacks())}><Trash2 size={12} /></button></div>)}</article>
+        }
+        {catalogReady && <>
+        <article className="pack-dashboard"><div className="card-title"><PackageOpen /> 开包统计与保底</div><div className="form-row"><select value={packType} onChange={event => setPackType(event.target.value)}>{packTypes.map(type => <option value={type.id} key={type.id}>{type.name}</option>)}</select><button onClick={() => void loadPacks()}><RefreshCw size={13} /></button></div>
+          {statsReady && <><PityLine title="史诗" value={probabilities?.epic} /><PityLine title="传说" value={probabilities?.legendary} /><p className="muted">实测粉尘：{pack?.observed?.dust ?? 0} · 传说欧非差：{pack?.luck?.legendary_delta ?? 0}</p><div className="form-row"><input value={newType.id} onChange={event => setNewType({ ...newType, id: event.target.value })} placeholder="新卡包 ID" /><input value={newType.name} onChange={event => setNewType({ ...newType, name: event.target.value })} placeholder="名称" /><button onClick={() => void addPackType()}><Plus size={13} /></button></div><div className="form-row"><select value={calibration.finish} onChange={event => setCalibration({ ...calibration, finish: event.target.value })}><option value="normal">普通</option><option value="golden">金色</option></select><select value={calibration.rarity} onChange={event => setCalibration({ ...calibration, rarity: event.target.value })}><option value="epic">史诗</option><option value="legendary">传说</option></select><input type="number" value={calibration.offset} onChange={event => setCalibration({ ...calibration, offset: Number(event.target.value) })} /><button onClick={() => void calibrate()}>校准</button></div>{openings.map(opening => <div className="list-row" key={opening.id}><small>{opening.opened_at}</small><span>{opening.pulls.map((pull: any) => pull.rarity).join(' / ')}</span><button onClick={() => void safeFetch(`/api/packs/open/${opening.id}`, { method: 'DELETE' }).then(() => void loadPacks())}><Trash2 size={12} /></button></div>)}</>}
+        </article>
         <article><div className="card-title"><Radio /> 只读视觉 Pipeline</div><p className="muted">{pipelines.map(pipeline => pipeline.name).join('、') || '未加载'}</p><button className="ghost-btn" onClick={() => void reloadPipelines()}><RefreshCw size={13} />热重载资源</button><small className="muted">不含点击、按键或输入自动化。</small></article>
+        </>}
       </div>
     </details>
     <footer className="dash-footer"><ShieldCheck size={14} /> 只读日志、局部图片与离线统计；未操作真实客户端。</footer></main>

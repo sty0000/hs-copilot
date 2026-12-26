@@ -81,24 +81,18 @@ def _future_probability(mean: float, hard: int, offset: int, count: int, *, firs
     return 1 - survival
 
 
-class PackStore:
+class PackReader:
+    """Read pack history without initializing, migrating or committing the shared database."""
+
     def __init__(self, connection: sqlite3.Connection):
         self.connection = connection
-        self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA foreign_keys = ON")
-        self.connection.executescript("""
-        CREATE TABLE IF NOT EXISTS pack_types(id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
-        CREATE TABLE IF NOT EXISTS pack_openings(id INTEGER PRIMARY KEY AUTOINCREMENT, pack_type_id TEXT NOT NULL, opened_at TEXT NOT NULL, pulls TEXT NOT NULL, FOREIGN KEY(pack_type_id) REFERENCES pack_types(id));
-        CREATE INDEX IF NOT EXISTS pack_openings_order ON pack_openings(pack_type_id, opened_at, id);
-        CREATE TABLE IF NOT EXISTS pack_pity_offsets(pack_type_id TEXT NOT NULL, finish TEXT NOT NULL, rarity TEXT NOT NULL, offset INTEGER NOT NULL DEFAULT 0, baseline INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(pack_type_id, finish, rarity), FOREIGN KEY(pack_type_id) REFERENCES pack_types(id));
-        """)
-        # Databases created before baseline support receive this additive migration.
-        columns = {row[1] for row in self.connection.execute("PRAGMA table_info(pack_pity_offsets)")}
-        if "baseline" not in columns:
-            self.connection.execute("ALTER TABLE pack_pity_offsets ADD COLUMN baseline INTEGER NOT NULL DEFAULT 0")
-        for item in DEFAULT_PACK_TYPES:
-            self.connection.execute("INSERT OR IGNORE INTO pack_types(id,name,config) VALUES (?,?,?)", (item["id"], item["name"], json.dumps(item, ensure_ascii=False)))
-        self.connection.commit()
+
+    def _rows(self, table: str, query: str, args: tuple = ()) -> list[sqlite3.Row]:
+        cursor = self.connection.cursor()
+        cursor.row_factory = sqlite3.Row
+        if not cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            return []
+        return cursor.execute(query, args).fetchall()
 
     @staticmethod
     def _config(item: dict[str, Any]) -> dict[str, Any]:
@@ -115,97 +109,37 @@ class PackStore:
         return config
 
     def types(self) -> list[dict[str, Any]]:
-        return [{"id": row["id"], "name": row["name"], **json.loads(row["config"])} for row in self.connection.execute("SELECT * FROM pack_types ORDER BY id")]
-
-    def add_type(self, item: dict[str, Any]) -> dict[str, Any]:
-        ident, name = str(item.get("id", "")).strip(), str(item.get("name", "")).strip()
-        if not ident or not name:
-            raise ValueError("卡包类型需要 id 和 name")
-        config = self._config(item)
-        self.connection.execute("INSERT INTO pack_types(id,name,config) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, config=excluded.config", (ident, name, json.dumps(config, ensure_ascii=False)))
-        self.connection.commit()
-        return {"id": ident, "name": name, **config}
+        # Mirror the writer's INSERT OR IGNORE without persisting missing defaults.
+        items = {item["id"]: dict(item) for item in DEFAULT_PACK_TYPES}
+        for row in self._rows("pack_types", "SELECT id, name, config FROM pack_types"):
+            items[row["id"]] = {"id": row["id"], "name": row["name"], **json.loads(row["config"])}
+        return [items[key] for key in sorted(items)]
 
     def _type(self, ident: str) -> dict[str, Any]:
-        row = self.connection.execute("SELECT * FROM pack_types WHERE id=?", (ident,)).fetchone()
-        if row is None:
-            raise ValueError("未知卡包类型")
-        return {"id": row["id"], "name": row["name"], **self._config(json.loads(row["config"]))}
-
-    def _baseline(self, ident: str, finish: str, tier: str) -> int:
-        row = self.connection.execute("SELECT baseline FROM pack_pity_offsets WHERE pack_type_id=? AND finish=? AND rarity=?", (ident, finish, tier)).fetchone()
-        return int(row["baseline"]) if row else 0
-
-    def _recompute(self, ident: str, finish: str) -> None:
-        config, counts = self._type(ident), {tier: self._baseline(ident, finish, tier) for tier in TRACKS}
-        for row in self.connection.execute("SELECT pulls FROM pack_openings WHERE pack_type_id=? ORDER BY opened_at, id", (ident,)):
-            pulls = json.loads(row["pulls"])
-            rarities = {str(pull.get("rarity", "common")).lower() for pull in pulls if bool(pull.get("golden", False)) == (finish == "golden")}
-            if not rarities:
-                continue
-            for tier in TRACKS:
-                # A configured history baseline represents the state before retained
-                # records. A hit within retained history resets the corresponding tier.
-                hit = "legendary" in rarities if tier == "legendary" else bool(rarities & {"epic", "legendary"})
-                counts[tier] = 0 if hit else min(counts[tier] + 1, int(config[f"{tier}_hard"]))
-        for tier, offset in counts.items():
-            self.connection.execute("INSERT INTO pack_pity_offsets(pack_type_id,finish,rarity,offset,baseline) VALUES (?,?,?,?,?) ON CONFLICT(pack_type_id,finish,rarity) DO UPDATE SET offset=excluded.offset, baseline=pack_pity_offsets.baseline, updated_at=CURRENT_TIMESTAMP", (ident, finish, tier, offset, self._baseline(ident, finish, tier)))
-
-    def open(self, ident: str, pulls: list[dict[str, Any]], opened_at: str | None = None) -> dict[str, Any]:
-        config = self._type(ident)
-        if not isinstance(pulls, list) or not pulls or any(not isinstance(pull, dict) or str(pull.get("rarity", "")).lower() not in VALID_RARITIES for pull in pulls):
-            raise ValueError("pulls 必须是含有效 rarity 的非空列表")
-        if config["golden_pack_policy"] == "all_golden" and any(not bool(pull.get("golden", False)) for pull in pulls):
-            raise ValueError("all_golden 卡包的每张牌必须标记 golden=true")
-        when = _utc(opened_at)
-        cursor = self.connection.execute("INSERT INTO pack_openings(pack_type_id,opened_at,pulls) VALUES (?,?,?)", (ident, when, json.dumps(pulls, ensure_ascii=False)))
-        for finish in FINISHES:
-            self._recompute(ident, finish)
-        self.connection.commit()
-        return {"id": int(cursor.lastrowid), "pack_type_id": ident, "opened_at": when, "pulls": pulls}
+        rows = self._rows("pack_types", "SELECT name, config FROM pack_types WHERE id=?", (ident,))
+        if rows:
+            return {"id": ident, "name": rows[0]["name"], **self._config(json.loads(rows[0]["config"]))}
+        for item in DEFAULT_PACK_TYPES:
+            if item["id"] == ident:
+                return dict(item)
+        raise ValueError("未知卡包类型")
 
     def list_openings(self, ident: str, limit: int = 20) -> list[dict[str, Any]]:
         self._type(ident)
-        rows = self.connection.execute(
+        rows = self._rows(
+            "pack_openings",
             "SELECT id, pack_type_id, opened_at, pulls FROM pack_openings WHERE pack_type_id=? ORDER BY opened_at DESC, id DESC LIMIT ?",
             (ident, max(1, min(limit, 100))),
-        ).fetchall()
+        )
         return [{**dict(row), "pulls": json.loads(row["pulls"])} for row in rows]
 
-    def delete(self, opening_id: int) -> bool:
-        row = self.connection.execute("SELECT pack_type_id FROM pack_openings WHERE id=?", (opening_id,)).fetchone()
-        if row is None:
-            return False
-        self.connection.execute("DELETE FROM pack_openings WHERE id=?", (opening_id,))
-        for finish in FINISHES:
-            self._recompute(row["pack_type_id"], finish)
-        self.connection.commit()
-        return True
-
-    def calibrate(self, ident: str, finish: str, rarity: str, offset: int) -> dict[str, Any]:
-        self._type(ident)
-        if finish not in FINISHES or rarity not in TRACKS or offset < 0:
-            raise ValueError("finish、rarity 或 offset 无效")
-        # Preserve an explicit calibration across replay/delete: baseline is adjusted
-        # relative to the currently observed history instead of being overwritten.
-        self._recompute(ident, finish)
-        row = self.connection.execute("SELECT offset FROM pack_pity_offsets WHERE pack_type_id=? AND finish=? AND rarity=?", (ident, finish, rarity)).fetchone()
-        observed = int(row["offset"]) if row else 0
-        baseline = self._baseline(ident, finish, rarity) + int(offset) - observed
-        self.connection.execute("INSERT INTO pack_pity_offsets(pack_type_id,finish,rarity,offset,baseline) VALUES (?,?,?,?,?) ON CONFLICT(pack_type_id,finish,rarity) DO UPDATE SET offset=excluded.offset, baseline=excluded.baseline, updated_at=CURRENT_TIMESTAMP", (ident, finish, rarity, int(offset), baseline))
-        self.connection.commit()
-        return {"pack_type_id": ident, "finish": finish, "rarity": rarity, "offset": int(offset), "baseline": baseline}
-
     def stats(self, ident: str | None = None) -> dict[str, Any]:
-        query, args = ("SELECT id FROM pack_types ORDER BY id", ()) if ident is None else ("SELECT id FROM pack_types WHERE id=?", (ident,))
-        identifiers = [row["id"] for row in self.connection.execute(query, args)]
-        if ident is not None and not identifiers:
-            raise ValueError("未知卡包类型")
+        identifiers = [item["id"] for item in self.types()] if ident is None else [ident]
         packs = []
         for pack_id in identifiers:
             item = self._type(pack_id)
-            openings = self.connection.execute("SELECT pulls FROM pack_openings WHERE pack_type_id=?", (pack_id,)).fetchall()
-            offsets = {(row["finish"], row["rarity"]): int(row["offset"]) for row in self.connection.execute("SELECT finish,rarity,offset FROM pack_pity_offsets WHERE pack_type_id=?", (pack_id,))}
+            openings = self._rows("pack_openings", "SELECT pulls FROM pack_openings WHERE pack_type_id=?", (pack_id,))
+            offsets = {(row["finish"], row["rarity"]): int(row["offset"]) for row in self._rows("pack_pity_offsets", "SELECT finish,rarity,offset FROM pack_pity_offsets WHERE pack_type_id=?", (pack_id,))}
             pity = {finish: {tier: offsets.get((finish, tier), 0) for tier in TRACKS} for finish in FINISHES}
             total_pulls, rarity_counts, dust = 0, {rarity: 0 for rarity in VALID_RARITIES}, 0
             for opening in openings:
@@ -239,3 +173,88 @@ class PackStore:
             item.update({"openings": len(openings), "pity": pity, "next_risk": next_risk, "future_probability": future, "probabilities": probability_summary, "observed": {"pulls": total_pulls, "rarities": rarity_counts, "rates": {rarity: (count / total_pulls if total_pulls else 0.0) for rarity, count in rarity_counts.items()}, "dust": dust}, "luck": {"legendary_delta": legendary_total - expected_legendary, "legendary_ratio": legendary_total / expected_legendary if expected_legendary else None}})
             packs.append(item)
         return {"packs": packs, "openings": self.list_openings(ident, 20) if ident is not None else []}
+
+
+class PackStore(PackReader):
+    def __init__(self, connection: sqlite3.Connection):
+        super().__init__(connection)
+        self.connection.row_factory = sqlite3.Row
+        self.connection.execute("PRAGMA foreign_keys = ON")
+        self.connection.executescript("""
+        CREATE TABLE IF NOT EXISTS pack_types(id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS pack_openings(id INTEGER PRIMARY KEY AUTOINCREMENT, pack_type_id TEXT NOT NULL, opened_at TEXT NOT NULL, pulls TEXT NOT NULL, FOREIGN KEY(pack_type_id) REFERENCES pack_types(id));
+        CREATE INDEX IF NOT EXISTS pack_openings_order ON pack_openings(pack_type_id, opened_at, id);
+        CREATE TABLE IF NOT EXISTS pack_pity_offsets(pack_type_id TEXT NOT NULL, finish TEXT NOT NULL, rarity TEXT NOT NULL, offset INTEGER NOT NULL DEFAULT 0, baseline INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(pack_type_id, finish, rarity), FOREIGN KEY(pack_type_id) REFERENCES pack_types(id));
+        """)
+        # Databases created before baseline support receive this additive migration.
+        columns = {row[1] for row in self.connection.execute("PRAGMA table_info(pack_pity_offsets)")}
+        if "baseline" not in columns:
+            self.connection.execute("ALTER TABLE pack_pity_offsets ADD COLUMN baseline INTEGER NOT NULL DEFAULT 0")
+        for item in DEFAULT_PACK_TYPES:
+            self.connection.execute("INSERT OR IGNORE INTO pack_types(id,name,config) VALUES (?,?,?)", (item["id"], item["name"], json.dumps(item, ensure_ascii=False)))
+        self.connection.commit()
+
+    def add_type(self, item: dict[str, Any]) -> dict[str, Any]:
+        ident, name = str(item.get("id", "")).strip(), str(item.get("name", "")).strip()
+        if not ident or not name:
+            raise ValueError("卡包类型需要 id 和 name")
+        config = self._config(item)
+        self.connection.execute("INSERT INTO pack_types(id,name,config) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, config=excluded.config", (ident, name, json.dumps(config, ensure_ascii=False)))
+        self.connection.commit()
+        return {"id": ident, "name": name, **config}
+
+    def _baseline(self, ident: str, finish: str, tier: str) -> int:
+        row = self.connection.execute("SELECT baseline FROM pack_pity_offsets WHERE pack_type_id=? AND finish=? AND rarity=?", (ident, finish, tier)).fetchone()
+        return int(row["baseline"]) if row else 0
+
+    def _recompute(self, ident: str, finish: str) -> None:
+        config, counts = self._type(ident), {tier: self._baseline(ident, finish, tier) for tier in TRACKS}
+        for row in self.connection.execute("SELECT pulls FROM pack_openings WHERE pack_type_id=? ORDER BY opened_at, id", (ident,)):
+            pulls = json.loads(row["pulls"])
+            rarities = {str(pull.get("rarity", "common")).lower() for pull in pulls if bool(pull.get("golden", False)) == (finish == "golden")}
+            if not rarities:
+                continue
+            for tier in TRACKS:
+                # A configured history baseline represents the state before retained
+                # records. A hit within retained history resets the corresponding tier.
+                hit = "legendary" in rarities if tier == "legendary" else bool(rarities & {"epic", "legendary"})
+                counts[tier] = 0 if hit else min(counts[tier] + 1, int(config[f"{tier}_hard"]))
+        for tier, offset in counts.items():
+            self.connection.execute("INSERT INTO pack_pity_offsets(pack_type_id,finish,rarity,offset,baseline) VALUES (?,?,?,?,?) ON CONFLICT(pack_type_id,finish,rarity) DO UPDATE SET offset=excluded.offset, baseline=pack_pity_offsets.baseline, updated_at=CURRENT_TIMESTAMP", (ident, finish, tier, offset, self._baseline(ident, finish, tier)))
+
+    def open(self, ident: str, pulls: list[dict[str, Any]], opened_at: str | None = None) -> dict[str, Any]:
+        config = self._type(ident)
+        if not isinstance(pulls, list) or not pulls or any(not isinstance(pull, dict) or str(pull.get("rarity", "")).lower() not in VALID_RARITIES for pull in pulls):
+            raise ValueError("pulls 必须是含有效 rarity 的非空列表")
+        if config["golden_pack_policy"] == "all_golden" and any(not bool(pull.get("golden", False)) for pull in pulls):
+            raise ValueError("all_golden 卡包的每张牌必须标记 golden=true")
+        when = _utc(opened_at)
+        cursor = self.connection.execute("INSERT INTO pack_openings(pack_type_id,opened_at,pulls) VALUES (?,?,?)", (ident, when, json.dumps(pulls, ensure_ascii=False)))
+        for finish in FINISHES:
+            self._recompute(ident, finish)
+        self.connection.commit()
+        return {"id": int(cursor.lastrowid), "pack_type_id": ident, "opened_at": when, "pulls": pulls}
+
+    def delete(self, opening_id: int) -> bool:
+        row = self.connection.execute("SELECT pack_type_id FROM pack_openings WHERE id=?", (opening_id,)).fetchone()
+        if row is None:
+            return False
+        self.connection.execute("DELETE FROM pack_openings WHERE id=?", (opening_id,))
+        for finish in FINISHES:
+            self._recompute(row["pack_type_id"], finish)
+        self.connection.commit()
+        return True
+
+    def calibrate(self, ident: str, finish: str, rarity: str, offset: int) -> dict[str, Any]:
+        self._type(ident)
+        if finish not in FINISHES or rarity not in TRACKS or offset < 0:
+            raise ValueError("finish、rarity 或 offset 无效")
+        # Preserve an explicit calibration across replay/delete: baseline is adjusted
+        # relative to the currently observed history instead of being overwritten.
+        self._recompute(ident, finish)
+        row = self.connection.execute("SELECT offset FROM pack_pity_offsets WHERE pack_type_id=? AND finish=? AND rarity=?", (ident, finish, rarity)).fetchone()
+        observed = int(row["offset"]) if row else 0
+        baseline = self._baseline(ident, finish, rarity) + int(offset) - observed
+        self.connection.execute("INSERT INTO pack_pity_offsets(pack_type_id,finish,rarity,offset,baseline) VALUES (?,?,?,?,?) ON CONFLICT(pack_type_id,finish,rarity) DO UPDATE SET offset=excluded.offset, baseline=excluded.baseline, updated_at=CURRENT_TIMESTAMP", (ident, finish, rarity, int(offset), baseline))
+        self.connection.commit()
+        return {"pack_type_id": ident, "finish": finish, "rarity": rarity, "offset": int(offset), "baseline": baseline}
