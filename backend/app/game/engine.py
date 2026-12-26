@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Iterable
 
-from hearthstone.enums import BlockType, CardType, GameTag as T, OptionType, PlayState, State, Zone
+from hearthstone.enums import BlockType, CardType, ChoiceType, GameTag as T, Mulligan, OptionType, PlayState, State, Zone
 from hslog import packets, tokens
 from hslog.parser import LogParser
 from hslog.player import PlayerReference, coerce_to_entity_id
@@ -470,6 +470,8 @@ class StreamingStateAdapter:
         self._visible_cards: dict[int, Card] = {}
         self._game_entity: int | None = None
         self._zone_snapshot_ready = False
+        self._mulligan_offers: dict[int, packets.Choices | None] = {}
+        self.waiting_first_options = False
         self._player_entities: dict[int, int] = {}
         self._my_player_id: int | None = None
         self._terminal_states: dict[int, set[int]] = {}
@@ -498,7 +500,7 @@ class StreamingStateAdapter:
         extra = (
             self.mode_epoch, self.parse_error, self.awaiting_player, self.action_player, self.log_health, self._loaded_ids,
             self.deck_unavailable, self.live_evidence.epoch,
-            self._zone_snapshot_ready, self._has_starting_size,
+            self._zone_snapshot_ready, self._has_starting_size, self.waiting_first_options,
             self.counters.enemy_fatigue, tuple(self.completed_steps[-20:]), self.opponent_evidence(),
             tuple((slot, tuple(sorted(excluded))) for slot, excluded in self.counters.secrets.items()),
             tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn,
@@ -520,7 +522,7 @@ class StreamingStateAdapter:
 
     @property
     def action_player(self) -> str:
-        if self.awaiting_player or self.parse_error or self.state.game_over:
+        if self.awaiting_player or self.waiting_first_options or self.parse_error or self.state.game_over:
             return "unknown"
         return self._turn_evidence if self.state.current_player == self._turn_evidence else "unknown"
 
@@ -900,6 +902,18 @@ class StreamingStateAdapter:
             if self._hand_play and self._hand_play.block.entity == packet.entity:
                 self._hand_play.revealed = None
             self._update_tag(packet.entity, T.ZONE, packet.zone)
+        elif isinstance(packet, packets.Choices) and packet.type == ChoiceType.MULLIGAN:
+            # Both players' offers may appear, in either order. hslog populates
+            # choices on subsequent lines. A repeated ID cannot identify a side.
+            if not self._zone_snapshot_ready:
+                offers = self._mulligan_offers
+                offers[packet.id] = packet if packet.id not in offers else None
+            return False
+        elif isinstance(packet, packets.SendChoices) and packet.type == ChoiceType.MULLIGAN:
+            offer = self._mulligan_offers.get(packet.id)
+            self._mulligan_offers.clear()
+            if offer is None or not self._bind_mulligan(offer):
+                return False
         elif isinstance(packet, packets.Option) and packet.optype == "option" and packet.type == OptionType.POWER:
             # Opposing hero powers are also listed with error=REQ_YOUR_TURN.
             # A disabled option is never evidence of the local perspective.
@@ -908,11 +922,20 @@ class StreamingStateAdapter:
             # A local action's source identifies our controller. Targets, the
             # first player and arbitrary revealed cards are not ownership signals.
             tags = self._entity_tags.get(packet.entity, {}) if isinstance(packet.entity, int) else {}
-            if tags.get(T.ZONE) == Zone.HAND or (tags.get(T.ZONE) == Zone.PLAY and tags.get(T.CARDTYPE) == CardType.HERO_POWER):
+            local_source = tags.get(T.ZONE) == Zone.HAND or (
+                tags.get(T.ZONE) == Zone.PLAY and tags.get(T.CARDTYPE) == CardType.HERO_POWER
+            )
+            if local_source:
                 self._bind_player(tags.get(T.CONTROLLER))
             if self._my_player_id is not None and not self._zone_snapshot_ready:
+                self._mulligan_offers.clear()
                 self._zone_snapshot_ready = True
                 self.sync_deck_size()
+            if self.waiting_first_options and local_source and tags.get(T.CONTROLLER) == self._my_player_id:
+                if any(pid == self._my_player_id
+                       and self._entity_tags.get(eid, {}).get(T.MULLIGAN_STATE) == Mulligan.DONE
+                       for eid, pid in self._player_entities.items()):
+                    self.waiting_first_options = False
         elif isinstance(previous_block, packets.Block) and body in {"BLOCK_END", "ACTION_END"}:
             self._finish_block(previous_block)
         elif (ps.current_block is not previous_block and isinstance(ps.current_block, packets.Block)
@@ -934,6 +957,30 @@ class StreamingStateAdapter:
                 self._probe = packet, next(iter(self.counters.secrets.values()))
         else:
             return body == "CREATE_GAME"
+        return True
+
+    def _bind_mulligan(self, offer: packets.Choices) -> bool:
+        """A local SendChoices plus a unique complete offer can identify our hand."""
+        if (self._zone_snapshot_ready or self.state.game_over or self.state.turn != 1
+                or len(self._player_entities) != 2 or len(set(self._player_entities.values())) != 2
+                or offer.min != 0 or offer.max not in (3, 4) or len(offer.choices) != offer.max
+                or not all(isinstance(eid, int) for eid in offer.choices)
+                or len(set(offer.choices)) != offer.max):
+            return False
+        player = offer.entity.entity_id if isinstance(offer.entity, PlayerReference) else offer.entity
+        if (not isinstance(player, int) or player not in self._player_entities
+                or self._entity_tags.get(player, {}).get(T.MULLIGAN_STATE) != Mulligan.INPUT):
+            return False
+        controller = self._player_entities[player]
+        for eid in offer.choices:
+            tags = self._entity_tags.get(eid, {})
+            if tags.get(T.CONTROLLER) != controller or tags.get(T.ZONE) != Zone.HAND:
+                return False
+        self._bind_player(controller)
+        if self._my_player_id is None:
+            return False
+        self._zone_snapshot_ready = True
+        self.sync_deck_size()
         return True
 
     def _bind_player(self, controller: int | None) -> None:
@@ -1024,6 +1071,10 @@ class StreamingStateAdapter:
         tags = self._entity_tags.get(eid, {})
         if eid in self._player_entities:
             own = self._player_entities[eid] == self._my_player_id
+            # A missing SendChoices must not bypass the pause. Once a mulligan
+            # is observed, only a usable local option after DONE can release it.
+            if own and T.MULLIGAN_STATE in tags and tags[T.MULLIGAN_STATE] != Mulligan.DONE:
+                self.waiting_first_options = True
             # The two flags can change in either order, even across polls.
             active = [entity for entity in self._player_entities
                       if self._entity_tags.get(entity, {}).get(T.CURRENT_PLAYER) == 1]
