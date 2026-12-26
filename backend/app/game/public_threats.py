@@ -55,9 +55,10 @@ def _optional_rows(path: Path, report: dict) -> list:
     return []
 
 
-def _lists(store, path: Path, report: dict):
+def _lists(store, path: Path | None, report: dict):
     rows = [(name, row) for name, row in store.archetypes().items() if isinstance(row, dict) and "cards" in row]
-    rows.extend((row.get("name") if isinstance(row, dict) else None, row) for row in _optional_rows(path, report))
+    if path is not None:
+        rows.extend((row.get("name") if isinstance(row, dict) else None, row) for row in _optional_rows(path, report))
     unique = {}
     for name, row in rows:
         ids = row.get("cards") if isinstance(row, dict) else None
@@ -97,7 +98,7 @@ def _lists(store, path: Path, report: dict):
             yield label, Counter(cards)
 
 
-def assess_threats(store, observations: tuple[str, ...], deck_size: int, path: Path,
+def assess_threats(store, observations: tuple[str, ...], deck_size: int, path: Path | None,
                    metadata: dict) -> tuple[ThreatMatrix | None, dict]:
     """Report aggregate sample health without returning any deck rows or private labels."""
     mode = metadata.get("GameType")
