@@ -84,11 +84,24 @@
   .deck-controls select { padding: 3px 1px; }
 }
 .deck-grid {
+  /* Reserve space for the controls, pinned counters and draw probabilities. */
+  --deck-room: clamp(140px, 100vh - 304px, 480px);
   --row-height: calc(var(--tracker-size, 12px) + 8px);
   display: grid; grid-auto-flow: column; grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(var(--deck-rows), var(--row-height));
   list-style: none; margin: 0; padding: 0 5px; column-gap: 6px;
-  overflow-y: auto; max-height: clamp(140px, 100vh - 320px, 480px);
+  overflow-y: auto; max-height: var(--deck-room);
 }
+@supports (height: round(down, 10px, 1px)) {
+  /* Trim padding before resorting to scrolling. Keep the selected font size.
+     Each row needs an 18px cost label and a 1px separator. */
+  .deck-grid {
+    --row-height: clamp(19px, round(down, var(--deck-room) / var(--deck-rows), 1px), var(--tracker-size, 12px) + 8px);
+    max-height: round(down, var(--deck-room), var(--row-height));
+  }
+}
+.deck-grid:focus-visible { outline: 2px solid #91c6ff; outline-offset: -2px; }
+.tracker-panel .deck-grid .card-label, .deck-grid b { line-height: 18px; }
 .deck-grid li {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px;
   padding: 0 5px 0 0; background: #172233; border-bottom: 1px solid #0f1622;

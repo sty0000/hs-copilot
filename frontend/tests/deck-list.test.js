@@ -23,6 +23,21 @@ const render = (tracker, props) => renderToStaticMarkup(createElement(TrackerPan
 const grid = 'class="deck-grid"'
 afterEach(() => vi.unstubAllGlobals())
 
+it.each([[37, 19], [40, 20], [15, 8]])('sizes both columns for all %i visible card kinds', (kinds, rows) => {
+  const page = render(fixture(kinds))
+  expect(page).toContain(`--deck-rows:${rows}`)
+  expect(page).toContain('tabindex="0"')
+  expect(page.match(/class="card-label"/g)).toHaveLength(kinds)
+})
+
+it('counts depleted rows when the user chooses to show them', () => {
+  const tracker = fixture(37)
+  tracker.remaining_deck.depleted = ['D1', 'D2', 'D3']
+  expect(render(tracker)).toContain('--deck-rows:19')
+  vi.stubGlobal('localStorage', { getItem: key => key === 'hs-copilot.depleted.v1' ? 'show' : null })
+  expect(render(tracker)).toContain('--deck-rows:20')
+})
+
 function adjustable() {
   const tracker = fixture()
   const series = f => Object.fromEntries(Array.from({ length: 9 }, (_, i) => [i + 2, f(i + 2)]))
