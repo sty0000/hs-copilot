@@ -39,6 +39,7 @@ type GateDecision = {
   lethal_actions?: string[]
   lethal_verified?: boolean
   threat_explanation?: string[]
+  live_evidence?: { build: number | null; status: keyof typeof liveScopeLabels }
 }
 type OverlayTracker = PublicTracker & { deck_size?: number; own_played_count?: number; opponent_played_count?: number; candidate_coverage?: string | null; threat_alerts?: string[]; gate3?: { status?: string; reranked?: boolean } }
 type Analysis = { routes: Route[]; anti_lethal: { level: string; risk: number; threat?: number }; decision?: GateDecision; play_to_outs?: { win_probability: number }; analysis?: string | { recommended?: string; tempo?: string; defense?: string }; degraded?: boolean; sources?: string[] }
@@ -137,7 +138,22 @@ function validateAnchors(route: Route | GatedResponse['routes'][number], require
   }
 }
 
-function gatedResult(result: GatedResponse): Analysis {
+const liveScopeLabels = {
+  verified_scope: '当前局面在该版本规则范围内',
+  unverified_build: '无法核实适用规则',
+  unsupported_state: '当前局面超出规则范围',
+  awaiting_options: '等待日志提供可选动作',
+}
+
+function liveScopeText(evidence: GateDecision['live_evidence']) {
+  if (!evidence) return
+  const { build, status } = evidence
+  if (typeof status !== 'string' || !Object.prototype.hasOwnProperty.call(liveScopeLabels, status)) return
+  if (build === null ? status === 'verified_scope' : !Number.isSafeInteger(build) || build <= 0) return
+  return [build === null ? '版本未知' : `版本 ${build}`, liveScopeLabels[status]].join(' · ')
+}
+
+function gatedResult(result: GatedResponse, live: boolean): Analysis {
   const { gate, chosen_line_id, risk_anchor_source, fallback_reason, reason } = result
   if (typeof gate !== 'string' || !Object.prototype.hasOwnProperty.call(gateLabels, gate)
       || !Number.isInteger(chosen_line_id) || chosen_line_id < 0
@@ -175,6 +191,7 @@ function gatedResult(result: GatedResponse): Analysis {
     decision: {
       gate, chosen_line_id, risk_anchor_source,
       threat_explanation: result.threat_explanation,
+      live_evidence: live ? result.live_evidence : undefined,
       lethal_verified: verified,
       reason: advice(reason),
       fallback_reason: advice(fallback_reason),
@@ -202,7 +219,7 @@ export async function requestOverlayAnalysis(mode: number, state: Record<string,
     // Let the backend finish its 5.5 s Gate 3 timeout and return the engine fallback.
     const result = await post('/api/llm/analysis/gated', { ...stamp, state, strategy: '节奏', kb_context: kbContext }, 10000)
     validate(result)
-    return gatedResult(result)
+    return gatedResult(result, live)
   }
   // The state stream sends card IDs while the legacy endpoints require card objects.
   const cards = { ...state }
@@ -234,6 +251,7 @@ export async function requestOverlayAnalysis(mode: number, state: Record<string,
 export function GateSummary({ decision }: { decision: GateDecision }) {
   const { gate, risk_anchor_source, chosen_line_id, reason, fallback_reason, lethal_actions } = decision
   const lines = decision.threat_explanation
+  const scope = liveScopeText(decision.live_evidence)
   const showThreat = Array.isArray(lines) && lines.length === 2
     && lines.every(line => typeof line === 'string' && line.trim())
   return <section className="llm-analysis" aria-label="门控结果" role="status">
@@ -242,6 +260,7 @@ export function GateSummary({ decision }: { decision: GateDecision }) {
       ? <Badge tone="gold">已降级 · {fallback_reason || '模型不可用'}</Badge>
       : <Badge tone="green">未降级</Badge>}
     <p><span title="risk_anchor_source">风险锚点 {risk_anchor_source}</span> · <span title="chosen_line_id">选中路线 #{chosen_line_id}</span></p>
+    {scope && <p aria-label="实时规则范围">{scope}</p>}
     {showThreat && <div aria-label="公开出牌威胁估计"><div>{lines[0]}</div><div>{lines[1]}</div></div>}
     {gate === 'gate3' && reason && <ModelAdvice text={reason} />}
     {!!lethal_actions?.length && <p>选中动作 · {lethal_actions.join(' → ')}</p>}

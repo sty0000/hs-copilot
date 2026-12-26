@@ -559,6 +559,7 @@ def add_phase3a_routes(
         explanation = explain_threats(observed) if observed and result.get("gate") != "gate1" else []
         result["threat_explanation"] = explanation
         if ticket.live:
+            result["live_evidence"] = state.live_evidence
             adapter.last_gated_summary = {
                 **stamp, "match_id": state.match_id,
                 "candidate_coverage": candidate_coverage,

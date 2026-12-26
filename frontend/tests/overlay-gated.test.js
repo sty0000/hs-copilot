@@ -115,6 +115,33 @@ describe('Overlay gated analysis', () => {
     expect(canAnalyze(trackerSnapshot(snapshot, reply))).toBe(false)
     expect(canAnalyze(trackerSnapshot({ ...snapshot, ...reply }, reply))).toBe(true)
   })
+  it.each([
+    ['verified_scope', 12345, '版本 12345 · 当前局面在该版本规则范围内'],
+    ['unverified_build', null, '版本未知 · 无法核实适用规则'],
+    ['unsupported_state', 12345, '版本 12345 · 当前局面超出规则范围'],
+    ['awaiting_options', 12345, '版本 12345 · 等待日志提供可选动作'],
+  ])('shows live rule scope without asserting lethal for %s', async (status, build, text) => {
+    const live_evidence = { status, build }
+    serve({ ...response, live_evidence, state_revision: 12, analysis_request_id: 'new' })
+    const result = await requestOverlayAnalysis(GATED_MODE, { ...live(), state_revision: 12 }, false, 'new')
+    expect(result.decision.live_evidence).toEqual(live_evidence)
+    const html = render(GateSummary, { decision: result.decision })
+    expect(html).toContain(text)
+    expect(html).not.toContain('斩杀已验真')
+  })
+
+  it('omits missing, malformed and offline scope evidence', async () => {
+    for (const live_evidence of [undefined, { status: 'toString', build: 12345 },
+      { status: 'verified_scope', build: null }, { status: 'unsupported_state', build: '12345' }]) {
+      serve({ ...response, live_evidence, state_revision: 12, analysis_request_id: 'new' })
+      const result = await requestOverlayAnalysis(GATED_MODE, { ...live(), state_revision: 12 }, false, 'new')
+      expect(render(GateSummary, { decision: result.decision })).not.toContain('实时规则范围')
+    }
+    serve({ ...response, live_evidence: { status: 'verified_scope', build: 12345 } })
+    const result = await requestOverlayAnalysis(GATED_MODE, state)
+    expect(render(GateSummary, { decision: result.decision })).not.toContain('实时规则范围')
+  })
+
   it('renders both evidence lines from the accepted gate response without changing the engine risk', async () => {
     const lines = ['公开出牌 3 张 · 控制倾向', '原型下一抽估计 · 清场 12%']
     serve({ ...response, threat_explanation: lines, state_revision: 12, analysis_request_id: 'new' })
