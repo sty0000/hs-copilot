@@ -16,36 +16,36 @@
 .tracker-panel small { color: #a0afc7; font-size: 11px; }
 .tracker-panel summary small { float: right; }
 .tracker-panel p { margin: 6px 10px 9px; color: #c5d1e4; overflow-wrap: anywhere; }
-.play-filter {
+:is(.play-filter, .death-filter) {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px;
   background: #090f19; padding: 3px; margin: 0 9px 8px; border-radius: 9px;
 }
-.play-filter label { position: relative; min-width: 0; cursor: pointer; }
-.play-filter input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
-.play-filter span {
+:is(.play-filter, .death-filter) label { position: relative; min-width: 0; cursor: pointer; }
+:is(.play-filter, .death-filter) input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+:is(.play-filter, .death-filter) span {
   display: block; text-align: center; line-height: 2.1; border-radius: 6px;
   color: #b3c7e2; overflow-wrap: anywhere;
 }
-.play-filter label:hover span { background: #1b283d; }
-.play-filter input:checked + span { color: #f5f9ff; background: #304969; font-weight: 650; }
-.play-filter input:focus-visible + span { outline: 2px solid #91c6ff; }
+:is(.play-filter, .death-filter) label:hover span { background: #1b283d; }
+:is(.play-filter, .death-filter) input:checked + span { color: #f5f9ff; background: #304969; font-weight: 650; }
+:is(.play-filter, .death-filter) input:focus-visible + span { outline: 2px solid #91c6ff; }
 .tracker-panel .play-totals summary { color: #b3c7e2; }
-.play-history {
+:is(.play-history, .death-history) {
   list-style: none; margin: 0; padding: 0; max-height: 12em; overflow-y: auto;
   /* Use whole text lines, including when a long card name wraps. */
   max-height: round(down, min(12em, 32vh), 2em);
   line-height: 2; color: #e9edf5;
 }
-.play-history:focus-visible { outline: 2px solid #91c6ff; outline-offset: -2px; }
-.play-history li {
+:is(.play-history, .death-history):focus-visible { outline: 2px solid #91c6ff; outline-offset: -2px; }
+:is(.play-history, .death-history) li {
   display: grid; align-items: baseline; grid-template-columns: 5em 2.25em minmax(0, 1fr);
   gap: 8px; padding: 0 10px; overflow-wrap: anywhere;
 }
-.play-history li:nth-child(odd) { background: #172233; }
-.play-history li > span { color: #b5c6df; }
-.play-history [data-side=me] { color: #82d9ba; }
-.play-history [data-side=opponent] { color: #f2c481; }
-.tracker-panel .play-history .card-label { white-space: normal; overflow-wrap: anywhere; }
+:is(.play-history, .death-history) li:nth-child(odd) { background: #172233; }
+:is(.play-history, .death-history) li > span { color: #b5c6df; }
+:is(.play-history, .death-history) [data-side=me] { color: #82d9ba; }
+:is(.play-history, .death-history) [data-side=opponent] { color: #f2c481; }
+.tracker-panel :is(.play-history, .death-history) .card-label { white-space: normal; overflow-wrap: anywhere; }
 .held-row span { border-radius: 4px; color: #b8cdf5; background: #1e2c42; padding: 3px 5px; }
 .held-row b { color: #fff; margin-right: 5px; }
 .overlay .state-row, .overlay .tracker-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
