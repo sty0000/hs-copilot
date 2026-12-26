@@ -2,7 +2,7 @@ import React from 'react'
 import fs from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { currentAnalysis, GATED_MODE, GateSummary, requestOverlayAnalysis, trackerSnapshot } from '../src/main'
+import { currentAnalysis, GATED_MODE, GateSummary, ModelAdvice, requestOverlayAnalysis, RouteCard, RouteRisk, trackerSnapshot } from '../src/main'
 import { canAnalyze } from '../src/logHealth'
 
 const state = { hand: ['A'], board: [{ card_id: 'B', attack: 2 }], turn: 3 }
@@ -27,6 +27,74 @@ function serve(data, ok = true) {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('Overlay gated analysis', () => {
+  const render = (component, props) => renderToStaticMarkup(React.createElement(component, props))
+  const exact = { damage_basis: 'exact', simulated_damage: 5, lethal_verified: true, next_turn_risk: null }
+  it.each(['已确认斩杀，概率 0.99', 'Verified lethal', '斩杀概率 0.99', '斩杀已验真'])('filters unsupported claims from model advice: %s', async claim => {
+    serve({ ...response, reason: claim })
+    const data = await requestOverlayAnalysis(GATED_MODE, state)
+    expect(render(GateSummary, { decision: data.decision })).not.toContain(claim)
+    expect(render(ModelAdvice, { text: claim })).not.toContain(claim)
+    const recommended = '行动顺序与数值以引擎路线卡为准。'
+    const html = render(ModelAdvice, { text: { recommended, tempo: claim, defense: '验真结果请查看路线卡' } })
+    expect(html).not.toContain(claim)
+    expect(html).toContain(recommended)
+    expect(html).toContain('验真结果请查看路线卡')
+    expect(render(ModelAdvice, { text: '先破盾' })).toContain('模型意见')
+  })
+
+  it.each([0, 1, GATED_MODE])('rejects out-of-range legacy probabilities in mode %i', async mode => {
+    for (const invalid of [{ lethal_probability: 1.1 }, { die_next_turn_probability: -0.1 }]) {
+      const routes = [{ ...response.routes[1], ...invalid }]
+      serve(mode === 1 ? { context: { numeric_results: { routes } } } : { ...response, routes })
+      await expect(requestOverlayAnalysis(mode, state)).rejects.toThrow('Invalid engine route')
+    }
+  })
+
+  it.each([0, 1, GATED_MODE])('uses route evidence only for damage and risk in mode %i', async mode => {
+    const candidate = { ...response.routes[1], label: '极限斩杀', lethal_probability: 0.99, lethal_verified: true,
+      damage_basis: 'estimate', simulated_damage: 0, next_turn_risk: 0.34 }
+    const routes = [candidate, { ...response.routes[0], ...exact }]
+    serve(mode === 0 ? { routes: routes.map(r => ({ ...r, actions: r.actions.map(description => ({ description })) })) }
+      : mode === GATED_MODE ? { ...response, routes } : { context: { numeric_results: { routes } } })
+    const data = await requestOverlayAnalysis(mode, state)
+    expect(data.routes.map(route => route.lethal_verified)).toEqual([false, false])
+    const card = render(RouteCard, { route: data.routes[0], routeIndex: 0 })
+    expect(card).toContain('估计伤害 0')
+    expect(card).toContain('风险估计分 0.34')
+    expect(card).not.toMatch(/斩杀|%/)
+    expect(render(RouteRisk, { route: data.routes[0] })).toContain('0.34')
+    const other = render(RouteCard, { route: data.routes[1], routeIndex: 1 })
+    expect(other).toContain('模拟伤害 5')
+    expect(other).not.toContain('斩杀已验真')
+    expect(render(RouteRisk, { route: data.routes[1] })).toContain('未知')
+  })
+
+  it('only certifies the selected Gate 1 exact line with explicit verification', async () => {
+    for (const fields of [exact, {}, { ...exact, lethal_verified: false }, { ...exact, damage_basis: 'estimate' }]) {
+      const chosen = { ...response.routes[1], ...fields }
+      serve({ ...response, gate: 'gate1', chosen_actions: chosen.actions, lethal_actions: chosen.actions,
+        routes: [{ ...response.routes[0], ...exact }, chosen] })
+      const data = await requestOverlayAnalysis(GATED_MODE, state)
+      expect(data.routes.map(route => route.lethal_verified)).toEqual([fields === exact, false])
+      expect(render(GateSummary, { decision: data.decision }).includes('斩杀已验真')).toBe(fields === exact)
+    }
+  })
+
+  it('treats legacy numbers and invalid evidence as unknown and rejects non-finite anchors', async () => {
+    for (const fields of [{}, { damage_basis: 'unknown', simulated_damage: 5, next_turn_risk: 2 }]) {
+      serve({ ...response, reason: '斩杀已验真 99%', routes: [{ ...response.routes[1], ...fields }] })
+      const data = await requestOverlayAnalysis(GATED_MODE, state)
+      const card = render(RouteCard, { route: data.routes[0], routeIndex: 0 })
+      expect(card).toContain('伤害未知')
+      expect(card).toContain('风险未知')
+      expect(render(RouteRisk, { route: data.routes[0] })).toContain('未知')
+      expect(render(GateSummary, { decision: data.decision })).not.toMatch(/斩杀已验真|99%/)
+    }
+    for (const key of ['lethal_probability', 'die_next_turn_probability', 'score']) {
+      serve({ ...response, routes: [{ ...response.routes[1], [key]: NaN }] })
+      await expect(requestOverlayAnalysis(GATED_MODE, state)).rejects.toThrow('Invalid engine route')
+    }
+  })
   it('preserves the chosen instance in each route and rejects inconsistent action details', async () => {
     const chosen = { ...response.routes[1], actions: ['手牌第2张 → 对方第1位'] }
     const step = {

@@ -73,6 +73,86 @@ def lethal_payload() -> dict:
     }
 
 
+def test_damage_is_reported_separately_from_gate1_certification(client):
+    http, _ = client
+    for path in ["analyze", "llm/analysis/mode", "llm/analysis/gated"]:
+        result = http.post("/api/" + path, json={"mode": 0, "state": lethal_payload()})
+        assert result.status_code == 200
+        body = result.json()
+        rows = body["context"]["numeric_results"]["routes"] if path.endswith("mode") else body["routes"]
+        assert {row["simulated_damage"] for row in rows} == {0, 2}
+        for i, row in enumerate(rows):
+            assert row["damage_basis"] == "exact"
+            assert row["lethal_verified"] == (body.get("gate") == "gate1" and i == body["chosen_line_id"])
+            assert row["lethal_probability"] == int(row["lethal_verified"])
+            assert (row["next_turn_risk"] is None) == (row["simulated_damage"] == 2)
+
+
+@pytest.mark.parametrize("state", [lethal_payload(), {"mana": 0}])
+@pytest.mark.parametrize("key,value", [("cvar", "NaN"), ("die_next_turn_probability", -1),
+                                        ("lethal_probability", 1.01), ("j_risk", True)])
+def test_invalid_risk_cannot_bypass_validation_at_early_gates(client, state, key, value):
+    http, _ = client
+    anchor = dict(cvar=0, j_risk=0, mean_value=1, die_next_turn_probability=0,
+                  lethal_probability=0, has_uncompiled_tier3_cards=False)
+    anchor[key] = value
+    response = http.post("/api/llm/analysis/gated", json={"state": state, "risk_by_line": {"0": anchor}})
+    assert response.status_code == 422
+
+
+def test_gates_never_recommend_fatal_weapon_trade_over_passing(client):
+    http, _ = client
+    state = {"hero_health": 1, "hero_weapon_attack": 1, "hero_weapon_durability": 1, "opponent_deck_size": 0,
+             "opponent_board": [{"card_id": "t", "attack": 10, "health": 1, "cost": 1, "taunt": True}]}
+    data = http.post("/api/llm/analysis/gated", json={"state": state}).json()
+    assert data["chosen_actions"] == ["结束回合"]
+
+
+@pytest.mark.parametrize("extra", [
+    {"mechanics": [{"name": "UNKNOWN"}]}, {"tags": ["RANDOM"]}, {"attack": 2, "damage": 1},
+])
+def test_conflicting_or_unmodeled_spell_cannot_pass_as_verified(client, extra):
+    http, _ = client
+    state = lethal_payload()
+    state["hand"][0].update(extra)
+    data = http.post("/api/llm/analysis/gated", json={"state": state, "endpoint": "local-mock"}).json()
+    assert data["gate"] != "gate1"
+    assert all(not route["lethal_verified"] and route["damage_basis"] != "exact" for route in data["routes"])
+
+
+def test_no_stats_means_no_damage_or_risk_estimate_and_no_injected_anchor(client):
+    http, _ = client
+    data = http.post("/api/analyze", json={"state": {"hand": [{"card_id": "X"}],
+                                                     "opponent_board": [{"card_id": "Y"}]}}).json()
+    assert data["routes"]
+    for row in data["routes"]:
+        assert row["damage_basis"] == "unknown"
+        assert row["simulated_damage"] is None and row["next_turn_risk"] is None
+    result = http.post("/api/llm/analysis/gated", json={"state": lethal_payload(), "risk_by_line": {}}).json()
+    assert result["risk_anchor_source"] == "route_score_fallback"
+
+
+@pytest.mark.parametrize("path", ["analyze", "llm/analysis/mode", "llm/analysis/gated"])
+@pytest.mark.parametrize("effect", ["direct_damage", "aoe"])
+def test_damage_effect_without_a_number_is_not_one_point_of_evidence(client, path, effect):
+    http, _ = client
+    card = {"card_id": "X", "cost": 1, "effects": [effect]}
+
+    def rows():
+        response = http.post("/api/" + path, json={"state": {"hand": [card]}, "mode": 0,
+                                                  "endpoint": "local-mock"})
+        assert response.status_code == 200
+        data = response.json()
+        return data["context"]["numeric_results"]["routes"] if path.endswith("mode") else data["routes"]
+
+    assert all(r["damage_basis"] == "unknown" and r["simulated_damage"] is None
+               and r["next_turn_risk"] is None for r in rows())
+    card["text"] = "造成3点伤害。"
+    assert all(r["damage_basis"] == "estimate" and not r["lethal_verified"] for r in rows())
+    if effect == "direct_damage":
+        assert any(r["simulated_damage"] == 3 for r in rows())
+
+
 def contested_payload(*, tier3: bool = False) -> dict:
     final_id = "tier3" if tier3 else "c"
     return {

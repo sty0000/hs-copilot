@@ -8,6 +8,9 @@ if TYPE_CHECKING:
     from app.game.engine import Card, GameState
 
 
+ROUTE_METRIC_FIELDS = ("damage_basis", "simulated_damage", "next_turn_risk", "lethal_verified")
+
+
 _GATE3_SCHEMA_BASE: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -63,13 +66,18 @@ def render_gate3_prompt(
     compact: list[dict[str, Any]] = []
     unknown = unknown_card_texts or {}
     for candidate in candidates:
+        anchors = candidate.get("solver_anchors", {})
         row: dict[str, Any] = {
             "line_id": int(candidate["line_id"]),
             "label": str(candidate["label"]),
             "actions": list(candidate.get("actions", [])),
-            "solver_anchors": candidate.get("solver_anchors", {}),
+            "solver_anchors": {
+                key: anchors[key] for key in ("j_risk", "cvar", "card_coverage", "risk_anchor_source")
+                if key in anchors
+            },
+            **{key: candidate[key] for key in ROUTE_METRIC_FIELDS if key in candidate},
         }
-        coverage = str(candidate.get("card_coverage", candidate.get("solver_anchors", {}).get("card_coverage", "exact")))
+        coverage = str(candidate.get("card_coverage", anchors.get("card_coverage", "exact")))
         if coverage in {"partial_proxy", "opaque"}:
             row["unknown_card_text"] = {
                 card_id: str(unknown[card_id])
@@ -95,6 +103,8 @@ def render_gate3_prompt(
     scene_section = "\nScene:" + json.dumps(scene, ensure_ascii=False, separators=(",", ":"), sort_keys=True) if scene else ""
     prompt = (
         "Gate3: choose one candidate by solver risk. Do not invent actions or alter numbers. "
+        "Scores and next_turn_risk are heuristics. Damage is simulated net health and armor loss. "
+        "Null means unknown. Never claim verified lethal here. "
         "Return only JSON matching this schema: " + schema + "\nCandidates:" + payload + scene_section + alert_section
     )
     if len(prompt) > max_chars and scene_section:

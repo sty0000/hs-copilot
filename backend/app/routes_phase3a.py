@@ -9,7 +9,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Query, WebSocket, Web
 from pydantic import BaseModel, Field
 
 from app.analysis_state import AnalysisTicket
-from app.core.contracts import CardCoverage, DeckPosterior
+from app.core.contracts import DeckPosterior
 from app.deck import DeckCodec, build_deck, decode_deckstring
 from app.arena import tiered_arena_picks
 from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, can_act, card_from_json, card_from_payload, hand_probability, plan_routes
@@ -31,6 +31,7 @@ from app.llm import (
     post_game_summary_request,
     review_game_over,
 )
+from app.llm.gating import candidate_coverage as _candidate_coverage
 from app.llm.prompt import public_scene
 from app.llm.router import _is_loopback_url
 from app.logs import LogModeAdapter
@@ -109,30 +110,6 @@ def _count_card_ids(card_ids: list[str]) -> dict[str, int]:
         if card_id and card_id.lower() != "unknown":
             counts[card_id] = counts.get(card_id, 0) + 1
     return counts
-
-
-def _candidate_coverage(
-    state: GameState,
-    route: Any,
-    risk: Any,
-    tier3_card_ids: frozenset[str],
-    compiled_card_ids: frozenset[str],
-) -> CardCoverage:
-    visible_cards = [*state.hand, *state.board, *state.opponent_board]
-    state_coverage = min(
-        (card.coverage for card in visible_cards),
-        key=lambda coverage: {CardCoverage.OPAQUE: 0, CardCoverage.PARTIAL_PROXY: 1, CardCoverage.EXACT: 2}[coverage],
-        default=CardCoverage.EXACT,
-    )
-    if state_coverage is CardCoverage.OPAQUE:
-        return CardCoverage.OPAQUE
-    if state.secrets or state_coverage is CardCoverage.PARTIAL_PROXY:
-        return CardCoverage.PARTIAL_PROXY
-    if risk is not None and bool(getattr(risk, "has_uncompiled_tier3_cards", False)):
-        return CardCoverage.PARTIAL_PROXY
-    if any(action.card_id in tier3_card_ids and action.card_id not in compiled_card_ids for action in route.actions):
-        return CardCoverage.PARTIAL_PROXY
-    return CardCoverage.EXACT
 
 
 def retrieve_kb_context(store: KnowledgeStore, state: GameState) -> tuple[str, ...]:
@@ -413,14 +390,9 @@ def add_phase3a_routes(
                 for raw_line_id, raw_anchor in raw_risk_by_line.items():
                     if not isinstance(raw_anchor, dict) or set(raw_anchor) != required_risk_fields:
                         raise ValueError("each risk_by_line anchor must have the required fields")
-                    risk_by_line[int(raw_line_id)] = SolverAnchor(
-                        j_risk=float(raw_anchor["j_risk"]),
-                        cvar=float(raw_anchor["cvar"]),
-                        mean_value=float(raw_anchor["mean_value"]),
-                        die_next_turn_probability=float(raw_anchor["die_next_turn_probability"]),
-                        lethal_probability=float(raw_anchor["lethal_probability"]),
-                        has_uncompiled_tier3_cards=bool(raw_anchor["has_uncompiled_tier3_cards"]),
-                    )
+                    if str(int(raw_line_id)) != raw_line_id:
+                        raise ValueError("invalid risk line ID")
+                    risk_by_line[int(raw_line_id)] = SolverAnchor(**raw_anchor)
             use_kb = request.get("kb_context", False)
             if not isinstance(use_kb, bool):
                 raise ValueError("kb_context must be a boolean")
@@ -513,6 +485,7 @@ def add_phase3a_routes(
                 router,
                 endpoint,
                 risk_by_line=risk_by_line,
+                risk_anchor_source="injected" if raw_risk_by_line is not None else "cvar",
                 tier3_card_ids=tier3_card_ids,
                 compiled_card_ids=compiled_card_ids,
                 delta_close=delta_close,
@@ -524,7 +497,7 @@ def add_phase3a_routes(
                 unknown_card_texts=unknown_card_texts,
                 scene_summary=scene_summary,
             )
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         selected = result["chosen_line_id"]
@@ -539,14 +512,16 @@ def add_phase3a_routes(
             }
             for line_id, anchor in (risk_by_line or {}).items()
         }
-        selected_risk = (risk_by_line or {}).get(selected)
-        candidate_coverage = _candidate_coverage(
-            state,
-            routes[selected] if 0 <= selected < len(routes) else routes[0],
-            selected_risk,
-            tier3_card_ids,
-            compiled_card_ids,
-        ).value
+        coverages = [
+            _candidate_coverage(state, route, (risk_by_line or {}).get(index), tier3_card_ids, compiled_card_ids)
+            for index, route in enumerate(routes)
+        ]
+        candidate_coverage = coverages[selected].value
+        metrics = [
+            route.metrics(coverages[index], verified=(index == selected and result.get("gate") == "gate1"
+                                                      and chosen_actions == result.get("lethal_actions")))
+            for index, route in enumerate(routes)
+        ]
         result["candidate_coverage"] = candidate_coverage
         stamp = ticket.finish(adapter)
         alerts = list(result.get("threat_alerts") or [])
@@ -562,15 +537,15 @@ def add_phase3a_routes(
             }
         return {
             **result, **stamp, "threat_alerts": alerts,
-            "risk_anchor_source": "injected" if raw_risk_by_line is not None else "cvar",
             "chosen_actions": chosen_actions,
             "lethal_actions": result.get("lethal_actions", []),
             "routes": [
                 {
                     "line_id": index,
-                    "label": route.label,
+                    "label": route.display_label(metrics[index]["lethal_verified"]),
                     "score": route.score,
-                    "lethal_probability": route.lethal_probability,
+                    **metrics[index],
+                    "lethal_probability": float(metrics[index]["lethal_verified"]),
                     "die_next_turn_probability": route.die_next_turn_probability,
                     "risk": anchors_summary.get(index),
                     "actions": [action.description for action in route.actions],

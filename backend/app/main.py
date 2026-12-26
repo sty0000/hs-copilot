@@ -165,7 +165,10 @@ async def analyze(request: AnalyzeRequest) -> dict[str, Any]:
 
 
 def route_to_dict(route: Any) -> dict[str, Any]:
-    return {"label": route.label, "score": round(route.score, 3), "lethal_probability": round(route.lethal_probability, 3), "die_next_turn_probability": round(route.die_next_turn_probability, 3), "actions": [action.public_dict() for action in route.actions], "rationale": route.rationale, "sources": route.sources}
+    return {"label": route.display_label(), "score": round(route.score, 3), **route.metrics(),
+            "lethal_probability": 0.0, "die_next_turn_probability": round(route.die_next_turn_probability, 3),
+            "actions": [action.public_dict() for action in route.actions],
+            "rationale": route.rationale, "sources": route.sources}
 
 
 @app.post("/api/llm/endpoints")
