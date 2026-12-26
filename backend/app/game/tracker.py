@@ -37,18 +37,23 @@ class TrackerCounters:
 
     def snapshot(self, adapter: StreamingStateAdapter) -> dict:
         state = adapter.state
+        held, ordered = adapter.opponent_hand_slots()
+        counts = adapter.zone_counts()
+        if counts["opponent_hand"] is None:
+            held, ordered = [], False
         elapsed = None
         if self.turn_started is not None and not state.game_over:
             elapsed = max(0, int(time.monotonic() - self.turn_started))
         return {
+            "zone_counts": counts,
+            "hand_order_known": ordered,
             "elapsed_seconds": elapsed,
             "board_attack": [sum(max(0, card.attack) for card in side)
                              for side in (state.board, state.opponent_board)],
             "fatigue": [state.fatigue, self.enemy_fatigue],
             "held_cards": [
                 {"turns": max(0, state.turn - card.entered_turn), "source": card.source}
-                for card in adapter.instances.cards.values()
-                if card.zone == "HAND" and card.controller == "opponent"
+                for card in held
             ],
             "secret_slots": [
                 {"candidates": [key for key in TRIGGERS if key not in excluded],

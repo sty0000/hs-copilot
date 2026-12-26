@@ -6,6 +6,13 @@ const sources = { deck: '抽取', returned: '回手', generated: '生成', unkno
 const triggers = { spell: '施法必触发', minion: '下怪必触发', attack: '攻击相关', other: '其他' }
 type Trigger = keyof typeof triggers
 export type PublicTracker = {
+  zone_counts?: {
+    own_hand: number | null
+    own_deck: number | null
+    opponent_hand: number | null
+    opponent_deck: number | null
+  }
+  hand_order_known?: boolean
   elapsed_seconds?: number | null
   board_attack?: [number, number]
   fatigue?: [number, number]
@@ -31,6 +38,8 @@ export function TrackerPanel({ tracker, turn, live }: { tracker: PublicTracker; 
   const played = (counts: Record<string, number> = {}) =>
     Object.entries(counts).map(([id, n]) => name(id) + (n > 1 ? ' ×' + n : '')).join('、') || '暂无'
   const visibleOdds = live && deck?.exact
+  const ordered = tracker.hand_order_known === true && tracker.zone_counts?.opponent_hand === held_cards.length
+  const slots = ordered ? held_cards : [...held_cards].sort((a, b) => b.turns - a.turns)
   return <section className="tracker-panel" aria-label="公开记牌">
     <div className="turn-strip">
       <b>第 {turn} 回合 · {live && elapsed_seconds != null ? clock(elapsed_seconds) : '—'}</b>
@@ -49,9 +58,12 @@ export function TrackerPanel({ tracker, turn, live }: { tracker: PublicTracker; 
         </table>
       </div> : <p>{deck?.exact ? '牌库已空' : '等待可识别的己方牌表'}</p>}
     </details>
-    <div className="held-row">对方手牌 · {held_cards.length}
-      {held_cards.map((slot, index) => <span key={index}>{slot.turns} 回合 · {sources[slot.source] || sources.unknown}</span>)}
-    </div>
+    {slots.length > 0 && <div className="held-row">
+      <small>对方手牌 · {ordered ? '按槽位' : '位置未知，按停留时长'}</small>
+      {slots.map((slot, index) => <span key={index}>
+        {ordered && <b>#{index + 1}</b>}{slot.turns} 回合 · {sources[slot.source] || sources.unknown}
+      </span>)}
+    </div>}
     {secret_slots.map((slot, index) => <p key={index}>奥秘候选 {index + 1} · {slot.candidates.map(t => triggers[t]).join(' / ')}
       {!!slot.excluded.length && <small> 已排除 {slot.excluded.map(t => triggers[t]).join('、')}</small>}
     </p>)}

@@ -42,10 +42,10 @@ from app.logs import LogModeAdapter
 def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter, draws: int = 3) -> dict[str, Any]:
     deck = mode_adapter.state.decks
     counts, exact = adapter.instances.remaining(deck.card_ids)
-    size = adapter.state.deck_size
+    size = adapter.public_deck_size
     fresh = (adapter.log_health in (None, "live") and not adapter.deck_unavailable
              and (adapter.log_valid_until is None or time.time() < adapter.log_valid_until))
-    exact = (exact and bool(deck.card_ids) and deck.complete and fresh and not adapter.state.game_over
+    exact = (exact and size is not None and bool(deck.card_ids) and deck.complete and fresh and not adapter.state.game_over
              and sum(counts.values()) == size
              and not adapter.awaiting_player and not adapter.parse_error)
     return {
@@ -79,14 +79,14 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
     }
     return {
         "turn": state.turn, "mana": state.mana, "hero_health": state.hero_health,
-        "opponent_health": state.opponent_health, "deck_size": state.deck_size,
+        "opponent_health": state.opponent_health, "deck_size": remaining["deck_size"],
         "hero_armor": state.hero_armor, "opponent_armor": state.opponent_armor,
         "hero_weapon_attack": state.hero_weapon_attack, "hero_weapon_durability": state.hero_weapon_durability,
         "opponent_weapon_attack": state.opponent_weapon_attack, "opponent_weapon_durability": state.opponent_weapon_durability,
         "hero_can_attack": state.hero_can_attack, "hero_attacks_remaining": state.hero_attacks_remaining,
         "hero_power_available": state.hero_power_available, "hero_power_cost": state.hero_power_cost,
         "hero_power_damage": state.hero_power_damage, "my_hero_attack": state.my_hero_attack,
-        "opponent_deck_size": state.opponent_deck_size, "game_mode": mode_adapter.state.mode,
+        "opponent_deck_size": adapter.public_opponent_deck_size, "game_mode": mode_adapter.state.mode,
         "ranked_deck_id": state.ranked_deck_id or mode_adapter.state.decks.ranked_deck_id, "game_over": state.game_over,
         "hand": [card.card_id for card in state.hand],
         "board": [card.card_id for card in state.board],
@@ -96,7 +96,7 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
         "analysis_request_id": adapter.active_analysis.analysis_request_id if adapter.active_analysis else None,
         "played_cards": own_played, "completed_steps": adapter.completed_steps[-20:],
         "live_tracker": {
-            "deck_size": state.deck_size,
+            "deck_size": remaining["deck_size"],
             "own_played_count": len(own_played),
             "own_played_counts": _count_card_ids(own_played),
             "known_remaining_in_loaded_deck": remaining["known_remaining"],
@@ -500,7 +500,7 @@ def add_phase3a_routes(
             if ticket.live and risk_by_line is None and threat_matrix is None:
                 evidence = adapter.live_evidence
                 observed, threat_diagnostics = assess_threats(
-                    db, adapter.opponent_evidence(), state.opponent_deck_size,
+                    db, adapter.opponent_evidence(), adapter.public_opponent_deck_size,
                     get_database_path().with_name("threat_decks.json"),
                     {} if evidence.invalid else evidence.metadata,
                 )
@@ -631,7 +631,10 @@ def add_phase3a_routes(
 
     @app.post("/api/matches/{match_id}/review", dependencies=[coach])
     async def game_over_review(match_id: str, request: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        state = state_from_payload(request.get("state", {}))
+        try:
+            state = state_from_payload(request.get("state", {}))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail="Incomplete or invalid match state") from exc
         state.match_id = match_id
         result = await review_game_over(get_store(), state, float(request.get("expected_win_probability", 0.5)), str(request.get("result", "unknown")))
         return result

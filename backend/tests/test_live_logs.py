@@ -281,7 +281,10 @@ def test_reconnect_counts_actual_slots_even_when_earlier_draws_are_missing():
 def test_real_hslog_tracks_deck_transitions_and_late_creator_tags():
     adapter, modes = StreamingStateAdapter(), LogModeAdapter()
     modes.state.decks.card_ids = ["OWN", "A", "A", "B"]
-    for line in [*opening(), *local_action(), *entity(9, "", CONTROLLER=2, ZONE="DECK"),
+    # The declared four-card list alone cannot prove the current size after a reconnect.
+    for line in [*opening(), *entity(7, "", CONTROLLER=2, ZONE="DECK"),
+                 *entity(8, "", CONTROLLER=2, ZONE="DECK"),
+                 *entity(9, "", CONTROLLER=2, ZONE="DECK"), *local_action(),
                  record("SHOW_ENTITY - Updating Entity=9 CardID=A"),
                  record("    tag=ZONE value=HAND"), record("    tag=CONTROLLER value=2"),
                  *entity(10, "A", ZONE="HAND", CONTROLLER=2, CREATOR=6)]:
