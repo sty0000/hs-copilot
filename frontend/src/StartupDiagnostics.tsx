@@ -1,10 +1,15 @@
 import React, { useEffect, useState } from 'react'
+import { Layers, Library, Radio, RefreshCw } from 'lucide-react'
+import { CardImport } from './CardImport'
 import { logState, type LogStatus } from './logHealth'
 import './startup.css'
 
 type Diagnostics = {
   version: string
   logs: LogStatus
+  log_discovery?: {
+    source: 'auto' | 'override'; root_count: number | null; session_found: boolean; power_found: boolean
+  }
   catalog: { total: number; patch: string | null; mixed: boolean }
   deck: {
     received: number; expected: number | null; mapped: number; missing: number
@@ -48,35 +53,118 @@ export function watchDiagnostics(api: string, update: (value: Diagnostics | null
   }
 }
 
-export function DiagnosticsSummary({ data }: { data: Diagnostics | null | undefined }) {
-  if (data === undefined) return <div className="startup">正在连接本机服务…</div>
-  if (!data) return <div className="startup">请检查本机后端是否启动及 8765 端口是否被占用。每 5 秒自动重试。</div>
-  const { catalog, deck, logs } = data
-  const phase = logState(logs)
-  const patch = catalog.mixed ? '多个版本'
-    : !catalog.patch || catalog.patch === 'unknown' || /[\\/]/.test(catalog.patch) ? '版本未知' : catalog.patch
-  const time = logs.last_event_at ? new Date(logs.last_event_at * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—'
-  return <div className="startup">
-    <span>日志{logHints[phase]} · 最近事件 {time}</span>
-    <span>卡库 {catalog.total} 张 · {patch}</span>
-    <span>牌表 {deck.received}/{deck.expected ?? '待确认'} · {deck.complete ? '完整' : '待补全'}</span>
-    <span>按副本映射 {deck.mapped} · 缺失 {deck.missing} · 冲突 {deck.ambiguous}</span>
-    <span>{deck.exact && phase === 'live' ? '精确概率可用' : '精确概率暂停'}</span>
-    {(!catalog.total || deck.missing > 0) && <strong>请在「知识库与速记」导入对应版本的本地卡表。</strong>}
-    {deck.ambiguous > 0 && <strong>卡牌编号冲突，请核对本地卡库的重复映射。</strong>}
-    {!deck.complete && !deck.missing && !deck.ambiguous && <strong>等待完整牌表。若持续缺失，请重新选择套牌并排队。</strong>}
-  </div>
+function logGuide(discovery: Diagnostics['log_discovery'], phase: keyof typeof logHints) {
+  if (!discovery || phase !== 'disconnected') return logHints[phase]
+  if (discovery.root_count == null) return '正在检查日志目录'
+  if (!discovery.root_count) return discovery.source === 'override'
+    ? '指定的日志目录不可用，请检查 HS_LOGS_DIR。' : '未找到日志目录，请检查游戏安装位置。'
+  if (!discovery.session_found) return '已找到日志目录，等待新的对局会话。'
+  if (!discovery.power_found) return '已找到会话，尚未读到 Power.log。请检查日志设置和读取权限。'
+  return logHints[phase]
 }
 
-export function StartupDiagnostics({ api, children }: { api: string; children: React.ReactNode }) {
+type SetupProps = { data: Diagnostics | null | undefined; refresh?: () => void }
+
+function LogSetup({ data, refresh }: SetupProps) {
+  if (!data) return <>
+    <h2><Radio />游戏日志</h2>
+    {data === undefined ? <p>正在连接本机服务…</p> : <>
+      <p>请检查本机后端是否启动及 8765 端口是否被占用。每 5 秒自动重试。</p>
+      <div className="setup-tools"><button onClick={refresh}>重新连接</button></div>
+    </>}
+  </>
+  const { logs, log_discovery: discovery } = data
+  const phase = logState(logs)
+  const time = logs.last_event_at ? new Date(logs.last_event_at * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—'
+  const source = discovery?.source === 'override' ? '指定目录' : '自动发现'
+  return <>
+    <h2><Radio />游戏日志 <span data-ready={phase === 'live'}>{phase === 'live' ? '同步中' : '待同步'}</span></h2>
+    <b>{discovery ? source + ' · ' : ''}最近事件 {time}</b>
+    <p>{logGuide(discovery, phase)}</p>
+    <div className="setup-tools">
+      <details>
+        <summary>日志目录设置</summary>
+        <p>使用游戏安装目录下的 <code>Logs</code>，里面应有以 <code>Hearthstone_</code> 开头的会话目录。不要选单个会话或文件。</p>
+        <p>若自动发现失败，在 PowerShell 中运行下方命令，按提示粘贴 Logs 完整路径，再从同一窗口启动记牌器。</p>
+        <code>$env:HS_LOGS_DIR = Read-Host 'Logs 目录'</code>
+        <p>指定后只读该目录。要恢复自动发现，请在没有设置这个变量的窗口重新启动。</p>
+      </details>
+      <button onClick={refresh} aria-label="刷新记牌状态"><RefreshCw /> 刷新</button>
+    </div>
+  </>
+}
+
+function catalogReady({ catalog, deck }: Diagnostics) {
+  return catalog.total > 0 && !deck.missing && !deck.ambiguous
+}
+
+function CatalogStatus({ data }: SetupProps) {
+  if (!data) return <>
+    <h2><Library />本地卡库</h2>
+    <p>服务连接后可提交导入。</p>
+  </>
+  const { catalog, deck } = data
+  const patch = catalog.mixed ? '多个版本'
+    : !catalog.patch || catalog.patch === 'unknown' || /[\\/]/.test(catalog.patch) ? '版本未知' : catalog.patch
+  const ready = catalogReady(data)
+  return <>
+    <h2><Library />本地卡库 <span data-ready={ready}>{catalog.total ? ready ? '已载入' : '待核对' : '待导入'}</span></h2>
+    <b>{catalog.total} 张 · {patch}</b>
+    {!catalog.total ? <p>没有卡表也能看双方数量。导入后可识别牌名和费用。</p>
+      : <p>按副本映射 {deck.mapped} · 缺失 {deck.missing} · 冲突 {deck.ambiguous}</p>}
+    {!!catalog.total && deck.missing > 0 && <p>请导入与当前游戏版本一致的卡表。</p>}
+    {deck.ambiguous > 0 && <p>卡牌编号冲突，请核对本地卡库的重复映射。</p>}
+  </>
+}
+
+function DeckStatus({ data }: SetupProps) {
+  if (!data) return <>
+    <h2><Layers />本局套牌</h2>
+    <p>等待本机服务，精确概率暂停。</p>
+  </>
+  const { deck, logs } = data
+  const phase = logState(logs)
+  const ready = catalogReady(data)
+  const exact = ready && deck.exact && deck.complete && phase === 'live'
+  return <>
+    <h2><Layers />本局套牌 <span data-ready={exact}>{exact ? '精确概率可用' : '精确概率暂停'}</span></h2>
+    <b>{deck.received ? `牌表 ${deck.received}/${deck.expected ?? '待确认'} · ${deck.complete ? '完整' : '待补全'}` : '尚未识别套牌'}</b>
+    <p>{!deck.received ? '选择套牌并排队后自动识别。只编辑套牌不会切换本局牌表。'
+      : !ready ? '卡表缺失或有冲突，暂不计算逐牌概率。'
+      : !deck.complete ? '等待完整牌表。若持续缺失，请重新选择套牌并排队。'
+      : exact ? '概率按均匀抽牌计算，可在悬浮窗查看下一抽和未来 3 抽。'
+      : phase !== 'live' ? '等待日志同步和有效对局。' : '等待换牌结束、有效行动选项及可核实的牌库数量。'}</p>
+  </>
+}
+
+export function DiagnosticsSummary({ data, api = '', refresh }: SetupProps & { api?: string }) {
+  return <section className="setup-grid" aria-label="记牌准备">
+    <div className="setup-step"><LogSetup data={data} refresh={refresh} /></div>
+    <div className="setup-step">
+      <CatalogStatus data={data} />
+      {/* Preserve the selected file, pending import and result across failed polls. */}
+      <CardImport api={api} onImported={refresh} disabled={!data} />
+    </div>
+    <div className="setup-step"><DeckStatus data={data} /></div>
+  </section>
+}
+
+export function StartupDiagnostics({ api, children, controls }: {
+  api: string; children: React.ReactNode; controls: React.ReactNode
+}) {
   const [data, setData] = useState<Diagnostics | null>()
-  useEffect(() => watchDiagnostics(api, setData), [api])
+  const [attempt, retry] = useState(0)
+  useEffect(() => watchDiagnostics(api, setData), [api, attempt])
   return <>
     <header className="dash-header">{children}
       <span className={`badge ${data ? 'green' : 'gold'}`} role="status">
         {data === undefined ? '连接中' : data ? `本机服务在线 · v${data.version}` : '本机服务离线'}
       </span>
     </header>
-    <DiagnosticsSummary data={data} />
+    <div className="setup-title">
+      <div><h1>构筑记牌器</h1><p>只读本机日志 · 桌面版按 <kbd>Alt+L</kbd> 锁定或解除鼠标穿透</p></div>
+      {controls}
+    </div>
+    <DiagnosticsSummary data={data} api={api} refresh={() => retry(n => n + 1)} />
   </>
 }

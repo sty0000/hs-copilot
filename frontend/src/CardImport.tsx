@@ -20,18 +20,21 @@ export async function importCardFile(api: string, file: File, patch: string) {
   return result.imported
 }
 
-export function CardImport({ api }: { api: string }) {
+export function CardImport({ api, onImported, disabled }: {
+  api: string; onImported?: () => void; disabled?: boolean
+}) {
   const [file, setFile] = useState<File>()
   const [patch, setPatch] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   async function submit() {
-    if (!file || busy) return
+    if (!file || busy || disabled) return
     setBusy(true)
     setMessage('正在导入…')
     try {
       const count = await importCardFile(api, file, patch)
       setMessage(`已导入 ${count} 张牌`)
+      onImported?.()
     } catch (error) {
       setMessage(error instanceof SyntaxError ? 'JSON 格式错误' :
         error instanceof TypeError ? '请检查服务连接和文件权限' :
@@ -48,7 +51,7 @@ export function CardImport({ api }: { api: string }) {
     <div className="form-row">
       <input aria-label="卡表版本" placeholder="版本（留空表示未知）" maxLength={64} disabled={busy}
         value={patch} onChange={event => setPatch(event.target.value)} />
-      <button disabled={!file || busy} onClick={() => void submit()}>导入</button>
+      <button disabled={!file || busy || disabled} onClick={() => void submit()}>导入</button>
     </div>
     <small role="status">{message}</small>
   </details>

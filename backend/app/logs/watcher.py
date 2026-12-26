@@ -122,6 +122,20 @@ class HearthstoneLogWatcher:
         self._identities: dict[str, tuple[int, int]] = {}
         self._markers: dict[str, bytes] = {}
         self._stop = asyncio.Event()
+        self._discovery = self._discovery_summary(None)
+
+    def _discovery_summary(self, root_count: int | None) -> dict:
+        return {
+            "source": "override" if "HS_LOGS_DIR" in os.environ else "auto",
+            "root_count": root_count,
+            "session_found": self.active_session is not None,
+            "power_found": self.power_mtime is not None,
+        }
+
+    @property
+    def discovery(self) -> dict:
+        """Return only the last completed poll, without rescanning or exposing paths."""
+        return self._discovery.copy()
 
     @property
     def discovered_roots(self) -> list[Path]:
@@ -131,15 +145,16 @@ class HearthstoneLogWatcher:
         self._stop.set()
 
     async def poll_once(self) -> list[tuple[str, str, Path]]:
-        events = await asyncio.to_thread(self._read_events)
+        events, discovery = await asyncio.to_thread(self._read_events)
         if self.callback:
             for event in events:
                 result = self.callback(*event)
                 if asyncio.iscoroutine(result):
                     await result
+        self._discovery = discovery
         return events
 
-    def _read_events(self) -> list[tuple[str, str, Path]]:
+    def _read_events(self) -> tuple[list[tuple[str, str, Path]], dict]:
         self.power_mtime = None
         self.power_reset = False
         self.deck_reset = False
@@ -149,7 +164,7 @@ class HearthstoneLogWatcher:
         if not sessions:
             self.active_root = None
             self.active_session = None
-            return events
+            return events, self._discovery_summary(len(roots))
         session, root = max(sessions, key=lambda item: item[0].name)
         if session != self.active_session:
             self._offsets.clear()
@@ -197,7 +212,7 @@ class HearthstoneLogWatcher:
                 continue
             for line in lines:
                 events.append((name, line.rstrip(b"\r\n").decode("utf-8", errors="replace"), path))
-        return events
+        return events, self._discovery_summary(len(roots))
 
     async def run(self) -> None:
         while not self._stop.is_set():
