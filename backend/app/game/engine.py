@@ -411,10 +411,36 @@ def _boundary_id(event: dict[str, Any]) -> str | None:
     return ids.pop() if len(ids) == 1 and "" not in ids else None
 
 
+def _public_compact_play(event: dict[str, Any], instances: CardInstances) -> bool:
+    """Do not let a local alias override an opponent's hidden zone."""
+    sides = [event[key] for key in ("player", "controller") if key in event]
+    if any(type(side) not in (int, str) for side in sides):
+        return False
+    own = all(side in ("me", "self", 1, "1") for side in sides)
+    if not own and not all(side in ("opponent", "enemy", 2, "2") for side in sides):
+        return False
+    raw_id = event.get("entity_id")
+    if raw_id is not None:
+        if type(raw_id) not in (int, str) or not str(raw_id).isdecimal() or int(raw_id) <= 0:
+            return False
+        previous = instances.cards.get(int(raw_id))
+        if previous and previous.controller == "opponent" and own:
+            # A play alone cannot establish that a hidden card changed hands.
+            return False
+    ids = [event[key] for key in ("card_id", "cardId") if event.get(key) is not None]
+    if any(not isinstance(cid, str) or cid != ids[0] for cid in ids):
+        return False
+    zone = str(event.get("zone", "PLAY")).upper()
+    return (event.get("visible", True) in (True, "true", "1")
+            and str(event.get("card_type", "")).upper() != "HERO_POWER"
+            and (zone in ("PLAY", "GRAVEYARD") or (own and bool(sides) and zone == "SECRET")))
+
+
 @dataclass(slots=True)
 class _HandPlay:
     block: packets.Block
     controller: int
+    turn: int | None
     revealed: str | None = None
     confirmed: str | None = None
 
@@ -529,7 +555,7 @@ class StreamingStateAdapter:
             self.mode_epoch, self.parse_error, self.awaiting_player, self.action_player, self.log_health, self._loaded_ids,
             self.deck_unavailable, self.live_evidence.epoch,
             self._zone_snapshot_ready, self._has_starting_size, self.waiting_first_options,
-            self.counters.enemy_fatigue, tuple(self.completed_steps[-20:]), self.opponent_evidence(),
+            self.counters.enemy_fatigue, len(self.counters.plays), tuple(self.completed_steps[-20:]), self.opponent_evidence(),
             tuple((slot, tuple(sorted(excluded))) for slot, excluded in self.counters.secrets.items()),
             tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn,
                    self._entity_tags.get(c.entity_id, {}).get(T.ZONE_POSITION) if c.zone == "HAND" else None)
@@ -768,12 +794,11 @@ class StreamingStateAdapter:
             self._record_draw(cid)
         self.sync_deck_size()
         if zone == "PLAY":
+            public_id = item.card_id if owner == "me" or item.card_id == cid else None
             eligible = (explicit and ((was_in_hand and eid in self._deck_draws) or origin_hint == "deck")
-                        and item.original_owner == "opponent" and item.card_id == cid
-                        and event.get("player", event.get("controller")) in ("opponent", "enemy", 2, "2")
-                        and str(event.get("card_type", "")).upper() != "HERO_POWER")
-            self._record_play(item.card_id or "", owner == "me", item.origin == "deck",
-                              evidence_id=eid if eligible else None)
+                        and item.original_owner == "opponent" and owner == "opponent")
+            self._record_play(public_id or "", owner == "me", item.origin == "deck",
+                              turn=self.counters.numbered_turn, evidence_id=eid if eligible else None)
         previous_card = self._visible_cards.get(eid)
         kind = str(event.get("card_type", previous_card.card_type if previous_card else "")).upper()
         destination = None
@@ -810,15 +835,15 @@ class StreamingStateAdapter:
             if self._hslog_parser is not None:
                 return False
             self.state.turn = int(event.get("turn", self.state.turn + 1))
-            self.counters.start_turn(self.state.turn)
+            self.counters.start_turn(self.state.turn, numbered=str(event.get("turn")).isdecimal())
             self.state.mana = min(self.state.turn, 10)
             player = str(event.get("player", ""))
             self._turn_evidence = {"me": "me", "self": "me", "opponent": "opponent"}.get(player, "unknown")
             self.state.current_player = self._turn_evidence
         elif kind in {"PLAY_CARD", "CARD_PLAYED"}:
-            if (event.get("player", event.get("controller")) not in {None, "me", "self", 1, "1"}
-                    and (event.get("visible", True) not in (True, "true", "1")
-                         or str(event.get("zone", "PLAY")).upper() not in ("PLAY", "GRAVEYARD"))):
+            # A compact replay may omit both sides (legacy local play), but it
+            # cannot supply an alternative identity during a Power.log block.
+            if self._hslog_parser is not None or self.state.game_over or not _public_compact_play(event, self.instances):
                 return False
             self._move_event(event, "PLAY", "HAND")
         elif kind in {"ATTACK", "ATTACKED"}:
@@ -994,7 +1019,7 @@ class StreamingStateAdapter:
                 self._hand_play = None
                 if (tags.get(T.ZONE) == Zone.HAND and tags.get(T.CONTROLLER) in self._player_entities.values()
                         and self._my_player_id is not None and tags.get(T.CARDTYPE) != CardType.HERO_POWER):
-                    self._hand_play = _HandPlay(packet, tags[T.CONTROLLER])
+                    self._hand_play = _HandPlay(packet, tags[T.CONTROLLER], self.counters.numbered_turn)
             # Only a confirmed local play from hand can test an existing slot.
             self._probe = None
             if (self._hand_play and self._hand_play.block is packet and len(self.counters.secrets) == 1
@@ -1110,7 +1135,7 @@ class StreamingStateAdapter:
                     self.state.current_player = self._turn_evidence = "unknown"
                 self._flag_ahead = False
             self.state.turn = max(1, int(value))
-            self.counters.start_turn(self.state.turn)
+            self.counters.start_turn(self.state.turn, numbered=int(value) > 0)
         elif tag == T.STATE and eid == self._game_entity and value == State.COMPLETE:
             self._apply_event({"type": "GAME_OVER"})
         if (tag == T.ZONE and previous_zone == Zone.DECK and value == Zone.HAND
@@ -1257,7 +1282,7 @@ class StreamingStateAdapter:
             instance = self.instances.cards.get(eid)
             eligible = not own and instance and instance.original_owner == "opponent" and eid in self._deck_draws
             self._record_play(play.confirmed, own, instance is None or instance.origin == "deck",
-                              evidence_id=eid if eligible else None)
+                              turn=play.turn, evidence_id=eid if eligible else None)
 
     def _check_secret(self, block: packets.Block, tags: dict) -> None:
         slots = self.counters.secrets
@@ -1279,12 +1304,14 @@ class StreamingStateAdapter:
         """Public original-card plays in first-play order, one observation per instance."""
         return tuple(self._opponent_plays.values())
 
-    def _record_play(self, card_id: str, own: bool, original: bool, *, evidence_id: int | None = None) -> None:
-        if not card_id:
+    def _record_play(self, card_id: str, own: bool, original: bool, *, turn: int | None,
+                     evidence_id: int | None = None) -> None:
+        if card_id.strip().upper() in {"", "?", "UNKNOWN", "UNKNOWN_CARD"}:
             return
         if (not own and original and evidence_id is not None and evidence_id not in self._non_original
-                and card_id.strip().upper() not in {"", "?", "UNKNOWN", "UNKNOWN_CARD", "GAME_005"}):
+                and card_id.strip().upper() != "GAME_005"):
             self._opponent_plays.setdefault(evidence_id, card_id)
+        self.counters.plays.append((turn, "me" if own else "opponent", card_id))
         (self.state.own_played_cards if own else self.state.opponent_played_cards).append(card_id)
         self.state.played_cards.append(card_id)
         self.completed_steps.append(f"play:{card_id}")

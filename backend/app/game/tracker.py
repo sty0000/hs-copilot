@@ -16,10 +16,14 @@ class TrackerCounters:
     def __init__(self) -> None:
         self.turn_started: float | None = None
         self.turn: int | None = None
+        self.numbered_turn: int | None = None
+        # One row per resolved use, not per instance. Never retain event payloads.
+        self.plays: list[tuple[int | None, str, str]] = []
         self.enemy_fatigue = 0
         self.secrets: dict[int, set[str]] = {}
 
-    def start_turn(self, turn: int) -> None:
+    def start_turn(self, turn: int, *, numbered: bool = True) -> None:
+        self.numbered_turn = turn if numbered and turn > 0 else None
         if self.turn != turn:
             self.turn = turn
             self.turn_started = time.monotonic()
@@ -48,6 +52,10 @@ class TrackerCounters:
             "zone_counts": counts,
             "hand_order_known": ordered,
             "elapsed_seconds": elapsed,
+            "play_history": [
+                {"turn": turn, "side": side, "card_id": card_id}
+                for turn, side, card_id in self.plays
+            ],
             "board_attack": [sum(max(0, card.attack) for card in side)
                              for side in (state.board, state.opponent_board)],
             "fatigue": [state.fatigue, self.enemy_fatigue],
