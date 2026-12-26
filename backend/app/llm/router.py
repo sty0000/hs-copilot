@@ -174,12 +174,14 @@ class LLMRouter:
             text = ""
         if not isinstance(reasoning, str):
             reasoning = ""
-        if not text.strip():
+        # Gate 3 classifies filtered/truncated structured replies by finish
+        # reason even if the provider supplied no final text.
+        if request.schema is None and not text.strip():
             if reasoning.strip():
                 raise RuntimeError(f"LLM endpoint returned reasoning without final content: {selected.name}")
             raise RuntimeError(f"LLM endpoint returned no text: {selected.name}")
         cleaned = strip_think(text)
-        if not cleaned:
+        if request.schema is None and not cleaned:
             raise RuntimeError(f"LLM endpoint returned only hidden reasoning: {selected.name}")
         return {
             "text": cleaned,

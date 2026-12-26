@@ -29,6 +29,10 @@ $env:PYTHONPATH = "backend"
 
 ## 分开测量模型重排和卡面文本
 
+每道题只会出现在 `partial_hand_probe.excluded` 或 `attempts` 之一。前者按题记录首个排除原因，包括没有手牌可降级、候选不足两条、提示超限、未进入 Gate 3、两臂提示相同或公开场面不一致。超预算时先舍弃可选卡面，保留公开场面。若仍超限则记为 `prompt_too_long`，不调用模型。两臂因舍弃卡面而完全相同时记为 `identical_prompts`。
+
+入选后的回答复用在线门控。完成原因为 `length` 时记为 `truncated`，其余非 `stop`（含 null）记为 `unfinished`。超过 4096 字符的回答记为 `response_too_long`，含重复键的回答记为 `invalid_schema`。回退选项不参与模型计分。
+
 `partial_hand_probe` 是单独的受控实验。将第一张手牌的覆盖标记降为 partial_proxy，保留固定题本身的规则效果。只收集至少两条可选路线、两侧都进入 Gate 3、包含同一份实战公开局面摘要 且提示词确有差异的题。每对共用同一局面、候选与风险分，plain 省略卡面，text 附上该牌的公开卡面。输出 prompts 仅含 case_id、arm、prompt。评分回到未降级的原题。baseline_correct 是该组 CVaR 答对数，candidate_ceiling 是候选中至少有一条能答对的题数，choice_matters 是候选有对有错的题数。
 
 需要评估已有的本地回答时，追加 `--replies replies.json` 并使用新的输出文件名。输入为含非空 `model` 与 `responses` 数组的 JSON 对象。每个元素保留导出的三个字段，并增加 `status_code`（HTTP 整数状态）、`finish_reason`（字符串或 null）和 `text`（本地路由移除思考段后的回答字符串，可为空）。只有 2xx、完成原因 stop 且通过 Gate 3 校验的回答才参与计分。请用同一模型和推理参数成对保留原始回答。工具不运行模型，无法验证记录来源，不能把测试样例视作推理证据。

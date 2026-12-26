@@ -10,7 +10,7 @@ from typing import Any, Mapping
 from app.core.contracts import CandidateLine, CardCoverage
 from app.game import GameState, Route, plan_routes, solve_lethal
 from app.game.bayesian_threats import ThreatMatrix
-from .prompt import gate3_json_schema, render_gate3_prompt
+from .prompt import PromptBudgetExceeded, gate3_json_schema, render_gate3_prompt
 from .ranking import RiskAnchors, default_risk_evaluator
 from .router import LLMRequest
 
@@ -46,25 +46,14 @@ def candidate_coverage(
     return CardCoverage.EXACT
 
 
-def _fallback(
-    line_id: int,
-    route: Route,
-    *,
-    anchor_source: str,
-    reason: str,
-) -> dict[str, Any]:
-    return {
-        "chosen_line_id": line_id,
-        "choice_id": line_id,
-        "reason": "Gate3 fallback: engine Top-1 retained",
-        "play_around": False,
-        "gate": "fallback",
-        "gate_reason": "gate3_failed",
-        "fallback_reason": reason,
-        "llm_used": False,
-        "risk_anchor_source": anchor_source,
-        "token_usage": None,
-    }
+MAX_GATE3_RESPONSE_CHARS = 4096
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate response field")
+    return result
 
 
 async def gate_and_rerank(
@@ -91,7 +80,7 @@ async def gate_and_rerank(
         raise ValueError("routes must contain at least one engine route")
     if not math.isfinite(delta_close) or delta_close < 0:
         raise ValueError("delta_close must be a finite non-negative value")
-    if not 3 <= top_k <= 5 or timeout <= 0:
+    if type(top_k) is not int or not 3 <= top_k <= 5 or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("top_k must be in [3, 5] and timeout must be positive")
 
     def uncompiled(route: Route) -> bool:
@@ -173,7 +162,7 @@ async def gate_and_rerank(
         for line_id, _, risk, _ in anchored
     }
     by_risk = sorted(anchored, key=lambda item: (-gate2_scores[item[0]], item[0]))
-    best_index, best_route, _, best_source = by_risk[0]
+    best_index, _, _, best_source = by_risk[0]
     alerts = threat_matrix.alerts() if threat_matrix else ()
 
     all_exact = all(line.card_coverage is CardCoverage.EXACT for line in candidate_lines)
@@ -220,13 +209,34 @@ async def gate_and_rerank(
         ]
         candidate["solver_anchors"]["risk_anchor_source"] = source
         candidates.append(candidate)
-    prompt = render_gate3_prompt(
-        candidates,
-        unknown_card_texts=unknown_card_texts,
-        scene_summary=scene_summary,
-        threat_alerts=alerts,
-        kb_context=kb_context() if callable(kb_context) else kb_context,
-    )
+
+    def fallback(reason: str) -> dict[str, Any]:
+        return {
+            "chosen_line_id": best_index,
+            "choice_id": best_index,
+            "reason": "Gate3 fallback: engine Top-1 retained",
+            "play_around": False,
+            "gate": "fallback",
+            "gate_reason": "gate3_failed",
+            "fallback_reason": reason,
+            "llm_used": False,
+            "risk_anchor_source": best_source,
+            "threat_alerts": list(alerts),
+            "threat_penalty": penalties[best_index],
+            "token_usage": None,
+        }
+
+    hints = kb_context() if callable(kb_context) else kb_context
+    try:
+        prompt = render_gate3_prompt(
+            candidates,
+            unknown_card_texts=unknown_card_texts,
+            scene_summary=scene_summary,
+            threat_alerts=alerts,
+            kb_context=hints,
+        )
+    except PromptBudgetExceeded:
+        return fallback("prompt_too_long")
     try:
         response = await asyncio.wait_for(
             router.complete(
@@ -242,29 +252,36 @@ async def gate_and_rerank(
             timeout=timeout,
         )
     except asyncio.TimeoutError:
-        return _fallback(best_index, best_route, anchor_source=best_source, reason="timeout")
+        return fallback("timeout")
     except RuntimeError as exc:
         reason = "budget_exceeded" if str(exc) == "budget_exceeded" else "router_error"
-        return _fallback(best_index, best_route, anchor_source=best_source, reason=reason)
+        return fallback(reason)
     except Exception:
-        return _fallback(best_index, best_route, anchor_source=best_source, reason="router_error")
+        return fallback("router_error")
 
     if not isinstance(response, dict):
-        return _fallback(best_index, best_route, anchor_source=best_source, reason="router_error")
+        return fallback("router_error")
     status_code = response.get("status_code", 200)
     if isinstance(status_code, bool) or not isinstance(status_code, int) or not 200 <= status_code < 300:
-        return _fallback(best_index, best_route, anchor_source=best_source, reason="router_error")
+        return fallback("router_error")
     if response.get("finish_reason") == "length":
-        return _fallback(best_index, best_route, anchor_source=best_source, reason="truncated")
+        return fallback("truncated")
+    if response.get("finish_reason") != "stop":
+        return fallback("unfinished")
     text = response.get("text")
+    if isinstance(text, str) and len(text) > MAX_GATE3_RESPONSE_CHARS:
+        return fallback("response_too_long")
     if not isinstance(text, str) or not text.strip():
-        return _fallback(best_index, best_route, anchor_source=best_source, reason="invalid_schema")
+        return fallback("invalid_schema")
     try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        return _fallback(best_index, best_route, anchor_source=best_source, reason="invalid_schema")
+        parsed = json.loads(text, object_pairs_hook=_unique_fields)
+        # Reject escaped lone surrogates before returning strings to FastAPI.
+        if isinstance(parsed, dict) and isinstance(parsed.get("reason"), str):
+            parsed["reason"].encode("utf-8")
+    except (ValueError, RecursionError):
+        return fallback("invalid_schema")
     if not isinstance(parsed, dict) or set(parsed) != {"choice_id", "play_around", "reason"}:
-        return _fallback(best_index, best_route, anchor_source=best_source, reason="invalid_schema")
+        return fallback("invalid_schema")
     chosen = parsed["choice_id"]
     candidate_ids = {line_id for line_id, _, _, _ in anchored}
     if (
@@ -275,7 +292,7 @@ async def gate_and_rerank(
         or not isinstance(parsed["reason"], str)
         or not parsed["reason"].strip()
     ):
-        return _fallback(best_index, best_route, anchor_source=best_source, reason="invalid_schema")
+        return fallback("invalid_schema")
     return {
         "chosen_line_id": chosen,
         "choice_id": chosen,

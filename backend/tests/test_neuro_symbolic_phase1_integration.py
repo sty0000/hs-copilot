@@ -27,6 +27,7 @@ class Gate3Stub:
         self.requests.append((request, endpoint))
         return {
             "status_code": 200,
+            "finish_reason": "stop",
             "text": json.dumps(
                 {
                     "choice_id": self.choice_id,

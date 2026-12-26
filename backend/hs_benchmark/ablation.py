@@ -111,9 +111,9 @@ def _contrast(rows, before, after):
 
 
 def _partial(scenario, exact, cards, replies):
-    # Controlled coverage perturbation only. Score choices on the intact fixture.
+    """Return a primary exclusion reason or scores from the intact fixture."""
     if not exact.hand:
-        return None
+        return "no_hand"
     state = exact.copy()
     card = state.hand[0]
     card.coverage = CardCoverage.PARTIAL_PROXY
@@ -122,15 +122,18 @@ def _partial(scenario, exact, cards, replies):
                                       snapshot.card_type, snapshot.attack, snapshot.health))
     routes = _routes(state)
     if len(routes) < 2:
-        return None
+        return "single_candidate"
     risks = evaluate_routes_with_cvar(state, routes)
     pair = gate_pair(scenario.scenario_id, state, routes, risks, {card.card_id: text}, replies)
-    if not all(v["prompt"] for v in pair.values()) or pair["plain"]["prompt"] == pair["text"]["prompt"]:
-        return None
-    # The production renderer may drop the scene to meet its prompt budget.
+    if any(v["status"] == "prompt_too_long" for v in pair.values()):
+        return "prompt_too_long"
+    if not all(v["prompt"] for v in pair.values()):
+        return "gate3_bypassed"
+    if pair["plain"]["prompt"] == pair["text"]["prompt"]:
+        return "identical_prompts"
     scenes = [v["prompt"].partition("\nScene:")[2] for v in pair.values()]
     if not scenes[0] or scenes[0] != scenes[1]:
-        return None
+        return "scene_mismatch"
     correct = [_replay(exact, r.actions) == scenario.expected_feasible for r in routes]
     baseline = _risk_choice(state, routes, risks)
     return pair, correct, baseline
@@ -138,7 +141,7 @@ def _partial(scenario, exact, cards, replies):
 
 def compare(replies: Replies | None = None):
     cards = load_cards(fixture_cards=True)
-    cases, requests, attempts, paired = [], [], [], []
+    cases, requests, attempts, paired, excluded = [], [], [], [], []
     for scenario in load_scenarios():
         case_id = scenario.scenario_id
         state = game_state(scenario, cards)
@@ -150,7 +153,8 @@ def compare(replies: Replies | None = None):
         cases.append({"case_id": case_id, "lethal": scenario.expected_feasible, **row})
 
         result = _partial(scenario, state, cards, replies)
-        if result is None:
+        if isinstance(result, str):
+            excluded.append({"case_id": case_id, "reason": result})
             continue
         pair, correct, baseline = result
         attempts.append({"case_id": case_id, "baseline_correct": correct[baseline],
@@ -176,7 +180,7 @@ def compare(replies: Replies | None = None):
             "baseline_correct": sum(a["baseline_correct"] for a in attempts),
             "candidate_ceiling": sum(a["any_correct"] for a in attempts),
             "choice_matters": sum(a["any_correct"] and not a["all_correct"] for a in attempts),
-            "attempts": attempts, "paired": paired,
+            "excluded": excluded, "attempts": attempts, "paired": paired,
             "deltas": [_contrast(paired, "cvar", "plain"), _contrast(paired, "plain", "text"),
                        _contrast(paired, "cvar", "text")],
         },
