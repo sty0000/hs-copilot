@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 import uuid
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
-from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -17,6 +18,7 @@ from app.llm import AsyncDAG, DAGNode, LLMEndpoint, LLMRequest, LLMRouter, sched
 from app.llm.llama_manager import LlamaServerManager
 from app.logs import HearthstoneLogWatcher, LogModeAdapter
 from app.logs.live import LiveLogs
+from app.match_history import MatchHistory
 from app.routes_phase3a import add_phase3a_routes, begin_analysis, coach_guard, remaining_deck, state_snapshot
 from app.training import qlora_config
 
@@ -46,7 +48,9 @@ async def lifespan(app: FastAPI):
     app.state.service_id = uuid.uuid4().hex
     router.inference_enabled = True
     mode_adapter.reset()
-    app.state.logs = LiveLogs(HearthstoneLogWatcher(), adapter, mode_adapter, store.resolve_deck_ids)
+    app.state.history = MatchHistory(store.connection)
+    app.state.logs = LiveLogs(HearthstoneLogWatcher(), adapter, mode_adapter, store.resolve_deck_ids,
+                              on_finish=app.state.history.record)
     consumer = asyncio.create_task(app.state.logs.run(), name="hearthstone-log-consumer")
     try:
         yield
@@ -134,6 +138,32 @@ async def current_state() -> dict[str, Any]:
         cid: {"name": row["name"], "cost": row["cost"]} for cid, row in faces.items()
     }
     return snapshot
+
+
+async def local_history(request: Request) -> MatchHistory:
+    # Null origins include sandboxed web pages. The packaged dashboard uses IPC.
+    if (request.headers.get("x-local-history") != "local" or
+            request.headers.get("origin") not in (None, "http://127.0.0.1:5173", "http://localhost:5173")):
+        raise HTTPException(403, "请从本地控制台查看战绩")
+    return request.app.state.history
+
+
+@app.get("/api/tracker/history")
+async def tracker_history(history: MatchHistory = Depends(local_history)) -> dict:
+    try:
+        return history.summary()
+    except sqlite3.Error:
+        raise HTTPException(503, "本地战绩暂不可用") from None
+
+
+@app.post("/api/tracker/history")
+async def save_history(enabled: bool = Body(embed=True, strict=True),
+                       history: MatchHistory = Depends(local_history)) -> dict:
+    try:
+        history.configure(enabled)
+    except sqlite3.Error:
+        raise HTTPException(503, "无法更新战绩设置") from None
+    return await tracker_history(history)
 
 
 @app.get("/api/logs/status")
