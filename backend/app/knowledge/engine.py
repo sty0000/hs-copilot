@@ -240,6 +240,52 @@ class KnowledgeStore:
                 rows[row["card_id"]] = dict(row)
         return rows
 
+    @staticmethod
+    def _printed_stats(row, *keys: str) -> dict[str, int | None]:
+        try:
+            source = json.loads(row["source_data"] or "null")
+        except (ValueError, TypeError, RecursionError):
+            source = None
+        if not isinstance(source, dict) or source.get("id", source.get("cardId")) != row["card_id"]:
+            source = None
+        result = {}
+        for key in keys:
+            # import_cards stores zero for absent fields. Only the original
+            # record distinguishes those defaults from a printed zero.
+            if source is not None:
+                value = source.get(key)
+            else:
+                value = row[key] if key != "durability" and row[key] != 0 else None
+            result[key] = value if type(value) is int and abs(value) < 2**53 else None
+        return result
+
+    def get_card_labels(self, card_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """Batch display lookup, keeping label costs consistent with the inspected face."""
+        ids = sorted(set(card_ids))
+        labels = {}
+        for start in range(0, len(ids), 900):
+            batch = ids[start:start + 900]
+            placeholders = ",".join("?" for _ in batch)
+            for row in self.connection.execute(
+                f"SELECT card_id, name, cost, source_data FROM cards WHERE card_id IN ({placeholders})", batch
+            ):
+                labels[row["card_id"]] = {"name": row["name"] or "", **self._printed_stats(row, "cost")}
+        return labels
+
+    def get_card_face(self, card_id: str) -> dict[str, Any] | None:
+        """Read one printed face, independent of the current game and user notes."""
+        row = self.connection.execute(
+            "SELECT card_id, name, text, card_type, cost, attack, health, source_data "
+            "FROM cards WHERE card_id = ? COLLATE BINARY", (card_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "card_id": row["card_id"], "name": row["name"] or "",
+            "text": row["text"] or "", "card_type": row["card_type"] or "",
+            **self._printed_stats(row, "cost", "attack", "health", "durability"),
+        }
+
     def search_cards(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
         bounded_limit = max(1, min(limit, 100))
         if not query.strip():

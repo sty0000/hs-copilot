@@ -6,7 +6,7 @@ import sqlite3
 import time
 from typing import Any
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 from app.analysis_state import AnalysisTicket
@@ -253,6 +253,31 @@ def add_phase3a_routes(
         db: KnowledgeStore = get_store()
         cards = db.search_cards(q, limit)
         return {"cards": cards, "returned": len(cards), "total": db.connection.execute("SELECT COUNT(*) FROM cards").fetchone()[0]}
+
+    @app.post("/api/knowledge/card-face")
+    async def card_face(request: Request, response: Response) -> dict[str, Any]:
+        headers = {"Cache-Control": "no-store"}
+        invalid = HTTPException(422, "请仅提供一个有效的卡牌 ID", headers=headers)
+        if request.query_params or request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            raise invalid
+        # Avoid echoing malformed input through framework validation errors.
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 2048:
+                raise invalid
+            raw.extend(chunk)
+        try:
+            payload = json.loads(raw.decode("utf-8"), object_pairs_hook=lambda pairs: dict(pairs) if len(pairs) == 1 else {})
+        except (ValueError, RecursionError):
+            raise invalid from None
+        key = payload.get("card_id") if isinstance(payload, dict) else None
+        if not isinstance(key, str) or not 1 <= len(key) <= 128 or key.strip() != key or not key.isprintable():
+            raise invalid
+        result = get_store().get_card_face(key)
+        if result is None:
+            raise HTTPException(404, "本机卡库未收录该卡牌", headers=headers)
+        response.headers.update(headers)
+        return result
 
     @app.post("/api/knowledge/cards/import")
     async def import_card_table(request: Request) -> dict[str, Any]:

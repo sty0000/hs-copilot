@@ -92,7 +92,7 @@ def test_snapshot_looks_up_public_card_faces_only(monkeypatch):
             assert set(ids) == {"A", "B", "PUBLIC"}
             return {"A": {"name": "Free", "cost": 0, "text": "unnecessary"}}
 
-        monkeypatch.setattr(main.store, "get_public_cards_by_ids", lookup)
+        monkeypatch.setattr(main.store, "get_card_labels", lookup)
         main.mode_adapter.state.decks.card_ids = ["A", "B"]
         main.adapter.sync_deck_size(["A", "B"])
         main.adapter.apply("DRAW player=opponent card_id=HIDDEN")

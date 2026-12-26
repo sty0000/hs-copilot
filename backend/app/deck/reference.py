@@ -25,7 +25,7 @@ def _project(adapter, store, reference) -> list[dict]:
     counts, consistent = adapter.instances.remaining(list(ids))
     if not consistent or sum(counts.values()) != adapter.public_deck_size or sum(counts.values()) > 100:
         raise ValueError("套牌与本局的已知卡牌或数量不符，或记录不完整")
-    faces = store.get_public_cards_by_ids(counts)
+    faces = store.get_card_labels(counts)
     return [{"card_id": cid, "remaining": n, "name": faces.get(cid, {}).get("name") or cid,
              "cost": faces.get(cid, {}).get("cost")} for cid, n in sorted(counts.items())]
 

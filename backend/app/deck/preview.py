@@ -53,7 +53,7 @@ def preview_deck(code: str, store) -> dict:
     """Validate structure and resolve public faces without claiming format legality."""
     fmt, hero, main, reserve = _parse(code)
     matches = store.deck_id_matches(set(main) | {dbf for _, dbf in reserve})
-    faces = store.get_public_cards_by_ids([ids[0] for ids in matches.values() if len(ids) == 1])
+    faces = store.get_card_labels([ids[0] for ids in matches.values() if len(ids) == 1])
 
     def row(dbf: int, count: int, owner: int | None = None) -> dict:
         ids = matches[dbf]

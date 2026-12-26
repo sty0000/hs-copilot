@@ -141,7 +141,7 @@ async def current_state() -> dict[str, Any]:
     ids = {row["card_id"] for row in remaining}
     ids.update(tracker["own_played_counts"])
     ids.update(tracker["opponent_played_counts"])
-    faces = _require_store().get_public_cards_by_ids(ids) if ids else {}
+    faces = _require_store().get_card_labels(ids) if ids else {}
     tracker["faces"] = {
         cid: {"name": row["name"], "cost": row["cost"]} for cid, row in faces.items()
     }

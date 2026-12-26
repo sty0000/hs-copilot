@@ -68,7 +68,6 @@
 .deck-grid li span:first-child {
   color: #c1ddff; font-weight: 600; min-width: 22px; text-align: center; background: #203959; line-height: 18px;
 }
-.deck-grid li span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .deck-grid b, .copy-odds b { color: #eeca8c; font-weight: 600; }
 .copy-odds { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 6px 9px; color: #acc1df; font-size: 11px; }
 .copy-odds span { white-space: nowrap; color: #92ddc6; }
