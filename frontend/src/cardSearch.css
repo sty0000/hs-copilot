@@ -1,0 +1,35 @@
+.card-search { font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.card-search .searchbox {
+  padding: 0 6px 0 11px; border-radius: 9px; color: #b7c5da; background: #0e1520;
+  border: 1px solid #48576c; gap: 9px;
+}
+.card-search .searchbox:focus-within { outline: 2px solid #91c6ff; outline-offset: 2px; }
+.card-search .searchbox svg { flex: none; }
+.card-search .searchbox input {
+  background: transparent; font: inherit; font-size: 14px; min-width: 0; padding: 8px 0;
+}
+.card-search .searchbox input::placeholder { color: #a3b2c7; }
+.card-search button, .card-search summary {
+  border: 0; background: none; color: #a8ceff; font: inherit;
+  padding: 6px 0; cursor: pointer; border-radius: 5px;
+}
+.card-search .searchbox button { display: grid; place-items: center; padding: 7px; color: inherit; }
+.card-search button:hover, .card-search summary:hover { color: #fff; background: #223149; }
+.card-search :is(button, summary):focus-visible { outline: 2px solid #91c6ff; }
+.card-search .search-message, .card-search p {
+  display: flex; align-items: center; gap: 12px; color: #c2cee0; margin: 6px 0 0; min-height: 32px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .card-search .search-pending { animation: show-search-progress .1s .35s backwards; }
+  @keyframes show-search-progress { from { opacity: 0; } }
+}
+.card-search ul { margin: 0; padding: 0; list-style: none; }
+.card-search .list-row {
+  display: block; font: inherit; padding: 14px 0; border-color: #303c50;
+  font-variant-numeric: tabular-nums;
+}
+.card-search header { gap: 10px; margin-bottom: 6px; justify-content: flex-start; }
+.card-search header strong { font-size: 15px; }
+.card-search header b { color: #acd4ff; white-space: nowrap; }
+.card-search .list-row small, .card-search footer { font-size: 12px; margin: 4px 0 0; color: #a5b5ce; }
+.card-search .list-row small { margin: 0 0 0 auto; }

@@ -799,8 +799,11 @@ def add_phase3a_routes(
 
     @app.get("/api/packs/types")
     async def pack_types() -> dict[str, Any]:
-        from app.packs import PackStore
-        return {"types": PackStore(get_store().connection).types()}
+        from app.packs import PackReader
+        try:
+            return {"types": PackReader(get_store().connection).types()}
+        except sqlite3.Error as exc:
+            raise HTTPException(status_code=503, detail="无法读取卡包类型") from exc
 
     @app.post("/api/packs/types")
     async def add_pack_type(request: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -835,9 +838,11 @@ def add_phase3a_routes(
 
     @app.get("/api/packs/stats")
     async def packs_stats(pack_type_id: str | None = None) -> dict[str, Any]:
-        from app.packs import PackStore
+        from app.packs import PackReader
         try:
-            return PackStore(get_store().connection).stats(pack_type_id)
+            return PackReader(get_store().connection).stats(pack_type_id)
+        except sqlite3.Error as exc:
+            raise HTTPException(status_code=503, detail="无法读取卡包统计") from exc
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

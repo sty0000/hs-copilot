@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-type Mode = { known: boolean; pure: boolean; busy: boolean; error: boolean }
+type Mode = { known: boolean; pure: boolean; busy: boolean; error: boolean; serviceId?: string }
 type Snapshot = { tracker_only: boolean; state_revision: number; mode_epoch: number; service_id: string }
 const unavailable: Mode = { known: false, pure: true, busy: false, error: false }
 const channelName = 'hs-copilot-tracker-mode'
@@ -78,7 +78,9 @@ export function watchTrackerMode(api: string, update: (mode: Mode) => void) {
       if (writing && result.tracker_only !== enabled) throw new Error('Mode mismatch')
       previous = result
       success = true
-      if (!writing) publish({ known: true, pure: result.tracker_only, busy: false, error: false })
+      if (!writing) publish({
+        known: true, pure: result.tracker_only, busy: false, error: false, serviceId: result.service_id,
+      })
     } catch {
       // Failure is published only if this is still the latest request.
     } finally {

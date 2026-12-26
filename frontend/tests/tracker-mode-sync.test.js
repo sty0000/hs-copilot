@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { watchTrackerMode } from '../src/TrackerMode'
+import { dashboardReadState, startDashboardRead } from '../src/dashboardRead'
 
 const state = (tracker_only = false, epoch = 1, service_id = 'first') => ({
   tracker_only, state_revision: epoch + 4, mode_epoch: epoch, service_id,
@@ -29,14 +30,50 @@ it('closes coaching on timeout and ignores stale snapshots but accepts a restart
     .mockResolvedValue(reply(state(false, 2)))
   const seen = setup(fetch)
   await tick()
-  expect(seen.at(-1)).toMatchObject({ known: true, pure: false })
+  expect(seen.at(-1)).toMatchObject({ known: true, pure: false, serviceId: 'first' })
   await tick(4000)
   expect(seen.at(-1)).toMatchObject({ known: false, pure: true, error: true })
+  expect(seen.at(-1).serviceId).toBeUndefined()
   await tick(1000)
   expect(seen.at(-1)).toMatchObject({ known: false, pure: true })
   fetch.mockResolvedValue(reply(state(false, 0, 'restarted')))
   await tick(1000)
-  expect(seen.at(-1)).toMatchObject({ known: true, pure: false })
+  expect(seen.at(-1)).toMatchObject({ known: true, pure: false, serviceId: 'restarted' })
+})
+
+it('waits for a service and drops both late successes and stale errors after reconnecting', async () => {
+  let finish, reject
+  const apply = vi.fn(), failed = vi.fn()
+  const read = vi.fn()
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    .mockImplementationOnce(() => new Promise((_, fail) => { reject = fail }))
+    .mockRejectedValueOnce(new Error('unavailable'))
+    .mockResolvedValueOnce(() => apply('current'))
+  startDashboardRead(undefined, read, failed)
+  expect(read).not.toHaveBeenCalled()
+  const stopFirst = startDashboardRead('first', read, failed)
+  const stopSecond = startDashboardRead('first', read, failed)
+  stopFirst()
+  stopSecond()
+  startDashboardRead('second', read, failed)
+  await vi.waitFor(() => expect(failed).toHaveBeenCalledTimes(1))
+  startDashboardRead('second', read, failed)
+  finish(() => apply('old'))
+  reject(new Error('late'))
+  await vi.waitFor(() => expect(apply).toHaveBeenCalledTimes(1))
+  expect(apply).toHaveBeenCalledWith('current')
+  expect(failed).toHaveBeenCalledTimes(1)
+})
+
+it('withdraws already committed rows and actions immediately on pack, service or retry change', () => {
+  const first = { serviceId: 'one', read: vi.fn(), attempt: 0 }
+  const saved = { request: first, ok: true }
+  expect(dashboardReadState(first, saved)).toEqual({ ready: true, failed: false })
+  for (const request of [{ ...first, read: vi.fn() }, { ...first, serviceId: 'two' }, { ...first, attempt: 1 }]) {
+    expect(dashboardReadState(request, saved)).toEqual({ ready: false, failed: false })
+    expect(dashboardReadState(request, { request, ok: false })).toEqual({ ready: false, failed: true })
+    expect(dashboardReadState(request, { request, ok: true })).toEqual({ ready: true, failed: false })
+  }
 })
 
 it('serializes rapid toggles and checks the current service after an acknowledgement', async () => {
