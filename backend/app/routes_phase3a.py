@@ -13,6 +13,7 @@ from app.analysis_state import AnalysisTicket
 from app.core.contracts import DeckPosterior
 from app.deck import DeckCodec, build_deck, decode_deckstring
 from app.deck.preview import preview_deck
+from app.deck.reference import add_reference_routes
 from app.arena import tiered_arena_picks
 from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, can_act, card_from_json, card_from_payload, hand_probability, plan_routes
 from app.game.bayesian_threats import ThreatProfile, build_threat_matrix
@@ -41,6 +42,11 @@ from app.logs import LogModeAdapter
 
 
 def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter, draws: int = 3) -> dict[str, Any]:
+    if adapter.manual_reference:
+        # Suppress the automatic list and odds, but keep the measured zone size.
+        # Only the local reference route can read the temporary projection.
+        return {"deck_size": adapter.public_deck_size, "draws": draws, "exact": False,
+                "known_remaining": None, "cards": []}
     deck = mode_adapter.state.decks
     counts, exact = adapter.instances.remaining(deck.card_ids)
     size = adapter.public_deck_size
@@ -102,6 +108,7 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
             "own_played_counts": _count_card_ids(own_played),
             "known_remaining_in_loaded_deck": remaining["known_remaining"],
             "remaining_deck": remaining,
+            **({"manual_reference": True} if adapter.manual_reference else {}),
             **adapter.counters.snapshot(adapter),
             "opponent_played_count": len(opponent_played),
             "opponent_played_counts": _count_card_ids(opponent_played),
@@ -260,6 +267,9 @@ def add_phase3a_routes(
             payload = await request.json()
             result = import_local_cards(get_store(), payload)
             request.app.state.logs.refresh_deck()
+            if adapter.manual_reference:
+                adapter.reference_catalog_revision += 1
+                adapter.sync_revision()
             return result
         except (json.JSONDecodeError, UnicodeError, OverflowError, RecursionError) as exc:
             raise HTTPException(status_code=422, detail="卡表内容无效") from exc
@@ -316,6 +326,8 @@ def add_phase3a_routes(
             {"card_id": pick.card_id, "name": pick.name, "score": pick.score, "reasons": pick.reasons}
             for pick in picks
         ]}
+
+    add_reference_routes(app, adapter, get_store)
 
     @app.get("/api/deck/remaining")
     async def deck_remaining(draws: int = Query(default=3, ge=1, le=100)) -> dict[str, Any]:

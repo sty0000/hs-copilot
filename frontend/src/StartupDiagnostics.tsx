@@ -13,7 +13,7 @@ type Diagnostics = {
   catalog: { total: number; patch: string | null; mixed: boolean }
   deck: {
     received: number; expected: number | null; mapped: number; missing: number
-    ambiguous: number; complete: boolean; exact: boolean
+    ambiguous: number; complete: boolean; exact: boolean; manual_reference?: boolean
   }
 }
 
@@ -123,6 +123,11 @@ function DeckStatus({ data }: SetupProps) {
     <p>等待本机服务，精确概率暂停。</p>
   </>
   const { deck, logs } = data
+  if (deck.manual_reference) return <>
+    <h2><Layers />本局套牌 <span>精确概率暂停</span></h2>
+    <b>已手选 · 余牌仅供参考</b>
+    <p>悬浮窗按可核对的记录估算。打开「粘贴套牌码」可恢复自动识别。</p>
+  </>
   const phase = logState(logs)
   const ready = catalogReady(data)
   const exact = ready && deck.exact && deck.complete && phase === 'live'

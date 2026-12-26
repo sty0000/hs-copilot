@@ -126,6 +126,7 @@ async def diagnostics() -> dict[str, Any]:
             **summary, "received": received, "complete": complete,
             "expected": deck.expected_size or (received if complete or deck.dbf_ids else None),
             "exact": remaining_deck(adapter, mode_adapter)["exact"],
+            **({"manual_reference": True} if adapter.manual_reference else {}),
         },
     }
 
