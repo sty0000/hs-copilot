@@ -13,7 +13,7 @@ from hslog import packets, tokens
 from hslog.parser import LogParser
 from hslog.player import PlayerReference, coerce_to_entity_id
 
-from .instances import CardInstances
+from .instances import CardInstance, CardInstances
 from .live_projection import LiveEvidence
 from .tracker import TrackerCounters
 from .powerlog import KEYWORDS as POWER_KEYWORDS, LOG_RECORD, PARSE_ERRORS, initial_tags
@@ -439,6 +439,7 @@ class StreamingStateAdapter:
         self.last_gated_summary: dict[str, Any] | None = None
         self._last_reviewed_match = None
         self._hslog_parser: LogParser | None = None
+        self._awaiting_create = False
         self.live_evidence = LiveEvidence()
         self._spectating = False
         self.parse_error = False
@@ -451,12 +452,15 @@ class StreamingStateAdapter:
         self.counters = TrackerCounters()
         self._probe: tuple[packets.Block, set[str]] | None = None
         self._starting_size = 30
+        self._has_starting_size = False
         self._entered_turn: dict[int, int] = {}
+        self._hand_arrivals: dict[int, str] = {}
+        self._opening_deck_owners: set[int] = set()
         self._entity_cards: dict[int, str] = {}
         self._entity_tags: dict[int, dict] = {}
         self._visible_cards: dict[int, Card] = {}
         self._game_entity: int | None = None
-        self._has_deck_snapshot: bool | None = None
+        self._zone_snapshot_ready = False
         self._player_entities: dict[int, int] = {}
         self._my_player_id: int | None = None
         self._terminal_states: dict[int, set[int]] = {}
@@ -485,9 +489,11 @@ class StreamingStateAdapter:
         extra = (
             self.mode_epoch, self.parse_error, self.awaiting_player, self.action_player, self.log_health, self._loaded_ids,
             self.deck_unavailable, self.live_evidence.epoch,
+            self._zone_snapshot_ready, self._has_starting_size,
             self.counters.enemy_fatigue, tuple(self.completed_steps[-20:]), self.opponent_evidence(),
             tuple((slot, tuple(sorted(excluded))) for slot, excluded in self.counters.secrets.items()),
-            tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn)
+            tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn,
+                   self._entity_tags.get(c.entity_id, {}).get(T.ZONE_POSITION) if c.zone == "HAND" else None)
                   for c in self.instances.cards.values() if c.zone in {"HAND", "DECK", "PLAY"}),
         )
         if self._observed_state != self.state or self._observed_extra != extra:
@@ -499,7 +505,9 @@ class StreamingStateAdapter:
 
     @property
     def awaiting_player(self) -> bool:
-        return self._spectating or (self._hslog_parser is not None and self._my_player_id is None)
+        return self._spectating or self._awaiting_create or (
+            self._hslog_parser is not None and self._my_player_id is None
+        )
 
     @property
     def action_player(self) -> str:
@@ -558,14 +566,69 @@ class StreamingStateAdapter:
         if initial is not None:
             self._loaded_ids = tuple(initial)
             self._starting_size = len(initial) or expected_size or 30
-        if self._has_deck_snapshot:
+            self._has_starting_size = bool(initial or expected_size)
+        if self._own_snapshot:
             # A reconnect may have omitted all earlier draw transitions. After
             # the opening entity dump only count current friendly deck slots.
             self.state.deck_size = sum(c.controller == "me" and c.zone == "DECK"
                                        for c in self.instances.cards.values())
         else:
             self.state.deck_size = max(0, self._starting_size + self.instances.deck_delta("me"))
-        self.state.opponent_deck_size = max(0, 30 + self.instances.deck_delta("opponent"))
+        if self._opponent_snapshot:
+            self.state.opponent_deck_size = sum(c.controller == "opponent" and c.zone == "DECK"
+                                                for c in self.instances.cards.values())
+        else:
+            # Compact fixtures assume 30. Do not publish that assumption for Power.log.
+            self.state.opponent_deck_size = max(0, 30 + self.instances.deck_delta("opponent"))
+
+    @property
+    def _own_snapshot(self) -> bool:
+        return self._zone_snapshot_ready and self._my_player_id in self._opening_deck_owners
+
+    @property
+    def _opponent_snapshot(self) -> bool:
+        return self._zone_snapshot_ready and any(
+            pid != self._my_player_id and pid in self._opening_deck_owners
+            for pid in self._player_entities.values()
+        )
+
+    @property
+    def public_deck_size(self) -> int | None:
+        if self.parse_error or self.awaiting_player:
+            return None
+        # A starting list is not a current count after a partial reconnect.
+        if self._hslog_parser is not None and not self._own_snapshot:
+            return None
+        return self.state.deck_size
+
+    @property
+    def public_opponent_deck_size(self) -> int | None:
+        if self.parse_error or self.awaiting_player or (self._hslog_parser is not None and not self._opponent_snapshot):
+            return None
+        return self.state.opponent_deck_size
+
+    def zone_counts(self) -> dict[str, int | None]:
+        """Count anonymous slots too. Partial opening dumps cannot establish an empty zone."""
+        ready = not (self.awaiting_player or self.parse_error) and (
+            self._zone_snapshot_ready if self._hslog_parser is not None else bool(self.events)
+        )
+        return {
+            "own_hand": sum(c.zone == "HAND" and c.controller == "me"
+                            for c in self.instances.cards.values()) if ready else None,
+            "opponent_hand": sum(c.zone == "HAND" and c.controller == "opponent"
+                                 for c in self.instances.cards.values()) if ready else None,
+            "own_deck": self.public_deck_size if ready and (self._own_snapshot or self._has_starting_size) else None,
+            "opponent_deck": self.public_opponent_deck_size if ready and self._opponent_snapshot else None,
+        }
+
+    def opponent_hand_slots(self) -> tuple[list[CardInstance], bool]:
+        cards = [c for c in self.instances.cards.values()
+                 if c.zone == "HAND" and c.controller == "opponent"]
+        positions = {c.entity_id: self._entity_tags.get(c.entity_id, {}).get(T.ZONE_POSITION) for c in cards}
+        ordered = bool(cards) and set(positions.values()) == set(range(1, len(cards) + 1))
+        if ordered:
+            cards.sort(key=lambda c: positions[c.entity_id])
+        return cards, ordered
 
     def _order_visible(self, cards: list[Card]) -> None:
         if not cards:
@@ -756,6 +819,10 @@ class StreamingStateAdapter:
         packet = parser.read_line(line)
         self.live_evidence.observe(method, body, packet, isinstance(previous_block, packets.Block))
         if isinstance(packet, packets.ResetGame) or body.strip() == "RESET_GAME":
+            # RESET_GAME can replace all entity IDs. Wait for a fresh CREATE_GAME
+            # rather than letting old options establish the perspective again.
+            self.reset(self.match_id)
+            self._awaiting_create = True
             self.live_evidence.invalidate()
         elif body.startswith("GameEntity EntityID="):
             self._game_entity = coerce_to_entity_id(ps.game_packet.entity)
@@ -820,9 +887,8 @@ class StreamingStateAdapter:
             tags = self._entity_tags.get(packet.entity, {}) if isinstance(packet.entity, int) else {}
             if tags.get(T.ZONE) == Zone.HAND or (tags.get(T.ZONE) == Zone.PLAY and tags.get(T.CARDTYPE) == CardType.HERO_POWER):
                 self._bind_player(tags.get(T.CONTROLLER))
-            if self._my_player_id is not None and self._has_deck_snapshot is None:
-                self._has_deck_snapshot = any(c.controller == "me" and c.zone == "DECK"
-                                              for c in self.instances.cards.values())
+            if self._my_player_id is not None and not self._zone_snapshot_ready:
+                self._zone_snapshot_ready = True
                 self.sync_deck_size()
         elif isinstance(previous_block, packets.Block) and body in {"BLOCK_END", "ACTION_END"}:
             self._finish_block(previous_block)
@@ -878,6 +944,9 @@ class StreamingStateAdapter:
         if tag == T.ZONE and previous_zone == Zone.DECK and value == Zone.HAND:
             self._deck_draws.add(eid)
         if tag == T.CONTROLLER and tags.get(tag) and tags[tag] != value:
+            self._hand_arrivals.pop(eid, None)
+            if previous_zone == Zone.HAND:
+                self._entered_turn[eid] = self.state.turn
             self._non_original.add(eid)
             self.live_evidence.stale_instances.add(eid)
             if eid in self._concealed_ids or previous_zone in (Zone.HAND, Zone.DECK, Zone.SECRET):
@@ -899,8 +968,15 @@ class StreamingStateAdapter:
                 self._flag_ahead = True
             self._turn_entity = eid
         tags[tag] = value
+        if (not self._zone_snapshot_ready and tags.get(T.ZONE) == Zone.DECK
+                and tags.get(T.CONTROLLER) in self._player_entities.values()):
+            self._opening_deck_owners.add(tags[T.CONTROLLER])
         if tag == T.ZONE and previous_zone != value:
             self._entered_turn[eid] = self.state.turn
+            if value == Zone.HAND:
+                self._hand_arrivals[eid] = {Zone.DECK: "deck", Zone.PLAY: "returned"}.get(previous_zone, "unknown")
+            else:
+                self._hand_arrivals.pop(eid, None)
         if tag == T.TURN and eid == self._game_entity:
             # TURN and the two CURRENT_PLAYER updates may cross poll boundaries.
             # A completed switch can precede TURN. Otherwise wait for fresh proof.
@@ -965,8 +1041,11 @@ class StreamingStateAdapter:
             before = (existing.zone, existing.controller, existing.origin) if existing else None
             item = self.instances.move(eid, card_id, "me" if own else "opponent",
                                        Zone(zone).name, self._entered_turn.get(eid, self.state.turn), origin=origin)
-            if not existing and not own and zone == Zone.HAND and origin == "deck":
-                item.source = "unknown"
+            if not own and zone == Zone.HAND:
+                # A zone move may precede identification of the local player.
+                # CREATOR describes origin, not necessarily the most recent draw.
+                arrival = self._hand_arrivals.get(eid, "unknown")
+                item.source = "generated" if arrival == "unknown" and origin == "generated" else arrival
             if before != (item.zone, item.controller, item.origin):
                 self.sync_deck_size()
         destination = None

@@ -185,6 +185,8 @@ def test_match_history_and_strategy_weight_routes(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "DATABASE_PATH", tmp_path / "strategy.db")
     with TestClient(main.app) as client:
         tuned = client.post("/api/strategy/weights/节奏/tune", json={"weights": {"safety": 1.2}}).json()
+        for field in ("deck_size", "opponent_deck_size"):
+            assert client.post("/api/matches/m1/review", json={"state": {field: None}}).status_code == 422
         assert client.post("/api/matches/m1/review", json={"result": "win"}).status_code == 200
         assert client.get("/api/matches").json()["matches"][0]["match_id"] == "m1"
         assert client.get("/api/strategy/weights").json()["weights"]["节奏"]["safety"] == 1.2

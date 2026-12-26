@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TrackerPanel } from '../src/TrackerPanel'
 import { canAnalyze } from '../src/logHealth'
-import { requestOverlayAnalysis } from '../src/main'
+import { requestOverlayAnalysis, TrackerRow } from '../src/main'
 
 const tracker = {
   elapsed_seconds: 79, board_attack: [2, 5], fatigue: [0, 1],
@@ -18,9 +18,59 @@ const tracker = {
   secret_slots: [{ candidates: ['attack', 'other'], excluded: ['spell'] }],
 }
 const html = (live, data = tracker) => renderToStaticMarkup(React.createElement(TrackerPanel, { tracker: data, live, turn: 5 }))
+const totals = (data, live = true, ready = false) =>
+  renderToStaticMarkup(React.createElement(TrackerRow, { tracker: data, live, ready }))
+const cells = page => [...page.matchAll(/<td>(.*?)<\/td>/g)].map(match => match[1])
 afterEach(() => vi.unstubAllGlobals())
 
 describe('public overlay', () => {
+  it('shows both sets of public counts in tracker-only mode and labels stale snapshots', () => {
+    const data = {
+      zone_counts: { own_hand: 0, own_deck: 36, opponent_hand: 5, opponent_deck: null },
+      own_played_count: 4, opponent_played_count: 0,
+      candidate_coverage: 'exact', gate3: { status: 'completed', reranked: true },
+    }
+    const pure = totals(data)
+    expect(cells(pure)).toEqual(['0', '36', '4', '5', '—', '0'])
+    expect(pure).not.toMatch(/候选覆盖|Gate 3|已重排/)
+    const stale = totals(data, false, true)
+    expect(stale).toContain('上次快照')
+    expect(cells(stale)).toEqual(cells(pure))
+    expect(stale).not.toMatch(/候选覆盖|Gate 3|已重排/)
+    const active = totals(data, true, true)
+    expect(active).toContain('exact')
+    expect(active).toContain('已重排')
+    expect(totals({ gate3: { status: 'not_run' } }, true, true)).not.toContain('Gate 3')
+  })
+
+  it('does not infer sizes from old snapshots, hidden cards or invalid values', () => {
+    const legacy = { ...tracker, deck_size: 30, own_played_count: 2, opponent_hand: ['PRIVATE'] }
+    const page = totals(legacy, false)
+    expect(page).toContain('上次快照')
+    expect(page).not.toContain('PRIVATE')
+    expect(cells(page)).toEqual(['—', '—', '2', '—', '—', '—'])
+    const zone_counts = { own_hand: -1, own_deck: 2.5, opponent_hand: '3', opponent_deck: NaN }
+    expect(cells(totals({ zone_counts }))).toEqual(Array(6).fill('—'))
+  })
+
+  it('numbers anonymous slots only when the full ordered hand is confirmed', () => {
+    const data = {
+      zone_counts: { opponent_hand: 2 }, hand_order_known: true,
+      held_cards: [{ turns: 0, source: 'deck' }, ...tracker.held_cards],
+    }
+    const ordered = html(true, data)
+    expect(ordered).toContain('#1</b>0 回合 · 抽取')
+    expect(ordered).toContain('#2</b>3 回合 · 回手')
+    expect(ordered).not.toContain('PRIVATE')
+    for (const patch of [{ hand_order_known: false }, { zone_counts: { opponent_hand: 3 } }, { zone_counts: undefined }]) {
+      const page = html(true, { ...data, ...patch })
+      expect(page).toContain('位置未知')
+      expect(page).not.toMatch(/#\d|PRIVATE/)
+      expect(page.indexOf('3 回合')).toBeLessThan(page.indexOf('0 回合'))
+    }
+    expect(html(true, data)).toEqual(ordered)
+  })
+
   it('sorts zero cost first, unknown last and shows exact odds only on live logs', () => {
     const page = html(true)
     expect(page.indexOf('title="免费牌"')).toBeLessThan(page.indexOf('title="随从"'))

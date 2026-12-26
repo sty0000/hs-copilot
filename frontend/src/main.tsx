@@ -43,7 +43,7 @@ type GateDecision = {
   threat_explanation?: string[]
   live_evidence?: { build: number | null; status: keyof typeof liveScopeLabels }
 }
-type OverlayTracker = PublicTracker & { deck_size?: number; own_played_count?: number; opponent_played_count?: number; candidate_coverage?: string | null; threat_alerts?: string[]; gate3?: { status?: string; reranked?: boolean } }
+type OverlayTracker = PublicTracker & { own_played_count?: number; opponent_played_count?: number; candidate_coverage?: string | null; threat_alerts?: string[]; gate3?: { status?: string; reranked?: boolean } }
 type Analysis = { routes: Route[]; anti_lethal: { level: string; risk: number; threat?: number }; decision?: GateDecision; play_to_outs?: { win_probability: number }; analysis?: string | { recommended?: string; tempo?: string; defense?: string }; degraded?: boolean; sources?: string[] }
 type Pity = { pity_count: number; pity_limit: number; packs_until_guaranteed: number; next_pack_probability: number; prob_within_5: number; prob_within_10: number; estimate?: string }
 type Pack = { id: string; name: string; golden_pack_policy?: string; probabilities: { normal: { epic: Pity; legendary: Pity }; golden?: { epic: Pity; legendary: Pity } }; observed?: { dust: number; rates: Record<string, number> }; luck?: { legendary_delta: number }; openings?: number }
@@ -285,8 +285,35 @@ export function currentAnalysis(snapshot: LiveStamp, latest: LiveStamp, token: s
     && (latest.analysis_request_id === snapshot.analysis_request_id || latest.analysis_request_id === token)
 }
 
+const publicCount = (n?: number | null) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : '—'
+
+export function TrackerRow({ tracker, live, ready }: { tracker: OverlayTracker; live: boolean; ready: boolean }) {
+  const counts = tracker.zone_counts
+  const snapshot = counts || tracker.own_played_count != null || tracker.opponent_played_count != null
+  return <section className="tracker-row" aria-label="对局追踪">
+    <table className="zone-counts">
+      <thead><tr>
+        <th scope="col">{live ? '当前' : snapshot ? '上次快照' : '待同步'}</th>
+        <th scope="col">手牌</th><th scope="col">牌库</th><th scope="col">已打出</th>
+      </tr></thead>
+      <tbody>
+        <tr><th scope="row">己方</th>
+          <td>{publicCount(counts?.own_hand)}</td><td>{publicCount(counts?.own_deck)}</td>
+          <td>{publicCount(tracker.own_played_count)}</td>
+        </tr>
+        <tr><th scope="row">对手</th>
+          <td>{publicCount(counts?.opponent_hand)}</td><td>{publicCount(counts?.opponent_deck)}</td>
+          <td>{publicCount(tracker.opponent_played_count)}</td>
+        </tr>
+      </tbody>
+    </table>
+    {live && ready && tracker.candidate_coverage && <div><span className="eyebrow">候选覆盖</span><strong>{tracker.candidate_coverage}</strong></div>}
+    {live && ready && tracker.gate3?.status && tracker.gate3.status !== 'not_run' && <div><span className="eyebrow">Gate 3</span><strong>{tracker.gate3?.reranked ? '已重排' : tracker.gate3?.status}</strong></div>}
+  </section>
+}
+
 export function Overlay() {
-  const [analysis, setAnalysis] = useState(fallback), [state, setState] = useState<any>({ turn: 1, mana: 1, deck_size: 30, hand: [], completed_steps: [] }), [mode, setMode] = useState(0), [online, setOnline] = useState(false), [arenaText, setArenaText] = useState(''), [arenaPicks, setArenaPicks] = useState<any[]>([]), [packOpen, setPackOpen] = useState(false), [packType, setPackType] = useState('standard'), [pack, setPack] = useState<Pack | null>(null), [scanCandidates, setScanCandidates] = useState<any[]>([]), [message, setMessage] = useState('离线默认值；连接本机服务后显示实时数据')
+  const [analysis, setAnalysis] = useState(fallback), [state, setState] = useState<any>({ turn: 1, mana: 1, completed_steps: [] }), [mode, setMode] = useState(0), [online, setOnline] = useState(false), [arenaText, setArenaText] = useState(''), [arenaPicks, setArenaPicks] = useState<any[]>([]), [packOpen, setPackOpen] = useState(false), [packType, setPackType] = useState('standard'), [pack, setPack] = useState<Pack | null>(null), [scanCandidates, setScanCandidates] = useState<any[]>([]), [message, setMessage] = useState('离线默认值；连接本机服务后显示实时数据')
   const fileInput = useRef<HTMLInputElement>(null)
   const stateRef = useRef(state)
   const onlineRef = useRef(false)
@@ -470,13 +497,13 @@ export function Overlay() {
   const scanFile = async (file?: File) => { if (!file) return; const data = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = reject; reader.readAsDataURL(file) }); try { const result = await post('/api/packs/scan-roi', { image: data }); setScanCandidates((result.candidates || []).map((candidate: any) => ({ ...candidate, rarity: candidate.result?.rarity || 'common', golden: !!candidate.result?.golden }))); setMessage('已完成只读 ROI 识别，请确认后记包') } catch { setMessage('ROI 识别失败；请使用本地开包局部图片') } }
   const recordScan = () => recordPack(Array.from({ length: 5 }, (_, index) => ({ rarity: scanCandidates[index]?.rarity || 'common', golden: !!scanCandidates[index]?.golden })))
   const ready = online && !pure && canAnalyze(state)
+  const live = online && !state.game_over && logState(state.log_status) === 'live'
   useEffect(() => {
     window.hsCopilot?.setAnalysisEnabled?.(ready)
     return () => window.hsCopilot?.setAnalysisEnabled?.(false)
   }, [ready])
   const pause = online && !pure && logState(state.log_status) === 'live' && turnPause(state)
-  const tracker: OverlayTracker = ready ? state.live_tracker || {} :
-    { ...state.live_tracker, gate3: undefined, candidate_coverage: null }
+  const tracker: OverlayTracker = state.live_tracker || {}
   const packVisible = packOpen || state.game_mode === 'pack_opening', probabilities = pack?.golden_pack_policy === 'all_golden' ? pack?.probabilities?.golden : pack?.probabilities?.normal
   const modeSelector = <div className="mode-select">
     <span className="eyebrow">分析模式</span>
@@ -497,14 +524,14 @@ export function Overlay() {
       纯记牌模式 <small>{switching ? '切换中' : state.tracker_only ? '模型与战术建议已关闭' : '仅本次服务有效'}</small>
     </label>
     {switchError && <div role="alert" className="notice">切换失败，请确认服务状态</div>}
+    <TrackerRow tracker={tracker} live={live} ready={ready} />
     {ready && <div className="notice">{message}</div>}
     {pause && <div className="notice" role="status">{pause}</div>}
     {ready && overlayAnalysis}
     {ready && analysis !== fallback && <RouteRisk route={analysis.routes[0]} />}
-    <section className="tracker-row" aria-label="对局追踪"><div><span className="eyebrow">己方牌库</span><strong>{tracker.deck_size ?? state.deck_size ?? '—'}</strong></div><div><span className="eyebrow">己方已打出</span><strong>{tracker.own_played_count ?? 0}</strong></div><div><span className="eyebrow">对手已打出</span><strong>{tracker.opponent_played_count ?? 0}</strong></div>{tracker.candidate_coverage && <div><span className="eyebrow">候选覆盖</span><strong>{tracker.candidate_coverage}</strong></div>}{tracker.gate3?.status && tracker.gate3.status !== 'not_run' && <div><span className="eyebrow">Gate 3</span><strong>{tracker.gate3?.reranked ? '已重排' : tracker.gate3?.status}</strong></div>}</section>
     {!pure && modeSelector}
-    <TrackerPanel tracker={tracker} turn={state.turn} live={online && !state.game_over && logState(state.log_status) === 'live'} />
-    {!pure && <section className="state-row"><div><span className="eyebrow">剩余牌库</span><strong>{state.deck_size ?? 30} <small>张</small></strong></div><div className="mana"><span className="eyebrow">手牌 / 法力</span><strong>{state.hand?.length ?? 0} / {state.mana ?? 1}</strong></div><div><span className="eyebrow">翻盘估计分（0–1）</span><strong>{ready ? estimateScore(analysis.play_to_outs?.win_probability)?.toFixed(2) ?? '未知' : '—'}</strong></div></section>}
+    <TrackerPanel tracker={tracker} turn={state.turn} live={live} />
+    {!pure && <section className="state-row"><div className="mana"><span className="eyebrow">法力</span><strong>{live ? publicCount(state.mana) : '—'}</strong></div><div><span className="eyebrow">翻盘估计分（0–1）</span><strong>{ready ? estimateScore(analysis.play_to_outs?.win_probability)?.toFixed(2) ?? '未知' : '—'}</strong></div></section>}
     {packVisible && <section className="pack-panel"><div className="card-title"><PackageOpen /> 开包保底 <select value={packType} onChange={event => setPackType(event.target.value)}><option value="standard">标准卡包</option><option value="golden">金色卡包</option></select><button onClick={() => void loadPack()}><RefreshCw size={13} /></button></div><PityLine title="下一包史诗" value={probabilities?.epic} /><PityLine title="下一包传说" value={probabilities?.legendary} /><input ref={fileInput} className="file-input" type="file" accept="image/png,image/jpeg,image/webp" onChange={event => void scanFile(event.target.files?.[0])} /><div className="button-row"><button onClick={() => fileInput.current?.click()}><Upload size={13} /> ROI 扫一包</button><button onClick={() => void recordPack([{ rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'rare' }])}>4白1蓝</button><button onClick={() => void recordPack([{ rarity: 'epic' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1紫4白</button><button onClick={() => void recordPack([{ rarity: 'legendary' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1橙4白</button></div>{scanCandidates.length > 0 && <div className="scan-results">{scanCandidates.map((candidate, index) => <label key={index}>槽位 {index + 1}：<select value={candidate.rarity} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, rarity: event.target.value } : item))}><option value="common">普通</option><option value="rare">稀有</option><option value="epic">史诗</option><option value="legendary">传说</option></select><label><input type="checkbox" checked={!!candidate.golden} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, golden: event.target.checked } : item))} /> 金色</label></label>)}<button onClick={() => void recordScan()}>确认并记包</button></div>}</section>}
     {!pure && <>
     <section className="section-title"><div><span className="eyebrow">TACTICAL ROUTES · {analysis.sources?.join(', ') || '暂无结果'}</span><h2>本回合决策</h2></div><Badge tone={ready ? 'green' : 'gold'}><Activity size={12} /> {ready ? '同步中' : state.game_over ? '已结束' : '已暂停'}</Badge></section>

@@ -98,7 +98,7 @@ def _lists(store, path: Path | None, report: dict):
             yield label, Counter(cards)
 
 
-def assess_threats(store, observations: tuple[str, ...], deck_size: int, path: Path | None,
+def assess_threats(store, observations: tuple[str, ...], deck_size: int | None, path: Path | None,
                    metadata: dict) -> tuple[ThreatMatrix | None, dict]:
     """Report aggregate sample health without returning any deck rows or private labels."""
     mode = metadata.get("GameType")
@@ -114,6 +114,8 @@ def assess_threats(store, observations: tuple[str, ...], deck_size: int, path: P
         return None, dict(report, status="missing_context")
     if not observations:
         return None, dict(report, status="no_evidence")
+    if deck_size is None:
+        return None, dict(report, status="unknown_deck_size")
     if deck_size <= 0:
         return None, dict(report, status="empty_deck")
     seen = Counter(observations)
