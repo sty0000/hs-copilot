@@ -218,10 +218,27 @@ app.whenReady().then(() => {
   })
 })
 
+function fromDashboard(event) {
+  return dashboard && !dashboard.isDestroyed() && event.sender === dashboard.webContents &&
+    event.senderFrame && event.senderFrame === dashboard.webContents.mainFrame &&
+    event.senderFrame.url === appUrl('dashboard')
+}
+
+ipcMain.handle('local-history', async (event, enabled) => {
+  if (!fromDashboard(event) || (enabled !== undefined && typeof enabled !== 'boolean')) {
+    throw new Error('Invalid history request')
+  }
+  const response = await fetch('http://127.0.0.1:8765/api/tracker/history', {
+    redirect: 'error', signal: AbortSignal.timeout(3500),
+    headers: { 'Content-Type': 'application/json', 'X-Local-History': 'local' },
+    ...(enabled === undefined ? {} : { method: 'POST', body: JSON.stringify({ enabled }) }),
+  })
+  if (!response.ok) throw new Error('History unavailable')
+  return response.json()
+})
+
 ipcMain.handle('import-cards', async (event, body) => {
-  if (!dashboard || dashboard.isDestroyed() || event.sender !== dashboard.webContents ||
-      event.senderFrame !== dashboard.webContents.mainFrame || event.senderFrame.url !== appUrl('dashboard') ||
-      typeof body !== 'string') throw new Error('Invalid import request')
+  if (!fromDashboard(event) || typeof body !== 'string') throw new Error('Invalid import request')
   const response = await fetch('http://127.0.0.1:8765/api/knowledge/cards/import', {
     method: 'POST', body, redirect: 'error',
     headers: { 'Content-Type': 'application/json', 'X-Card-Import': 'local' },

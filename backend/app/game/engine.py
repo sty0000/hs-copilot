@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Iterable
 
-from hearthstone.enums import BlockType, CardType, GameTag as T, OptionType, State, Zone
+from hearthstone.enums import BlockType, CardType, GameTag as T, OptionType, PlayState, State, Zone
 from hslog import packets, tokens
 from hslog.parser import LogParser
 from hslog.player import PlayerReference, coerce_to_entity_id
@@ -400,6 +400,14 @@ def _remove_one_value(items: list[str], value: str) -> None:
         pass
 
 
+def _boundary_id(event: dict[str, Any]) -> str | None:
+    supplied = [event[key] for key in ("match_id", "matchId") if key in event]
+    if not supplied or any(type(value) not in (str, int) for value in supplied):
+        return None
+    ids = {str(value).strip() for value in supplied}
+    return ids.pop() if len(ids) == 1 and "" not in ids else None
+
+
 class StreamingStateAdapter:
     """把 hslog Power.log、结构化事件与简化回放收敛为 GameState。"""
 
@@ -448,6 +456,24 @@ class StreamingStateAdapter:
         self._has_deck_snapshot: bool | None = None
         self._player_entities: dict[int, int] = {}
         self._my_player_id: int | None = None
+        self._terminal_states: dict[int, set[int]] = {}
+
+    def power_outcome(self) -> str:
+        """Read only final player tags, never guess from health or the opponent."""
+        if not self.state.game_over or self.parse_error or self._my_player_id is None:
+            return "unknown"
+        own = [eid for eid, pid in self._player_entities.items() if pid == self._my_player_id]
+        if len(own) != 1 or len(self._player_entities) != 2:
+            return "unknown"
+        results = self._terminal_states.get(own[0], set())
+        if len(results) != 1:
+            return "unknown"
+        result = next(iter(results))
+        other = next(eid for eid in self._player_entities if eid != own[0])
+        expected = {PlayState.WON: PlayState.LOST, PlayState.LOST: PlayState.WON, PlayState.TIED: PlayState.TIED}
+        if self._terminal_states.get(other, set()) - {expected[result]}:
+            return "unknown"
+        return {PlayState.WON: "win", PlayState.LOST: "loss", PlayState.TIED: "tie"}[result]
 
     def sync_revision(self) -> int:
         """Observe a batch atomically. Wall time and analysis output are not game changes."""
@@ -497,7 +523,10 @@ class StreamingStateAdapter:
             return False
         record = LOG_RECORD.match(line)
         if not record:
-            return self._apply_event(self._parse_line(line))
+            event = self._parse_line(line)
+            if self._hslog_parser is not None and event.get("type") in {"GAME_OVER", "GAME_END", "MATCH_END"}:
+                return False  # A simplified event cannot settle a real game.
+            return self._apply_event(event)
         if record["stream"] != "GameState":
             return False
         if record["method"] == "DebugPrintPower" and record["body"].strip() == "CREATE_GAME":
@@ -682,9 +711,20 @@ class StreamingStateAdapter:
             player = event.get("player", "me")
             _deal_hero_damage(self.state, amount, friendly=player in {"me", "self", 1, "1"})
         elif kind in {"GAME_START", "MATCH_START", "CREATE_GAME"}:
-            match_id = event.get("match_id", event.get("matchId"))
-            self.reset(str(match_id) if match_id is not None else None)
+            match_id = _boundary_id(event)
+            self.reset(match_id)
+            if match_id is None:
+                event = {"type": kind}
         elif kind in {"GAME_OVER", "MATCH_END", "GAME_END"}:
+            # Check identity before changing the live board or redacting an
+            # opponent result. A delayed end cannot close the next game.
+            if "match_id" in event or "matchId" in event:
+                match_id = _boundary_id(event)
+                if not match_id or match_id != self.match_id:
+                    return False
+            if any(key in event and (type(event[key]) not in (str, int) or event[key] not in ("me", "self", 1, "1"))
+                   for key in ("player", "controller")):
+                event = {"type": kind, "player": "opponent"}
             self.completed_steps.append("game_over")
             self.state.game_over = True
         else:
@@ -802,6 +842,8 @@ class StreamingStateAdapter:
 
     def _update_tag(self, eid: int, tag: T, value: int) -> None:
         tags = self._entity_tags.setdefault(eid, {})
+        if tag == T.PLAYSTATE and eid in self._player_entities and value in (PlayState.WON, PlayState.LOST, PlayState.TIED):
+            self._terminal_states.setdefault(eid, set()).add(value)
         previous_zone = tags.get(T.ZONE)
         if tag in (T.ZONE, T.CONTROLLER) and tags.get(tag) and tags[tag] != value:
             tags.pop(T.ZONE_POSITION, None)
@@ -996,6 +1038,18 @@ class StreamingStateAdapter:
         text = line.strip()
         if not text:
             return {"type": ""}
+        if text.startswith("{"):
+            payload = json.loads(text)
+            kind = str(payload.get("type", payload.get("event", ""))).upper()
+            if kind not in {"GAME_START", "MATCH_START", "CREATE_GAME", "GAME_OVER", "GAME_END", "MATCH_END"}:
+                return {"type": ""}
+            fields = {key: payload[key] for key in ("match_id", "matchId", "result", "player", "controller")
+                      if key in payload}
+            if kind in {"GAME_START", "MATCH_START", "CREATE_GAME"}:
+                return {"type": kind, "match_id": _boundary_id(fields)}
+            if not isinstance(fields.get("result"), str):
+                fields.pop("result", None)
+            return {"type": kind, **fields}
         match = re.match(r"^(?P<kind>[A-Z_]+)(?::|\s+)?\s*(?P<rest>.*)$", text)
         if not match:
             return {"type": text}
@@ -1003,6 +1057,9 @@ class StreamingStateAdapter:
         for token in match.group("rest").split():
             if "=" in token:
                 key, value = token.split("=", 1)
+                if key in {"match_id", "matchId"}:
+                    event[key] = value.strip("\"'")
+                    continue
                 try:
                     event[key] = int(value)
                 except ValueError:

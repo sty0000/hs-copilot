@@ -4,6 +4,7 @@ let nextListenerId = 0
 
 contextBridge.exposeInMainWorld('hsCopilot', {
   importCards: (body) => ipcRenderer.invoke('import-cards', body),
+  localHistory: (enabled) => ipcRenderer.invoke('local-history', enabled),
   openDashboard: () => ipcRenderer.send('open-dashboard'),
   toggleOverlay: () => ipcRenderer.send('toggle-overlay'),
   minimizeOverlay: () => ipcRenderer.send('minimize-overlay'),

@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from app.game import StreamingStateAdapter
+from .outcomes import OutcomeCursor
 from .parsers import LogModeAdapter
 from .watcher import HearthstoneLogWatcher
 
@@ -16,8 +17,11 @@ STALE_AFTER_SECONDS = 30
 
 class LiveLogs:
     def __init__(self, watcher: HearthstoneLogWatcher, adapter: StreamingStateAdapter, modes: LogModeAdapter,
-                 resolve_deck: Callable[[list[int]], list[str]] | None = None):
+                 resolve_deck: Callable[[list[int]], list[str]] | None = None,
+                 on_finish: Callable[[str, str], None] | None = None):
         self._resolve_deck = resolve_deck
+        self._on_finish = on_finish
+        self._outcomes = OutcomeCursor()
         self.watcher, self.adapter, self.modes = watcher, adapter, modes
         self._lock = asyncio.Lock()
         self._session: Path | None = None
@@ -64,6 +68,7 @@ class LiveLogs:
             queued_next = (self.adapter.state.game_over and self._deck_in_play is not None
                            and self._deck_in_play is not self.modes.state.decks)
             if session_changed or self.watcher.power_reset:
+                self._outcomes = OutcomeCursor()
                 self._deck_in_play = None
                 self.adapter.reset()
                 if session_changed:
@@ -86,6 +91,7 @@ class LiveLogs:
                 try:
                     if name == "Power.log":
                         previous = self.adapter.state
+                        was_over = previous.game_over
                         if self.adapter.consume_power_line(line):
                             # Reading an old session at startup must not make it fresh.
                             self.last_event_at = event_time
@@ -93,6 +99,15 @@ class LiveLogs:
                             self.modes.reset_deck()
                         if previous is not self.adapter.state:
                             self._deck_in_play = self.modes.state.decks
+                        if self._on_finish and self._session and (
+                                previous is not self.adapter.state or (not was_over and self.adapter.state.game_over)):
+                            finished = self._outcomes.boundary(self.adapter, self._session, line)
+                            if finished:
+                                try:
+                                    self._on_finish(*finished)
+                                except Exception as exc:
+                                    # A storage failure must not drop the remainder of this poll.
+                                    logging.warning("Match recording failed (%s)", type(exc).__name__)
                     else:
                         mode = self.modes.apply(name, line)
                         self.adapter.state.game_mode = mode.mode
