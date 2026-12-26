@@ -18,7 +18,10 @@ class ContextAssembler:
     def assemble(self, state: GameState, *, deck_ids: list[str] | None = None, notes: str = "", strategy: str = "节奏") -> dict[str, Any]:
         routes = plan_routes(state, strategy)
         numeric = {
-            "routes": [{"label": route.label, "score": round(route.score, 3), "lethal_probability": round(route.lethal_probability, 4), "actions": [action.description for action in route.actions]} for route in routes],
+            "routes": [{"label": route.label, "score": round(route.score, 3),
+                        "lethal_probability": round(route.lethal_probability, 4),
+                        "actions": [action.description for action in route.actions],
+                        "action_details": [action.public_dict() for action in route.actions]} for route in routes],
             "anti_lethal": anti_lethal(state),
             "outs_probability": round(monte_carlo_outs(state, 500), 4),
         }

@@ -27,6 +27,20 @@ function serve(data, ok = true) {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('Overlay gated analysis', () => {
+  it('preserves the chosen instance in each route and rejects inconsistent action details', async () => {
+    const chosen = { ...response.routes[1], actions: ['手牌第2张 → 对方第1位'] }
+    const step = {
+      description: chosen.actions[0],
+      source_ref: { instance_id: 'a', controller: 'me', zone: 'HAND', position: 2 },
+      target_ref: { instance_id: 't', controller: 'opponent', zone: 'PLAY', position: 1 },
+    }
+    const payload = { ...response, routes: [{ ...chosen, action_details: [step] }] }
+    serve(payload)
+    const data = await requestOverlayAnalysis(GATED_MODE, state)
+    expect(data.routes[0].actions).toEqual([step])
+    serve({ ...response, routes: [{ ...chosen, action_details: [{ ...step, description: '另一个目标' }] }] })
+    await expect(requestOverlayAnalysis(GATED_MODE, state)).rejects.toThrow(/action/)
+  })
   it('waits for a full snapshot if the tracker reply outruns the socket', () => {
     const snapshot = { ...live(), tracker_only: true, state_revision: 3 }
     const reply = { tracker_only: false, state_revision: 4 }

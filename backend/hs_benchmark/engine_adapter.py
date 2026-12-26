@@ -62,7 +62,7 @@ def _card(ref: CardRef, library: CardLibrary) -> Card:
     return Card(
         card_id=snapshot.card_id, name=snapshot.name, cost=snapshot.cost, attack=snapshot.attack, health=snapshot.health,
         tags=tags, effects=_effects(snapshot), damage=_damage(snapshot), card_type=snapshot.card_type,
-        can_attack=ref.can_attack, attacks_remaining=2 if "Windfury" in tags else 1,
+        instance_id=ref.instance_id, can_attack=ref.can_attack, attacks_remaining=2 if "Windfury" in tags else 1,
         deathrattle_enemy_hero_damage=int(death_damage.group(1)) if death_damage else 0,
         deathrattle_draw=int(deathrattle.startswith("抽一张牌")),
         spell_damage=int(spell_damage_match.group(1)) if spell_damage_match else 0,

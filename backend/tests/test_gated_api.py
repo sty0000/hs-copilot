@@ -40,6 +40,31 @@ def client(monkeypatch, tmp_path):
         yield test_client, main.router
 
 
+def test_same_card_different_costs_gate_and_overlay_select_the_affordable_copy(client):
+    http, _ = client
+    bolt = {"name": "Bolt", "card_id": "X", "effects": ["direct_damage"], "damage": 2}
+    state = {"mana": 1, "opponent_health": 2, "hand": [
+        dict(bolt, instance_id="slow", cost=3), dict(bolt, instance_id="fast", cost=1),
+    ]}
+    for path in ["analyze", "llm/analysis/mode", "llm/analysis/gated"]:
+        response = http.post("/api/" + path, json={"mode": 0, "state": state})
+        assert response.status_code == 200
+        data = response.json()
+        if path.endswith("gated"):
+            assert data["gate"] == "gate1"
+            route = data["routes"][data["chosen_line_id"]]
+            assert data["lethal_actions"] == route["actions"] == data["chosen_actions"]
+        elif path.endswith("mode"):
+            route = data["context"]["numeric_results"]["routes"][0]
+        else:
+            route = data["routes"][0]
+        step = route.get("action_details", route["actions"])[0]
+        assert step["source_ref"] == {"instance_id": "fast", "controller": "me", "zone": "HAND", "position": 2}
+        assert "2" in step["description"] and "fast" not in step["description"]
+    state["hand"][1]["instance_id"] = "slow"
+    assert http.post("/api/analyze", json={"state": state}).status_code == 422
+
+
 def lethal_payload() -> dict:
     return {
         "mana": 1,

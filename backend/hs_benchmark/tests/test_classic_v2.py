@@ -10,6 +10,7 @@ from app.game.engine import Action, apply_action, legal_actions, solve_lethal, s
 from hs_benchmark.cards import CardLibrary
 from hs_benchmark.engine_adapter import game_state, solve
 from hs_benchmark.evaluator import evaluate
+from hs_benchmark.renderer import render_prompt
 from hs_benchmark.schema import BenchmarkScenario, CardRef, CompletionLedger
 from hs_benchmark.validator import validate_scenario
 
@@ -40,6 +41,31 @@ def replay(scenario, cards, actions):
     ]
     ledger = CompletionLedger(scenario.scenario_id, "ok", 0, 0, 0, content=json.dumps({"actions": rows}))
     return evaluate(scenario, ledger, cards)
+
+
+def test_replay_uses_instance_and_rejects_forged_location(cards):
+    source = CardRef("EX1_029", "board", True, "ready")
+    case = BenchmarkScenario("twins", "instance", "", 0, 1,
+                             board=(replace(source, can_attack=False, instance_id="used"), source))
+    attack = solve(case, cards).actions[0].public_dict()
+    assert attack["source_ref"]["position"] == 2
+    prompt = render_prompt(replace(case, deck=(replace(source, instance_id="private"),)), cards)
+    assert "已耗尽" in prompt and "可攻击" in prompt and "private" not in prompt
+    assert "source_ref" in prompt and "target_ref" in prompt
+    assert json.dumps(attack["source_ref"], separators=(",", ":")) in prompt
+
+    def grade(scenario=case):
+        reply = CompletionLedger("twins", "ok", 0, 0, 0, content=json.dumps({"actions": [attack]}))
+        return evaluate(scenario, reply, cards).correct
+
+    assert grade()
+    swapped = replace(case, board=case.board[::-1])
+    assert not grade(swapped)
+    attack["source_ref"]["position"] = 1
+    assert grade(swapped)
+    assert not grade()
+    del attack["source_ref"]
+    assert not grade()
 
 
 def test_exact_category_coverage():

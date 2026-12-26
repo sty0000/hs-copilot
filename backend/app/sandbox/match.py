@@ -37,7 +37,11 @@ class StrategyPolicy:
                 return (0.0, 0)
             value = float(action.attack)
             if action.kind == "play":
-                card = next((item for item in state.hand if item.card_id == action.card_id), None)
+                if action.source_ref is not None:
+                    card = state.hand[action.source_ref.position - 1]
+                else:
+                    copies = [item for item in state.hand if item.card_id == action.card_id]
+                    card = copies[0] if len(copies) == 1 else None
                 value += (card.attack + card.health * 0.25 if card else 0.0)
                 if card and "direct_damage" in card.effects and action.target == "enemy_hero":
                     value += 5.0 if self.strategy in {"快攻", "aggressive"} else 2.0

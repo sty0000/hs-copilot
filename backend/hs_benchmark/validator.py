@@ -10,8 +10,13 @@ def validate_scenario(scenario: BenchmarkScenario, cards: CardLibrary) -> None:
         raise ValueError("mana must be non-negative and opponent_health must be positive")
     if scenario.hero_power_cost < 0 or scenario.hero_power_damage < 0:
         raise ValueError("hero power values must be non-negative")
+    seen = set()
     for ref in (*scenario.hand, *scenario.board, *scenario.opponent_board, *scenario.deck):
         cards.get(ref.card_id)
+        if ref.instance_id is not None:
+            if not isinstance(ref.instance_id, str) or not ref.instance_id.strip() or ref.instance_id in seen:
+                raise ValueError("expected distinct nonempty instance IDs")
+            seen.add(ref.instance_id)
     solution = solve(scenario, cards)
     if solution.feasible != scenario.expected_feasible:
         raise ValueError(f"{scenario.scenario_id}: feasibility does not match expected")

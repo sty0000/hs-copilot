@@ -9,6 +9,7 @@ class CardRef:
     card_id: str
     zone: str = "hand"
     can_attack: bool = True
+    instance_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

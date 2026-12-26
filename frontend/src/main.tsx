@@ -10,7 +10,9 @@ import './styles.css'
 declare global { interface Window { hsCopilot?: { openDashboard: () => void; toggleOverlay: () => void; minimizeOverlay: () => void; closeOverlay: () => void; onAnalyze: (callback: () => void) => () => void; setIgnoreMouseEvents: (ignore: boolean) => void } } }
 
 const API = 'http://127.0.0.1:8765'
-type Route = { label: string; score: number; lethal_probability: number; die_next_turn_probability: number; actions: { description: string; completed?: boolean }[]; sources?: string[]; rationale?: string }
+type ActionRef = { instance_id: string | null; controller: 'me' | 'opponent'; zone: 'HAND' | 'PLAY'; position: number | null }
+type RouteStep = { description: string; completed?: boolean; source_ref?: ActionRef; target_ref?: ActionRef }
+type Route = { label: string; score: number; lethal_probability: number; die_next_turn_probability: number; actions: RouteStep[]; sources?: string[]; rationale?: string }
 type GateDecision = {
   gate: keyof typeof gateLabels
   risk_anchor_source: string
@@ -39,7 +41,17 @@ const gateLabels = { gate1: '斩杀已验真', gate2: '引擎选路', gate3: '�
 
 type GatedResponse = GateDecision & {
   chosen_actions?: string[]
-  routes: (Omit<Route, 'actions'> & { line_id: number; actions: string[]; risk?: { cvar: number } })[]
+  routes: (Omit<Route, 'actions'> & { line_id: number; actions: string[]; action_details?: RouteStep[]; risk?: { cvar: number } })[]
+}
+
+function routeSteps(route: { actions: string[]; action_details?: RouteStep[] }): RouteStep[] {
+  const details = route.action_details
+  if (details === undefined) return route.actions.map(description => ({ description }))
+  if (!Array.isArray(details) || details.length !== route.actions.length
+      || details.some((step, i) => step?.description !== route.actions[i])) {
+    throw new Error('Inconsistent action details')
+  }
+  return details
 }
 
 function gatedResult(result: GatedResponse): Analysis {
@@ -68,7 +80,7 @@ function gatedResult(result: GatedResponse): Analysis {
     }
     return {
       ...route,
-      actions: route.actions.map(description => ({ description })),
+      actions: routeSteps(route),
       rationale: route.risk && Number.isFinite(route.risk.cvar) ? `CVaR ${route.risk.cvar.toFixed(2)}` : undefined,
     }
   })
@@ -118,7 +130,7 @@ export async function requestOverlayAnalysis(mode: number, state: Record<string,
   const numeric = result.context?.numeric_results
   return {
     routes: numeric?.routes?.map((route: any) => ({
-      ...route, actions: (route.actions || []).map((description: string) => ({ description })),
+      ...route, actions: routeSteps(route),
       die_next_turn_probability: route.die_next_turn_probability ?? 0,
     })) || [],
     anti_lethal: numeric?.anti_lethal || fallback.anti_lethal,
