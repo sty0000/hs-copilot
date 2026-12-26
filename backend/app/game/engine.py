@@ -1601,27 +1601,51 @@ def solve_lethal(
     )
 
 
+@dataclass(slots=True)
+class PlannerTrace:
+    """Counts only. The candidate denominator is the final beam plus the DFS line."""
+    dfs_nodes: int = 0
+    dfs_exhausted: bool = False
+    timed_out: bool = False
+    generated: int = 0
+    illegal: int = 0
+    duplicates: int = 0
+    truncated: int = 0
+    returned: int = 0
+    simulated_wins: int = 0
+    retained_win: bool = False
+
+
 def _lethal_first(
     state: GameState,
     strategy: str,
     deadline: float,
     max_nodes: int = 4000,
+    trace: PlannerTrace | None = None,
 ) -> tuple[float, list[Action]]:
     if not can_act(state):
         return 0, []
     best_damage = 0
     best_actions: list[Action] = []
+    finished = False
     visited: set[tuple[Any, ...]] = set()
     nodes = 0
 
     def visit(current: GameState, actions: list[Action]) -> None:
-        nonlocal best_damage, best_actions, nodes
-        if current.hero_health <= 0 or nodes >= max_nodes or time.perf_counter() > deadline:
+        nonlocal best_damage, best_actions, nodes, finished
+        if current.hero_health <= 0:
+            return
+        if nodes >= max_nodes or time.perf_counter() > deadline:
+            finished = True
+            if trace is not None:
+                trace.dfs_exhausted = nodes >= max_nodes
+                trace.timed_out = nodes < max_nodes
             return
         nodes += 1
-        damage = state.opponent_health - current.opponent_health
+        damage = state.opponent_health + state.opponent_armor - current.opponent_health - current.opponent_armor
         if current.opponent_health <= 0:
-            best_damage = 10_000
+            finished = True
+            best_damage = damage
             best_actions = actions
             return
         if damage > best_damage:
@@ -1642,15 +1666,18 @@ def _lethal_first(
 
         options.sort(key=priority)
         for action in options:
+            if finished:
+                break
             updated = _advance_action(current, action)
             if updated is None:
                 continue
-            if (updated.mana == current.mana and updated.opponent_health == current.opponent_health
-                    and updated.opponent_armor == current.opponent_armor and updated.opponent_board == current.opponent_board):
-                continue
+            # A zero-cost buff or summon may affect only our side. The full
+            # signature, including remaining attacks, handles revisits above.
             visit(updated, [*actions, action])
 
     visit(state, [])
+    if trace is not None:
+        trace.dfs_nodes = nodes
     return best_damage, best_actions
 
 
@@ -1660,15 +1687,21 @@ def plan_routes(
     beam_width: int = 8,
     depth: int = 3,
     max_routes: int = 3,
+    *,
+    trace: PlannerTrace | None = None,
 ) -> list[Route]:
     if max_routes < 1:
         raise ValueError("max_routes must be positive")
+    if trace is None:
+        trace = PlannerTrace()
+    else:
+        trace.__init__()
     if not can_act(state):
         return []
     max_routes = min(max_routes, 5)
     start = time.perf_counter()
     deadline = start + 0.22
-    _, lethal_actions = _lethal_first(state, strategy, deadline)
+    _, lethal_actions = _lethal_first(state, strategy, deadline, trace=trace)
     candidates: list[tuple[GameState, list[Action]]] = [(state, [])]
     for _ in range(depth):
         expanded: list[tuple[GameState, list[Action]]] = []
@@ -1684,23 +1717,29 @@ def plan_routes(
                                         evaluate_state(pair[0], strategy)), reverse=True)
         candidates = expanded[:max(1, beam_width)]
         if time.perf_counter() > deadline:
+            trace.timed_out = True
             break
     routes: list[Route] = []
+    wins: list[Route] = []
     seen: set[tuple[Any, ...]] = set()
     for actions in [lethal_actions, *(line for _, line in candidates)]:
         if not actions:
             continue
+        trace.generated += 1
         signature = tuple(_action_key(action) for action in actions)
         if signature in seen:
+            trace.duplicates += 1
             continue
         seen.add(signature)
         outcome = _replay_with_coverage(state, actions)
         if outcome is None:
+            trace.illegal += 1
             continue
         final, coverage = outcome
         # Passing is always legal at the root. Never let a later risk scorer
         # or a model recommend dying to fatigue or a counterattack instead.
         if final.hero_health <= 0:
+            trace.illegal += 1
             continue
         won = coverage is CardCoverage.EXACT and final.opponent_health <= 0 < final.hero_health
         terminal = final.game_over or min(final.hero_health, final.opponent_health) <= 0
@@ -1716,7 +1755,19 @@ def plan_routes(
                             [f"评估分 {value:.2f}", f"coverage={coverage.value}"],
                             ["effect_simulator", "lethal_dfs", "beam_search"], basis,
                             damage if basis != "unknown" else None, terminal, coverage))
-    return sorted(routes, key=lambda r: (r.lethal_probability, r.score), reverse=True)[:max_routes]
+        if final.opponent_health <= 0:
+            wins.append(routes[-1])
+    ranked = sorted(routes, key=lambda r: (r.lethal_probability, r.score), reverse=True)
+    selected = ranked[:max_routes]
+    # Keep the primary choice unchanged. A simulation under partial coverage
+    # can earn a comparison slot but cannot certify lethal or override Gate 1.
+    if max_routes > 1 and wins and not any(route in wins for route in selected):
+        selected[-1] = max(wins, key=lambda r: r.score)
+    trace.returned = len(selected)
+    trace.truncated = len(ranked) - len(selected)
+    trace.simulated_wins = len(wins)
+    trace.retained_win = any(route in wins for route in selected)
+    return selected
 
 
 def candidate_lines(

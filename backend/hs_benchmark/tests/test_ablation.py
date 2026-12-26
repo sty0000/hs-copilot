@@ -129,3 +129,61 @@ def test_cli_does_not_overwrite_or_share_paths(tmp_path):
         with pytest.raises(SystemExit):
             ab.main(["--output", path, *args])
     assert not list(tmp_path.iterdir())
+
+
+def test_recall_separates_fixed_probes_from_eligible_pairs(tmp_path):
+    path = tmp_path / "recall.json"
+    args = ["--recall", "--output", str(path)]
+    with pytest.raises(SystemExit):
+        ab.main([*args, "--prompts", str(tmp_path / "prompts.json")])
+    assert ab.main(args) == 0
+    report = json.loads(path.read_bytes())
+    assert report["schema"] == "planner-recall-v1"
+    assert len(report["batches"]) == 3
+    for batch in report["batches"]:
+        assert [run["k"] for run in batch["runs"]] == [1, 3, 5]
+        for run in batch["runs"]:
+            for name, count, positive in [("original", 17, 14), ("fixed_partial", 11, 11)]:
+                group = run[name]
+                cases = group["cases"]
+                assert len({r["case_id"] for r in cases}) == count
+                assert group["positive"] == positive
+                assert group["gate3_attempts"] == sum(r["gate3_attempted"] for r in cases)
+                assert group["reachable_rate"] == sum(
+                    r["lethal"] and any(r["wins"]) for r in cases) / positive
+                assert group["top1_rate"] == sum(
+                    r["lethal"] and r["wins"][0] for r in cases) / positive
+                for row in cases:
+                    assert 1 <= len(row["wins"]) == row["trace"]["returned"] <= run["k"]
+                    assert row["gate"] in {"gate1", "gate2", "fallback"}
+                    assert (row["gate"] == "fallback") == row["gate3_attempted"]
+                    assert row["gate_hit"] == (row["wins"][row["chosen_line_id"]] == row["lethal"])
+                for stage in ("search", "risk", "total"):
+                    latency = group["latency_ms"][stage]
+                    assert 0 <= latency["p50"] <= latency["p95"]
+            probes = {row["case_id"]: row for row in run["fixed_partial"]["cases"]}
+            assert set(probes) == set(ab.FIXED_PROBES)
+            group = run["all_partial"]
+            rows = {row["case_id"]: row for row in group["cases"]}
+            assert len(rows) == group["count"] == 15
+            assert rows.keys() - probes.keys() == {
+                "divine_shield_charge", "draw_order", "spell_trigger_trap", "double_shield_trap"}
+            assert all(rows[key] == row for key, row in probes.items())
+            calls = [key for key, row in rows.items() if row["gate3_attempted"]]
+            assert group["gate3_case_ids"] == calls
+            assert group["gate3_attempts"] == len(calls)
+            if run["k"] >= 3:
+                for name in ("three_taunts_one_smite", "hoarder_mana_fork"):
+                    assert any(probes[name]["wins"])
+                    assert probes[name]["gate"] != "gate1"
+    legacy = report["partial_hand_probe"]
+    assert legacy["eligible"] == len(legacy["attempts"])
+    assert not legacy["paired"]
+    assert all(d["accuracy_delta"] is None for d in legacy["deltas"])
+
+
+def test_empty_recall_has_no_rates_or_latency():
+    group = ab._summarize([])
+    assert group["count"] == 0
+    assert group["reachable_rate"] is group["top1_rate"] is None
+    assert group["latency_ms"]["total"] == {"p50": None, "p95": None}

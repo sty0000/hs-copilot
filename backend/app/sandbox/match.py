@@ -36,6 +36,7 @@ class StrategyPolicy:
             if action.kind == "pass":
                 return (0.0, 0)
             value = float(action.attack)
+            hits_face = action.target == "enemy_hero" and action.target_ref is None
             if action.kind == "play":
                 if action.source_ref is not None:
                     card = state.hand[action.source_ref.position - 1]
@@ -43,9 +44,13 @@ class StrategyPolicy:
                     copies = [item for item in state.hand if item.card_id == action.card_id]
                     card = copies[0] if len(copies) == 1 else None
                 value += (card.attack + card.health * 0.25 if card else 0.0)
-                if card and "direct_damage" in card.effects and action.target == "enemy_hero":
+                # Preserve the old face bonus only for previously face-targetable AoEs.
+                if card and action.target == "enemy_board" and "aoe" in card.effects:
+                    hits_face = ({"direct_damage", "aoe_enemies"} <= card.effects
+                                 and "minion_only" not in card.effects)
+                if card and "direct_damage" in card.effects and hits_face:
                     value += 5.0 if self.strategy in {"快攻", "aggressive"} else 2.0
-            if action.target == "enemy_hero":
+            if hits_face:
                 value += 3.0 if self.strategy in {"快攻", "aggressive"} else 1.0
             return (value, -legal.index(action))
 
