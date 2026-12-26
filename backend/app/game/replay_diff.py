@@ -185,6 +185,7 @@ class Checkpoint:
     created: int | None = None
     power: PowerStep | None = None
     opponent_draw: bool = False
+    smite_damage: int | None = None
 
 
 def _id(ref) -> int:
@@ -415,12 +416,16 @@ class ShadowExporter(EntityTreeExporter):
         power = power_step(packet, pre, post) if packet.type == BlockType.PLAY else None
         opponent_draw = _hoarder_trigger(packet, pre, post)
         skip = None if power else _block_reason(packet, pre, post, play, created, opponent_draw)
+        smite_damage = None
+        if (packet.type == BlockType.PLAY and actor and actor.card_id == "CORE_CS1_130"
+                and not opponent_draw and not skip):
+            smite_damage = _observed_smite_damage(packet, pre, target)
         skip = skip or self.effect_skip
         self.checkpoints.append(Checkpoint(
             self.game_number, packet.packet_id, BlockType(packet.type).name, source, target,
             pre, post, OutcomeTape(tuple(draws.items())), position=self.position,
             reason=skip.reason if skip else None, reason_detail=skip.detail if skip else None,
-            play=play, created=created, power=power, opponent_draw=opponent_draw,
+            play=play, created=created, power=power, opponent_draw=opponent_draw, smite_damage=smite_damage,
         ))
         self.position = None
 
@@ -601,17 +606,49 @@ def _hoarder_trigger(block, pre, post) -> bool:
             and moved[0] in {e.eid for e in post.zone(owner, Zone.HAND)})
 
 
+def _observed_smite_damage(block, pre: Snapshot, target: int) -> int | None:
+    """Retain the observed hit for comparison even if death clears DAMAGE."""
+    victim = pre.entities.get(target)
+    if not victim:
+        return None
+    hit = None
+    buried = False
+    for child in block.packets:
+        power = isinstance(child, packets.Block) and child.type == BlockType.POWER
+        steps = _nested(child) if isinstance(child, packets.Block) else (child,)
+        for item in steps:
+            if not isinstance(item, packets.TagChange):
+                continue
+            if item.tag == T.ZONE and _id(item.entity) == target and item.value == Zone.GRAVEYARD:
+                buried = True
+            if item.tag == T.DAMAGE:
+                if _id(item.entity) != target:
+                    return None
+                if buried and item.value == 0 and hit is not None:
+                    continue
+                if hit is not None or buried or not power:
+                    return None
+                hit = item.value - victim.tag(T.DAMAGE)
+    return hit
+
+
 def _block_reason(block, pre, post, play=None, created=None, opponent_draw=False) -> _Skip | None:
     if not block.ended or getattr(block, "implicit_end", False):
         return _Skip(Reason.INCOMPLETE, "block.incomplete")
     trigger = False
     power_seen = False
     actor = pre.entities.get(_id(block.entity))
+    smite = block.type == BlockType.PLAY and actor and actor.card_id == "CORE_CS1_130" and not opponent_draw
     swing = block.type == BlockType.ATTACK and actor and actor.kind == CardType.HERO
     for item in _nested(block):
         if isinstance(item, packets.Block):
             if not item.ended or getattr(item, "implicit_end", False):
                 return _Skip(Reason.INCOMPLETE, "block.incomplete_child")
+            if smite and item.type != BlockType.DEATHS:
+                if (item.type != BlockType.POWER or _id(item.entity) != actor.eid or power_seen
+                        or _id(item.target) != _id(block.target) or item not in block.packets):
+                    return _Skip(Reason.TRIGGER, "block.extra_effect")
+                power_seen = True
             if play:
                 if power_seen or item.type != BlockType.POWER or _id(item.entity) != actor.eid:
                     return _Skip(Reason.TRIGGER, "block.extra_effect")
@@ -626,8 +663,12 @@ def _block_reason(block, pre, post, play=None, created=None, opponent_draw=False
                     continue  # Still inspect every child for generated cards and effects.
                 if not source or source.card_id not in DEATHRATTLES | {"NEW1_020", DRAW_MINION}:
                     trigger = True
-        if play and isinstance(item, packets.SubSpell):
+        if (play or smite) and isinstance(item, packets.SubSpell):
             return _Skip(Reason.TRIGGER, "block.extra_effect")
+        if smite and isinstance(item, packets.TagChange) and item.tag in (
+                T.CARDTYPE, T.CONTROLLER, T.CURRENT_PLAYER, T.SPELLPOWER, T.SILENCED, T.ATK, T.HEALTH,
+                T.EXHAUSTED, T.NUM_ATTACKS_THIS_TURN, T.FROZEN, *TRANSFORM_TAGS):
+            return _Skip(Reason.TRIGGER, "block.modified_smite")
         if isinstance(item, packets.ChangeEntity):
             return _Skip(Reason.GENERATED, "block.change_entity")
         if isinstance(item, packets.ShuffleDeck):
@@ -686,6 +727,8 @@ def _block_reason(block, pre, post, play=None, created=None, opponent_draw=False
                     return _Skip(reason, f"block.{reason.value}")
             if isinstance(item, packets.TagChange) and item.tag == T.ZONE and item.value == Zone.SECRET:
                 return _Skip(Reason.SECRET, "block.secret")
+    if smite and not power_seen:
+        return _Skip(Reason.INCOMPLETE, "block.missing_spell_power")
     return _Skip(Reason.TRIGGER, "block.unknown_trigger") if trigger else None
 
 
@@ -784,6 +827,33 @@ def _inactive_deathrattle_aura(cp: Checkpoint, aura: Entity) -> bool:
     return True
 
 
+def _ordinary_smite(cp: Checkpoint, actor: Entity, me: int, other: int) -> _Skip | None:
+    """Restrict the ordinary three-damage cast to one visible minion, on either side."""
+    player = cp.pre.player(me)
+    if (actor.kind != CardType.SPELL or actor.tag(T.COST) != 1 or not player or player.mana < 1
+            or player.tag(T.CURRENT_PLAYER) != 1 or not cp.pre.player(other)
+            or cp.pre.player(other).tag(T.CURRENT_PLAYER)
+            or any(actor.tag(t) for t in (T.ALL_TARGETS_RANDOM, T.COMBO, T.CANT_TARGET, *TRANSFORM_TAGS))):
+        return _Skip(Reason.CARD, "actor.unconfirmed_smite")
+    target = cp.pre.entities.get(cp.target)
+    if (not target or target.kind != CardType.MINION or target.zone != Zone.PLAY
+            or target.owner not in (me, other) or T.ATK not in target.tags or target.hp <= 0
+            or any(target.tag(t) for t in (T.ELUSIVE, T.CANT_BE_TARGETED_BY_SPELLS, T.CANT_BE_TARGETED,
+                                           T.CANT_BE_TARGETED_BY_OPPONENTS, T.CANT_BE_TARGETED_BY_ABILITIES,
+                                           T.UNTOUCHABLE, T.IMMUNE, T.DORMANT, T.STEALTH, T.DIVINE_SHIELD))):
+        return _Skip(Reason.TARGET, "actor.damage_target")
+    if _has_deathrattle(target):
+        return _Skip(Reason.DEATHRATTLE, "actor.target_deathrattle")
+    if cp.smite_damage is None:
+        return _Skip(Reason.MISSING, "block.unconfirmed_hit")
+    if cp.tape.draws or any(
+        e.tag(T.SPELLPOWER) or e.tag(T.SPELLBURST) or e.card_id in {"NEW1_020", "CORE_NEW1_020"}
+        for e in cp.pre.zone(me, Zone.PLAY) + [player]
+    ):
+        return _Skip(Reason.TRIGGER, "actor.modified_smite")
+    return None
+
+
 def _scope(cp, me, other) -> _Skip | None:
     if cp.reason:
         return _Skip(cp.reason, cp.reason_detail or "checkpoint.unspecified")
@@ -793,10 +863,11 @@ def _scope(cp, me, other) -> _Skip | None:
         return _Skip(Reason.MISSING, "state.participants")
     actor = cp.pre.entities.get(cp.source)
     combat = cp.kind == "ATTACK"
+    smite = cp.kind == "PLAY" and actor and actor.card_id == "CORE_CS1_130" and not cp.opponent_draw
     if cp.kind == "PLAY" and actor:
-        if actor.card_id == "CORE_CS1_130" and not cp.opponent_draw:
-            return _Skip(Reason.CARD, "actor.unsupported_play")
-        if cp.opponent_draw:
+        if smite and (skip := _ordinary_smite(cp, actor, me, other)):
+            return skip
+        if smite or cp.opponent_draw:
             cast = cp.post.entities.get(cp.source)
             if (not cast or cast.kind != CardType.SPELL or cast.zone != Zone.GRAVEYARD
                     or cast.owner != me or cast.card_id != actor.card_id):
@@ -863,6 +934,9 @@ def _scope(cp, me, other) -> _Skip | None:
                 continue
             if cp.opponent_draw and unit.eid == cp.target:
                 continue
+            if (smite and unit.eid != cp.target and unit.card_id in DEFERRED_DEATHRATTLES
+                    and unit.eid not in cp.post.graveyard()):
+                continue  # A single-target cast does not hit these bystanders.
             if (owner == other and unit.card_id in {"CORE_EX1_096", "EX1_096"}
                     and unit.eid in cp.post.graveyard()):
                 return _Skip(Reason.DEATHRATTLE, "board.opposing_deathrattle")
@@ -930,6 +1004,8 @@ def _scope(cp, me, other) -> _Skip | None:
         # not be interpreted as a successful targeted play from the post-state.
         targets = {e.eid for e in cp.pre.board(other)} | {cp.pre.hero(other).eid}
         friendly_targets = {e.eid for e in cp.pre.board(me)}
+        if smite:
+            targets.update(friendly_targets)
         effects = SPELLS[actor.card_id][2]
         if "direct_damage" in effects:
             if cp.target not in targets or ("minion_only" in effects and cp.target == cp.pre.hero(other).eid):
@@ -1057,7 +1133,9 @@ def _differences(cp, me, other):
             check(f"{side}.hp", predicted, actual)
 
     check("legal_action", legal, True)
-    if cp.power or cp.opponent_draw:
+    if cp.smite_damage is not None:
+        check("target.damage_dealt", SPELLS["CORE_CS1_130"][1], cp.smite_damage)
+    if cp.power or cp.opponent_draw or (cp.kind == "PLAY" and cp.pre.entities[cp.source].card_id == "CORE_CS1_130"):
         # Predict the draw from simulated death, not from the observed zone change.
         count = int(cp.opponent_draw and all(c.card_id != str(cp.target) for c in after.opponent_board))
         check("opponent.deck_size", after.opponent_deck_size - count, len(cp.post.zone(other, Zone.DECK)))
