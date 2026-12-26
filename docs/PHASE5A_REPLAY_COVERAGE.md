@@ -42,7 +42,31 @@
 
 ## 本地复现
 
-在仓库根目录用自己的日志运行[聚合脚本](../backend/scripts/diagnose_replay_coverage.py)，每份日志传一次 `--input`。选择未使用的输出名，避免输入内容重叠。脚本拒绝同一文件的重复路径，不检测独立副本或截取片段之间的重叠。
+在仓库根目录用自己的日志运行[聚合脚本](../backend/scripts/diagnose_replay_coverage.py)，每份日志传一次 `--input`。选择未使用的输出名，避免输入内容重叠。旧版单组命令拒绝同一文件的重复路径。跨批次诊断请用下面的 `--corpus`。
+
+### 分组与完局
+
+准备仅留在本地的 JSON 清单，路径相对清单文件解析。每个文件一项，标签适用于文件内所有对局。牌组不一致时省略相关标签，统计归入 `unknown`。清单和原始日志都不入库。
+
+```json
+[
+  {"path":"old/Power.log","split":"regression","mode":"practice"},
+  {"path":"new/Power.log","split":"development","archetype":"control"},
+  {"path":"unseen/Power.log","split":"heldout"}
+]
+```
+
+```powershell
+.\.venv\Scripts\python.exe backend/scripts/diagnose_replay_coverage.py --corpus .local/corpus.json --output .local/grouped.json
+```
+
+可选的 `patch` 为点分版本号，`mode` 支持 standard、wild、twist、practice、casual、ranked，`archetype` 支持 aggro、tempo、midrange、control、combo。按实际来源填写，不从对手隐藏信息推断。已用于开发的旧日志固定为 regression，留出局用于调整后需要换一批新样本。
+
+- `observed` 保留去重前的文件、开局、完局、未完局、无开局前缀、解析与导出错误。缺开局的片段不参加评测。
+- `diagnostic` 包含去重后可识别开局的检查点，供旧口径回归。`complete_only` 只保留有明确结算、块闭合且无错误的对局。两者都分别报告逐局平均覆盖、汇总检查点和去掉 TURN 的动作，空分母留空。首因按出现次数和受影响局数分别排序统计。
+- 在内存比较去除时钟和行首空白的有序 GameState 事件。整局副本与可唯一归属的连续切片按 regression、development、heldout 顺序保留首次所属组。多局共用的开头不会把完整局合并。经过删行、改名或重新导出的副本不保证识别，仍需按采集来源分组。跨组重复或解析错误返回 2，验真偏差返回 1。退出码 0 也不能证明独立样本数量充足。
+
+### 旧版单组命令
 
 ```powershell
 .\.venv\Scripts\python.exe backend/scripts/diagnose_replay_coverage.py --input ".local/sample-a/Power.log" --input ".local/sample-b/Power.log" --output ".local/coverage.json"
