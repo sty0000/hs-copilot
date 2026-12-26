@@ -1,13 +1,18 @@
-const { app, BrowserWindow, globalShortcut, ipcMain } = require('electron')
+const { app, BrowserWindow, globalShortcut, ipcMain, screen } = require('electron')
 const { spawn } = require('child_process')
 const fs = require('fs')
 const path = require('path')
-const { getPythonExecutable, getRuntimeDirectories, rendererUrl } = require('./runtime-paths.cjs')
+const {
+  getPythonExecutable, getRuntimeDirectories, rendererUrl, overlayBounds, ignoreOverlayMouse, canSendAnalysis,
+} = require('./runtime-paths.cjs')
 
 let overlay
 let dashboard
 let backendProcess
-let overlayInteractive = false
+let passthroughLocked = false
+let hovering = false
+let analysisEnabled = false
+let analysisRegistered = false
 
 function resourceRoot() {
   return app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..', '..')
@@ -92,16 +97,42 @@ function appUrl(route) {
   return rendererUrl({ isPackaged: app.isPackaged, dev: process.env.HS_DEV, appPath: app.getAppPath() }, route)
 }
 
-function setOverlayInteraction(ignore) {
+function applyInteraction() {
   if (!overlay || overlay.isDestroyed()) return
-  overlayInteractive = !ignore
-  overlay.setIgnoreMouseEvents(ignore, { forward: true })
+  overlay.setIgnoreMouseEvents(ignoreOverlayMouse(passthroughLocked, hovering), { forward: true })
+}
+
+function syncShortcut() {
+  const ready = () => canSendAnalysis(overlay, analysisEnabled, appUrl('overlay'))
+  if (ready()) {
+    if (!analysisRegistered) {
+      analysisRegistered = globalShortcut.register('Alt+A', () => {
+        if (ready()) overlay.webContents.send('analyze')
+      })
+    }
+  } else if (analysisRegistered) {
+    globalShortcut.unregister('Alt+A')
+    analysisRegistered = false
+  }
+}
+
+function fitOverlay() {
+  if (!overlay || overlay.isDestroyed() || overlay.isMinimized()) return
+  const current = overlay.getBounds()
+  const display = screen.getDisplayMatching(current)
+  overlay.setBounds(overlayBounds(display.workArea, current))
+}
+
+function fromOverlay(event) {
+  return overlay && !overlay.isDestroyed() && event.sender === overlay.webContents &&
+    event.senderFrame && event.senderFrame === overlay.webContents.mainFrame &&
+    event.senderFrame.url === appUrl('overlay')
 }
 
 function createOverlay() {
-  overlay = new BrowserWindow({
-    width: 420,
-    height: 720,
+  const display = screen.getDisplayMatching(dashboard.getBounds())
+  const window = new BrowserWindow({
+    ...overlayBounds(display.workArea),
     frame: false,
     transparent: true,
     alwaysOnTop: true,
@@ -109,20 +140,45 @@ function createOverlay() {
     show: false,
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true },
   })
-  setOverlayInteraction(true)
-  void overlay.loadURL(appUrl('overlay'))
-  overlay.on('closed', () => { overlay = undefined })
-  return overlay
+  overlay = window
+  const reset = () => {
+    if (overlay !== window) return
+    hovering = false
+    analysisEnabled = false
+    applyInteraction()
+    syncShortcut()
+  }
+  reset()
+  window.webContents.on('did-start-navigation', (event) => {
+    if (event.isMainFrame) reset()
+  })
+  window.webContents.on('render-process-gone', reset)
+  window.webContents.on('did-finish-load', syncShortcut)
+  window.on('hide', () => {
+    hovering = false
+    applyInteraction()
+  })
+  for (const event of ['show', 'restore', 'hide', 'minimize']) window.on(event, syncShortcut)
+  window.on('restore', fitOverlay)
+  window.on('closed', () => {
+    if (overlay !== window) return
+    overlay = undefined
+    analysisEnabled = false
+    syncShortcut()
+  })
+  void window.loadURL(appUrl('overlay'))
+  return window
 }
 
 function showOverlay() {
   const window = overlay && !overlay.isDestroyed() ? overlay : createOverlay()
-  window.show()
-  window.focus()
+  if (window.isMinimized()) window.restore()
+  fitOverlay()
+  window.showInactive()
 }
 
 function toggleOverlay() {
-  if (overlay && !overlay.isDestroyed() && overlay.isVisible()) overlay.hide()
+  if (overlay && !overlay.isDestroyed() && overlay.isVisible() && !overlay.isMinimized()) overlay.hide()
   else showOverlay()
 }
 
@@ -151,9 +207,15 @@ function createWindows() {
 app.whenReady().then(() => {
   startBackend()
   createWindows()
+  for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) {
+    screen.on(event, fitOverlay)
+  }
   globalShortcut.register('Alt+H', toggleOverlay)
-  globalShortcut.register('Alt+L', () => setOverlayInteraction(!overlayInteractive))
-  globalShortcut.register('Alt+A', () => overlay?.webContents.send('analyze'))
+  globalShortcut.register('Alt+L', () => {
+    if (!overlay || overlay.isDestroyed() || !overlay.isVisible() || overlay.isMinimized()) return
+    passthroughLocked = !passthroughLocked
+    applyInteraction()
+  })
 })
 
 ipcMain.handle('import-cards', async (event, body) => {
@@ -175,7 +237,16 @@ ipcMain.on('open-dashboard', () => {
 ipcMain.on('toggle-overlay', toggleOverlay)
 ipcMain.on('minimize-overlay', () => overlay?.minimize())
 ipcMain.on('close-overlay', () => overlay?.close())
-ipcMain.on('set-ignore-mouse-events', (_event, ignore) => setOverlayInteraction(Boolean(ignore)))
+ipcMain.on('set-ignore-mouse-events', (event, ignore) => {
+  if (!fromOverlay(event)) return
+  hovering = ignore === false
+  applyInteraction()
+})
+ipcMain.on('set-analysis-enabled', (event, enabled) => {
+  if (!fromOverlay(event)) return
+  analysisEnabled = enabled === true
+  syncShortcut()
+})
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll()

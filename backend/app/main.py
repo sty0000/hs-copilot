@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import uuid
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
@@ -41,6 +42,8 @@ async def lifespan(app: FastAPI):
         router.active = bindings["local_endpoint"]
     adapter.reset()
     adapter.tracker_only = False
+    adapter.mode_epoch = 0
+    app.state.service_id = uuid.uuid4().hex
     router.inference_enabled = True
     mode_adapter.reset()
     app.state.logs = LiveLogs(HearthstoneLogWatcher(), adapter, mode_adapter, store.resolve_deck_ids)
@@ -119,6 +122,7 @@ async def diagnostics() -> dict[str, Any]:
 @app.get("/api/state")
 async def current_state() -> dict[str, Any]:
     snapshot = state_snapshot(adapter, mode_adapter)
+    snapshot.update(service_id=app.state.service_id, mode_epoch=adapter.mode_epoch)
     snapshot["log_status"] = app.state.logs.status()
     tracker = snapshot["live_tracker"]
     remaining = tracker["remaining_deck"]["cards"]

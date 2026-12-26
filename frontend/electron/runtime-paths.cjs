@@ -40,4 +40,29 @@ function getRuntimeDirectories({ isPackaged, userDataPath, projectRoot, env = {}
   return dirs
 }
 
-module.exports = { getPythonExecutable, getRuntimeDirectories, rendererUrl }
+// Electron screen work areas and BrowserWindow bounds are already in DIPs.
+function overlayBounds(area, current) {
+  const width = Math.min(420, area.width)
+  const height = Math.min(720, area.height)
+  const right = area.x + area.width - width
+  const bottom = area.y + area.height - height
+  return {
+    width, height,
+    x: Math.max(area.x, Math.min(current?.x ?? right, right)),
+    y: Math.max(area.y, Math.min(current?.y ?? area.y, bottom)),
+  }
+}
+
+function ignoreOverlayMouse(locked, hovering) {
+  return locked || !hovering
+}
+
+function canSendAnalysis(window, enabled, url) {
+  return enabled === true && !!window && !window.isDestroyed() && window.isVisible() &&
+    !window.isMinimized() && !window.webContents.isDestroyed() &&
+    !window.webContents.isLoadingMainFrame() && window.webContents.getURL() === url
+}
+
+module.exports = {
+  getPythonExecutable, getRuntimeDirectories, rendererUrl, overlayBounds, ignoreOverlayMouse, canSendAnalysis,
+}

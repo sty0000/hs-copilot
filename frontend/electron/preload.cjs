@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('hsCopilot', {
   minimizeOverlay: () => ipcRenderer.send('minimize-overlay'),
   closeOverlay: () => ipcRenderer.send('close-overlay'),
   setIgnoreMouseEvents: (ignore) => ipcRenderer.send('set-ignore-mouse-events', Boolean(ignore)),
+  setAnalysisEnabled: (enabled) => ipcRenderer.send('set-analysis-enabled', enabled === true),
   onAnalyze: (callback) => {
     const listenerId = ++nextListenerId
     const listener = () => callback()

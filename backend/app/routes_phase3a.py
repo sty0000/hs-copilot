@@ -184,6 +184,11 @@ def add_phase3a_routes(
 ) -> None:
     coach = coach_guard(adapter)
 
+    @app.get("/api/tracker/mode")
+    async def current_tracker_mode() -> dict[str, Any]:
+        return {"tracker_only": adapter.tracker_only, "state_revision": adapter.sync_revision(),
+                "mode_epoch": adapter.mode_epoch, "service_id": app.state.service_id}
+
     @app.post("/api/tracker/mode")
     async def tracker_mode(enabled: bool = Body(embed=True, strict=True)) -> dict[str, Any]:
         if adapter.tracker_only != enabled:
@@ -191,7 +196,7 @@ def add_phase3a_routes(
             adapter.last_gated_summary = None
         adapter.tracker_only = enabled
         router.inference_enabled = not enabled
-        return {"tracker_only": enabled, "state_revision": adapter.sync_revision()}
+        return await current_tracker_mode()
 
     async def summary_worker(prompt: str) -> str:
         if adapter.tracker_only:
@@ -611,7 +616,7 @@ def add_phase3a_routes(
         return {"request_id": request_id, **summaries.get_status(request_id)}
 
 
-    @app.get("/api/summaries/{request_id}")
+    @app.get("/api/summaries/{request_id}", dependencies=[coach])
     async def get_summary_status(request_id: str) -> dict[str, Any]:
         return {"request_id": request_id, **summaries.get_status(request_id)}
 

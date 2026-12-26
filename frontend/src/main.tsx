@@ -4,12 +4,14 @@ import { Activity, AlertTriangle, BrainCircuit, Check, Copy, Gauge, Library, Pac
 import { motion } from 'framer-motion'
 import { TrackerPanel, type PublicTracker } from './TrackerPanel'
 import { CoachPanel } from './Coach'
+import { notifyTrackerMode, subscribeTrackerMode, trackerModeSnapshot, useTrackerMode } from './TrackerMode'
 import { CardImport } from './CardImport'
 import { StartupDiagnostics } from './StartupDiagnostics'
 import { canAnalyze, LogHealth, logState, turnPause, type LiveState } from './logHealth'
 import './styles.css'
 
 declare global { interface Window { hsCopilot?: {
+  setAnalysisEnabled: (enabled: boolean) => void
   importCards: (body: string) => Promise<{ ok: boolean; result: { imported?: number; detail?: string } }>
   openDashboard: () => void; toggleOverlay: () => void; minimizeOverlay: () => void; closeOverlay: () => void
   onAnalyze: (callback: () => void) => () => void; setIgnoreMouseEvents: (ignore: boolean) => void
@@ -269,9 +271,10 @@ export function Overlay() {
   const lastRequest = useRef(0)
   const displayedRequest = useRef<string | null>(null)
   const switchingRef = useRef(false)
+  const refreshSocket = useRef<() => void>(() => {})
   const [switching, setSwitching] = useState(false)
   const [switchError, setSwitchError] = useState(false)
-  const pure = !!state.tracker_only || switching
+  const pure = !!state.tracker_only || switching || !online
   const switchTracker = async (enabled: boolean) => {
     if (switchingRef.current) return
     switchingRef.current = true
@@ -283,15 +286,13 @@ export function Overlay() {
     setArenaPicks([])
     setMessage('点击重新分析或按 Alt+A')
     try {
-      const result = await post('/api/tracker/mode', { enabled })
+      const result = trackerModeSnapshot(await post('/api/tracker/mode', { enabled }))
       if (result.tracker_only !== enabled) throw new Error()
-      if (result.state_revision < stateRef.current.state_revision) return
-      const updated = trackerSnapshot(stateRef.current, result)
-      stateRef.current = updated
-      setState(updated)
     } catch {
       setSwitchError(true)
     } finally {
+      refreshSocket.current()
+      notifyTrackerMode()
       switchingRef.current = false
       setSwitching(false)
     }
@@ -337,8 +338,9 @@ export function Overlay() {
     let firstLive = true
     const accept = (next: typeof state, connected: boolean) => {
       if (disposed) return
-      // A queued frame can predate the tracker acknowledgement on this connection.
-      if (connected && onlineRef.current && next.state_revision < stateRef.current.state_revision) return
+      // Ignore older frames from this service even when reconnecting.
+      if (connected && next.service_id === stateRef.current.service_id &&
+          (next.state_revision < stateRef.current.state_revision || next.mode_epoch < stateRef.current.mode_epoch)) return
       if (!connected || !canAnalyze(next) || next.match_id !== stateRef.current.match_id
           || next.state_revision !== stateRef.current.state_revision
           || (displayedRequest.current && next.analysis_request_id !== displayedRequest.current)) {
@@ -346,6 +348,9 @@ export function Overlay() {
         lastRequest.current++
         setAnalysis(fallback)
         setMessage('点击重新分析或按 Alt+A')
+      }
+      if (!connected || next.tracker_only || next.mode_epoch !== stateRef.current.mode_epoch) {
+        setArenaPicks([])
       }
       stateRef.current = next
       onlineRef.current = connected
@@ -379,33 +384,73 @@ export function Overlay() {
           if (disposed || socket !== ws || reconnectTimer !== undefined) return
           try {
             const next = JSON.parse(event.data)
-            if (!next || typeof next !== 'object') return
+            trackerModeSnapshot(next)
             accept(next, true)
             armWatchdog()
-          } catch { /* invalid snapshots do not extend the heartbeat */ }
+          } catch { disconnect() }
         }
         ws.onerror = ws.onclose = () => { if (socket === ws) disconnect() }
       } catch { disconnect() }
     }
     connect()
+    // A cross-window signal may revoke permission, but only a new
+    // backend snapshot can restore it.
+    refreshSocket.current = () => {
+      if (disposed) return
+      const old = socket
+      socket = undefined
+      window.clearTimeout(heartbeatTimer)
+      window.clearTimeout(reconnectTimer)
+      reconnectTimer = undefined
+      old?.close()
+      accept(stateRef.current, false)
+      window.hsCopilot?.setAnalysisEnabled?.(false)
+      connect()
+    }
+    const unsubscribeMode = subscribeTrackerMode(refreshSocket.current)
     const unsub = window.hsCopilot?.onAnalyze(() => { void runAnalysis() })
     return () => {
       disposed = true
+      refreshSocket.current = () => {}
       onlineRef.current = false
       lastRequest.current++
       window.clearTimeout(reconnectTimer)
       window.clearTimeout(heartbeatTimer)
       socket?.close()
+      unsubscribeMode()
       unsub?.()
     }
   }, [runAnalysis])
   useEffect(() => { if (packOpen || state.game_mode === 'pack_opening') void loadPack() }, [packOpen, state.game_mode, loadPack])
   const toggleStep = (routeIndex: number, stepIndex: number) => setAnalysis(current => ({ ...current, routes: current.routes.map((route, ri) => ({ ...route, actions: route.actions.map((action, si) => ri === routeIndex && si === stepIndex ? { ...action, completed: !action.completed } : action) })) }))
-  const suggestArena = async () => { const names = arenaText.split(/[,，\n]/).map(name => name.trim()).filter(Boolean).slice(0, 3); if (names.length !== 3) return setMessage('竞技场评分需要恰好三张候选牌'); try { const choices = (await Promise.all(names.map((name, index) => safeFetch(`/api/arena/fuzzy?q=${encodeURIComponent(name)}&roi=${['left', 'center', 'right'][index]}&limit=1`)))).flatMap((item: any) => item.cards || []); const result = await post('/api/arena/score', { cards: choices, picked: [], phase: 'early' }); setArenaPicks(result.picks || []) } catch { setArenaPicks([]); setMessage('竞技场评分不可用；没有使用假候选数据') } }
+  const suggestArena = async () => {
+    const { mode_epoch, service_id } = stateRef.current
+    const allowed = () => onlineRef.current && !switchingRef.current && !stateRef.current.tracker_only &&
+      mode_epoch === stateRef.current.mode_epoch && service_id === stateRef.current.service_id
+    if (!allowed()) return
+    const names = arenaText.split(/[,，\n]/).map(name => name.trim()).filter(Boolean).slice(0, 3)
+    if (names.length !== 3) return setMessage('竞技场评分需要恰好三张候选牌')
+    try {
+      const choices = (await Promise.all(names.map((name, index) =>
+        safeFetch(`/api/arena/fuzzy?q=${encodeURIComponent(name)}&roi=${['left', 'center', 'right'][index]}&limit=1`)
+      ))).flatMap((item: any) => item.cards || [])
+      if (!allowed()) return
+      const result = await post('/api/arena/score', { cards: choices, picked: [], phase: 'early' })
+      if (allowed()) setArenaPicks(result.picks || [])
+    } catch {
+      if (!allowed()) return
+      setArenaPicks([])
+      setMessage('竞技场评分不可用')
+    }
+  }
   const recordPack = async (pulls: { rarity: string; golden?: boolean }[]) => { try { await post('/api/packs/open', { pack_type_id: packType, pulls }); await loadPack(); setScanCandidates([]); setMessage('开包速记已保存') } catch { setMessage('开包速记需连接本机服务') } }
   const scanFile = async (file?: File) => { if (!file) return; const data = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = reject; reader.readAsDataURL(file) }); try { const result = await post('/api/packs/scan-roi', { image: data }); setScanCandidates((result.candidates || []).map((candidate: any) => ({ ...candidate, rarity: candidate.result?.rarity || 'common', golden: !!candidate.result?.golden }))); setMessage('已完成只读 ROI 识别，请确认后记包') } catch { setMessage('ROI 识别失败；请使用本地开包局部图片') } }
   const recordScan = () => recordPack(Array.from({ length: 5 }, (_, index) => ({ rarity: scanCandidates[index]?.rarity || 'common', golden: !!scanCandidates[index]?.golden })))
   const ready = online && !pure && canAnalyze(state)
+  useEffect(() => {
+    window.hsCopilot?.setAnalysisEnabled?.(ready)
+    return () => window.hsCopilot?.setAnalysisEnabled?.(false)
+  }, [ready])
   const pause = online && !pure && logState(state.log_status) === 'live' && turnPause(state)
   const tracker: OverlayTracker = ready ? state.live_tracker || {} :
     { ...state.live_tracker, gate3: undefined, candidate_coverage: null }
@@ -446,6 +491,7 @@ export function Overlay() {
 }
 
 function Dashboard() {
+  const trackerMode = useTrackerMode(API)
   const [matches, setMatches] = useState<any[]>([]), [bugs, setBugs] = useState<any[]>([]), [cards, setCards] = useState<any[]>([]), [query, setQuery] = useState(''), [note, setNote] = useState({ title: '', body: '' }), [weights, setWeights] = useState({ face_damage: 1, board: 1, resource: 1, safety: 1 }), [strategy, setStrategy] = useState('节奏'), [deck, setDeck] = useState<any>(null), [llama, setLlama] = useState<any>({ running: false }), [endpoints, setEndpoints] = useState<any[]>([]), [endpoint, setEndpoint] = useState<any>({ name: 'cloud-custom', base_url: 'https://api.example.com/v1', model: 'cloud-model', api_key: '', api_key_env: '', supports_thinking: false, location: 'cloud' }), [status, setStatus] = useState(''), [packTypes, setPackTypes] = useState<any[]>([]), [packType, setPackType] = useState('standard'), [pack, setPack] = useState<Pack | null>(null), [openings, setOpenings] = useState<any[]>([]), [calibration, setCalibration] = useState({ finish: 'normal', rarity: 'legendary', offset: 0 }), [newType, setNewType] = useState({ id: '', name: '' }), [pipelines, setPipelines] = useState<any[]>([])
   const loadEndpoints = useCallback(async () => { try { const data = await safeFetch('/api/llm/endpoints'); setEndpoints(data.endpoints || []) } catch { setEndpoints([]) } }, [])
   const loadPacks = useCallback(async () => { try { const [typeData, statData, pipelineData] = await Promise.all([safeFetch('/api/packs/types'), safeFetch(`/api/packs/stats?pack_type_id=${encodeURIComponent(packType)}`), safeFetch('/api/vision/pipelines')]); setPackTypes(typeData.types || []); setPack(statData.packs?.[0] || null); setOpenings(statData.openings || []); setPipelines(pipelineData.pipelines || []) } catch { setPack(null) } }, [packType])
@@ -455,10 +501,10 @@ function Dashboard() {
   const updateWeight = (key: keyof typeof weights, value: number) => setWeights(old => ({ ...old, [key]: value }))
   const learn = async () => { try { await post(`/api/strategy/weights/${encodeURIComponent(strategy)}/tune`, { weights, source: 'dashboard_manual' }); const result = await post(`/api/strategy/weights/${encodeURIComponent(strategy)}/learn`, { base: weights }); setWeights(result.weights); setStatus(`策略已学习并保存（版本 ${result.version}）`) } catch { setStatus('策略学习需要本机策略 REST 端点') } }
   const buildDeck = async () => { try { const result = await post('/api/deck/build', { hero_id: 7, strategy, mode: 'standard', collection: [] }); setDeck(result); setStatus('卡组已由本机卡牌库构筑') } catch { setStatus('自动构筑需要已初始化的本地卡牌库') } }
-  const startLlama = async () => { try { const result = await post('/api/llm/llama/start', {}); setLlama(result); setStatus('本地 llama-server 已启动') } catch { setStatus('本地 llama-server 启动失败') } }
+  const startLlama = async () => { if (trackerMode.pure) return; try { const result = await post('/api/llm/llama/start', {}); setLlama(result); setStatus('本地 llama-server 已启动') } catch { setStatus('本地 llama-server 启动失败') } }
   const stopLlama = async () => { try { const result = await post('/api/llm/llama/stop', {}); setLlama(result); setStatus('本地 llama-server 已停止') } catch { setStatus('本地 llama-server 停止失败') } }
   const saveEndpoint = async () => { try { await post('/api/llm/endpoints', { ...endpoint, api_key: endpoint.api_key || undefined }); setStatus('LLM 端点配置已提交本机服务'); await loadEndpoints() } catch { setStatus('端点配置仅保留在界面') } }
-  const testEndpoint = async (name: string) => { try { const result = await post('/api/llm/endpoints/test', { name }); setStatus(`连通测试成功：${result.analysis}`) } catch { setStatus('端点连通测试失败') } }
+  const testEndpoint = async (name: string) => { if (trackerMode.pure) return; try { await post('/api/llm/endpoints/test', { name }); setStatus('连通测试成功') } catch { setStatus('端点连通测试失败') } }
   const bindCloud = async (name: string) => { try { await post('/api/llm/bindings', { cloud_endpoint: name }); setStatus(`已绑定云端主端点：${name}`) } catch { setStatus('绑定云端端点失败') } }
   const removeEndpoint = async (name: string) => { try { await safeFetch(`/api/llm/endpoints/${encodeURIComponent(name)}`, { method: 'DELETE' }); await loadEndpoints() } catch { setStatus('删除端点失败') } }
   const addNote = async (event: React.FormEvent) => { event.preventDefault(); try { await post('/api/knowledge/overrides', { title: note.title, text: note.body, status: 'active' }); setNote({ title: '', body: '' }); void load() } catch { setStatus('速记仅在本机服务在线时保存') } }
@@ -466,7 +512,15 @@ function Dashboard() {
   const calibrate = async () => { try { await post('/api/packs/calibrate', { pack_type_id: packType, ...calibration, offset: Number(calibration.offset) }); await loadPacks() } catch { setStatus('历史垫包校准失败') } }
   const reloadPipelines = async () => { try { await post('/api/vision/reload', {}); await loadPacks(); setStatus('只读视觉 Pipeline 已热重载') } catch { setStatus('Pipeline 热重载失败') } }
   const probabilities = pack?.golden_pack_policy === 'all_golden' ? pack?.probabilities?.golden : pack?.probabilities?.normal
-  return <main className="dashboard"><StartupDiagnostics api={API}><div className="brand"><Sparkles size={20} /><span>HS//COPILOT <em>CONTROL CENTER</em></span></div></StartupDiagnostics>{status && <div className="statusline">{status}</div>}<section className="hero"><div><span className="eyebrow">OFFLINE-FIRST DECISION SYSTEM</span><h1>掌控每一个回合。</h1><p>真实 REST 与 WebSocket 数据；服务不可用时清晰降级。</p></div><button className="primary-btn" onClick={() => window.hsCopilot?.toggleOverlay()}><Swords size={16} /> 打开 / 隐藏悬浮窗</button></section><div className="dashboard-grid"><CoachPanel /><article><div className="card-title"><Library /> 自动构筑</div><div className="form-row"><select value={strategy} onChange={event => setStrategy(event.target.value)}><option>快攻</option><option>节奏</option><option>控场</option><option>贪婪</option></select><button className="ghost-btn" onClick={() => void buildDeck()}>自动构筑</button></div>{deck && <button className="copy-btn" onClick={() => void navigator.clipboard.writeText(deck.deckstring)}><Copy size={14} />复制 Deckstring</button>}</article><article><div className="card-title"><Activity /> 真实对局 <Badge tone="green">{matches.length} 场</Badge></div>{matches.slice(0, 4).map((match, index) => <div className="list-row" key={match.match_id || index}><strong>{match.opponent_class || '对手未知'}</strong><span>{match.result || '未记录'}</span><small>{match.notes || match.match_id}</small></div>)}</article><article><div className="card-title"><AlertTriangle /> Bug 审核</div>{bugs.slice(0, 4).map((bug, index) => <div className="list-row" key={bug.id || index}><strong>{bug.title || bug.text}</strong><button onClick={() => void post(`/api/knowledge/overrides/${bug.id}/resolve`, {}).then(load)}>核销</button></div>)}</article><article><div className="card-title"><Gauge /> 策略权重</div>{(['face_damage', 'board', 'resource', 'safety'] as const).map(key => <label className="weight-row" key={key}><span>{key}</span><input type="range" min="0" max="2" step="0.1" value={weights[key]} onChange={event => updateWeight(key, Number(event.target.value))} /><strong>{weights[key].toFixed(1)}</strong></label>)}<button className="ghost-btn" onClick={() => void learn()}>从对局学习</button><button className="ghost-btn" onClick={() => void post(`/api/strategy/weights/${encodeURIComponent(strategy)}/restore/${(weights as any).version || 1}`, {})}>恢复历史版本</button></article><article><div className="card-title"><Search /> 知识库与速记</div><CardImport api={API} /><div className="searchbox"><Search size={15} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索卡牌名称、效果…" /></div>{cards.slice(0, 3).map(card => <div className="list-row" key={card.card_id}><strong>{card.name}</strong><small>{card.text}</small></div>)}<form className="note-form" onSubmit={addNote}><input value={note.title} onChange={event => setNote({ ...note, title: event.target.value })} placeholder="速记标题" required /><textarea value={note.body} onChange={event => setNote({ ...note, body: event.target.value })} placeholder="机制或复盘结论" required /><button className="ghost-btn">保存速记</button></form></article><article><div className="card-title"><BrainCircuit /> LLM 端点 <Badge tone={llama.running ? 'green' : 'gold'}>{llama.running ? '运行中' : '未启动'}</Badge><button className="ghost-btn" onClick={() => void startLlama()} disabled={llama.running}>启动本地 llama</button><button className="ghost-btn" onClick={() => void stopLlama()} disabled={!llama.running}>停止</button></div><div className="segmented"><button className={endpoint.location === 'local' ? 'selected' : ''} onClick={() => setEndpoint({ ...endpoint, location: 'local' })}>本地</button><button className={endpoint.location === 'cloud' ? 'selected' : ''} onClick={() => setEndpoint({ ...endpoint, location: 'cloud' })}>云端</button></div><label className="check-row"><input type="checkbox" checked={endpoint.supports_thinking} onChange={event => setEndpoint({ ...endpoint, supports_thinking: event.target.checked })} />允许 thinking</label><input className="field" value={endpoint.name} onChange={event => setEndpoint({ ...endpoint, name: event.target.value })} placeholder="端点名称" /><input className="field" value={endpoint.model} onChange={event => setEndpoint({ ...endpoint, model: event.target.value })} placeholder="模型名称" /><input className="field" type="password" value={endpoint.api_key} onChange={event => setEndpoint({ ...endpoint, api_key: event.target.value })} placeholder="API Key（留空不覆盖）" /><input className="field" value={endpoint.api_key_env} onChange={event => setEndpoint({ ...endpoint, api_key_env: event.target.value })} placeholder="API Key 环境变量名（可选）" /><input className="field" value={endpoint.base_url} onChange={event => setEndpoint({ ...endpoint, base_url: event.target.value })} placeholder="OpenAI-Compatible Base URL" /><button className="ghost-btn" onClick={() => void saveEndpoint()}>保存端点</button>{endpoints.map(item => <div className="list-row" key={item.name}><strong>{item.name}</strong><small>{item.model} · API Key {item.has_api_key ? '已设置' : '未设置'}</small><button onClick={() => void bindCloud(item.name)}>设为云端主端点</button><button onClick={() => void testEndpoint(item.name)}>测试连通</button><button onClick={() => void removeEndpoint(item.name)}><Trash2 size={12} /></button></div>)}</article><article className="pack-dashboard"><div className="card-title"><PackageOpen /> 开包统计与保底</div><div className="form-row"><select value={packType} onChange={event => setPackType(event.target.value)}>{packTypes.map(type => <option value={type.id} key={type.id}>{type.name}</option>)}</select><button onClick={() => void loadPacks()}><RefreshCw size={13} /></button></div><PityLine title="史诗" value={probabilities?.epic} /><PityLine title="传说" value={probabilities?.legendary} /><p className="muted">实测粉尘：{pack?.observed?.dust ?? 0} · 传说欧非差：{pack?.luck?.legendary_delta ?? 0}</p><div className="form-row"><input value={newType.id} onChange={event => setNewType({ ...newType, id: event.target.value })} placeholder="新卡包 ID" /><input value={newType.name} onChange={event => setNewType({ ...newType, name: event.target.value })} placeholder="名称" /><button onClick={() => void addPackType()}><Plus size={13} /></button></div><div className="form-row"><select value={calibration.finish} onChange={event => setCalibration({ ...calibration, finish: event.target.value })}><option value="normal">普通</option><option value="golden">金色</option></select><select value={calibration.rarity} onChange={event => setCalibration({ ...calibration, rarity: event.target.value })}><option value="epic">史诗</option><option value="legendary">传说</option></select><input type="number" value={calibration.offset} onChange={event => setCalibration({ ...calibration, offset: Number(event.target.value) })} /><button onClick={() => void calibrate()}>校准</button></div>{openings.map(opening => <div className="list-row" key={opening.id}><small>{opening.opened_at}</small><span>{opening.pulls.map((pull: any) => pull.rarity).join(' / ')}</span><button onClick={() => void safeFetch(`/api/packs/open/${opening.id}`, { method: 'DELETE' }).then(() => void loadPacks())}><Trash2 size={12} /></button></div>)}</article><article><div className="card-title"><Radio /> 只读视觉 Pipeline</div><p className="muted">{pipelines.map(pipeline => pipeline.name).join('、') || '未加载'}</p><button className="ghost-btn" onClick={() => void reloadPipelines()}><RefreshCw size={13} />热重载资源</button><small className="muted">不含点击、按键或输入自动化。</small></article></div><footer className="dash-footer"><ShieldCheck size={14} /> 只读日志、局部图片与离线统计；未操作真实客户端。</footer></main>
+  return <main className="dashboard"><StartupDiagnostics api={API}><div className="brand"><Sparkles size={20} /><span>HS//COPILOT <em>CONTROL CENTER</em></span></div></StartupDiagnostics>
+    <label className="tracker-switch">
+      <input type="checkbox" checked={trackerMode.pure} disabled={!trackerMode.known || trackerMode.busy}
+        onChange={e => void trackerMode.setEnabled(e.target.checked)} />
+      纯记牌模式
+      <small>{trackerMode.busy ? '切换中' : trackerMode.error ? '服务不可用，已暂停战术功能' :
+        !trackerMode.known ? '正在确认服务状态' : trackerMode.pure ? '两扇窗口的分析与复盘均已停用' : '仅本次服务有效'}</small>
+    </label>
+    {status && <div className="statusline">{status}</div>}<section className="hero"><div><span className="eyebrow">OFFLINE-FIRST DECISION SYSTEM</span><h1>掌控每一个回合。</h1><p>真实 REST 与 WebSocket 数据；服务不可用时清晰降级。</p></div><button className="primary-btn" onClick={() => window.hsCopilot?.toggleOverlay()}><Swords size={16} /> 打开 / 隐藏悬浮窗</button></section><div className="dashboard-grid">{!trackerMode.pure && <CoachPanel />}<article><div className="card-title"><Library /> 自动构筑</div><div className="form-row"><select value={strategy} onChange={event => setStrategy(event.target.value)}><option>快攻</option><option>节奏</option><option>控场</option><option>贪婪</option></select><button className="ghost-btn" onClick={() => void buildDeck()}>自动构筑</button></div>{deck && <button className="copy-btn" onClick={() => void navigator.clipboard.writeText(deck.deckstring)}><Copy size={14} />复制 Deckstring</button>}</article><article><div className="card-title"><Activity /> 真实对局 <Badge tone="green">{matches.length} 场</Badge></div>{matches.slice(0, 4).map((match, index) => <div className="list-row" key={match.match_id || index}><strong>{match.opponent_class || '对手未知'}</strong><span>{match.result || '未记录'}</span><small>{trackerMode.pure ? null : match.notes || match.match_id}</small></div>)}</article><article><div className="card-title"><AlertTriangle /> Bug 审核</div>{bugs.slice(0, 4).map((bug, index) => <div className="list-row" key={bug.id || index}><strong>{bug.title || bug.text}</strong><button onClick={() => void post(`/api/knowledge/overrides/${bug.id}/resolve`, {}).then(load)}>核销</button></div>)}</article><article><div className="card-title"><Gauge /> 策略权重</div>{(['face_damage', 'board', 'resource', 'safety'] as const).map(key => <label className="weight-row" key={key}><span>{key}</span><input type="range" min="0" max="2" step="0.1" value={weights[key]} onChange={event => updateWeight(key, Number(event.target.value))} /><strong>{weights[key].toFixed(1)}</strong></label>)}<button className="ghost-btn" onClick={() => void learn()}>从对局学习</button><button className="ghost-btn" onClick={() => void post(`/api/strategy/weights/${encodeURIComponent(strategy)}/restore/${(weights as any).version || 1}`, {})}>恢复历史版本</button></article><article><div className="card-title"><Search /> 知识库与速记</div><CardImport api={API} /><div className="searchbox"><Search size={15} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索卡牌名称、效果…" /></div>{cards.slice(0, 3).map(card => <div className="list-row" key={card.card_id}><strong>{card.name}</strong><small>{card.text}</small></div>)}<form className="note-form" onSubmit={addNote}><input value={note.title} onChange={event => setNote({ ...note, title: event.target.value })} placeholder="速记标题" required /><textarea value={note.body} onChange={event => setNote({ ...note, body: event.target.value })} placeholder="机制或复盘结论" required /><button className="ghost-btn">保存速记</button></form></article><article><div className="card-title"><BrainCircuit /> LLM 端点 <Badge tone={llama.running ? 'green' : 'gold'}>{llama.running ? '运行中' : '未启动'}</Badge><button className="ghost-btn" onClick={() => void startLlama()} disabled={trackerMode.pure || llama.running}>启动本地 llama</button><button className="ghost-btn" onClick={() => void stopLlama()} disabled={!llama.running}>停止</button></div><div className="segmented"><button className={endpoint.location === 'local' ? 'selected' : ''} onClick={() => setEndpoint({ ...endpoint, location: 'local' })}>本地</button><button className={endpoint.location === 'cloud' ? 'selected' : ''} onClick={() => setEndpoint({ ...endpoint, location: 'cloud' })}>云端</button></div><label className="check-row"><input type="checkbox" checked={endpoint.supports_thinking} onChange={event => setEndpoint({ ...endpoint, supports_thinking: event.target.checked })} />允许 thinking</label><input className="field" value={endpoint.name} onChange={event => setEndpoint({ ...endpoint, name: event.target.value })} placeholder="端点名称" /><input className="field" value={endpoint.model} onChange={event => setEndpoint({ ...endpoint, model: event.target.value })} placeholder="模型名称" /><input className="field" type="password" value={endpoint.api_key} onChange={event => setEndpoint({ ...endpoint, api_key: event.target.value })} placeholder="API Key（留空不覆盖）" /><input className="field" value={endpoint.api_key_env} onChange={event => setEndpoint({ ...endpoint, api_key_env: event.target.value })} placeholder="API Key 环境变量名（可选）" /><input className="field" value={endpoint.base_url} onChange={event => setEndpoint({ ...endpoint, base_url: event.target.value })} placeholder="OpenAI-Compatible Base URL" /><button className="ghost-btn" onClick={() => void saveEndpoint()}>保存端点</button>{endpoints.map(item => <div className="list-row" key={item.name}><strong>{item.name}</strong><small>{item.model} · API Key {item.has_api_key ? '已设置' : '未设置'}</small><button onClick={() => void bindCloud(item.name)}>设为云端主端点</button><button disabled={trackerMode.pure} onClick={() => void testEndpoint(item.name)}>测试连通</button><button onClick={() => void removeEndpoint(item.name)}><Trash2 size={12} /></button></div>)}</article><article className="pack-dashboard"><div className="card-title"><PackageOpen /> 开包统计与保底</div><div className="form-row"><select value={packType} onChange={event => setPackType(event.target.value)}>{packTypes.map(type => <option value={type.id} key={type.id}>{type.name}</option>)}</select><button onClick={() => void loadPacks()}><RefreshCw size={13} /></button></div><PityLine title="史诗" value={probabilities?.epic} /><PityLine title="传说" value={probabilities?.legendary} /><p className="muted">实测粉尘：{pack?.observed?.dust ?? 0} · 传说欧非差：{pack?.luck?.legendary_delta ?? 0}</p><div className="form-row"><input value={newType.id} onChange={event => setNewType({ ...newType, id: event.target.value })} placeholder="新卡包 ID" /><input value={newType.name} onChange={event => setNewType({ ...newType, name: event.target.value })} placeholder="名称" /><button onClick={() => void addPackType()}><Plus size={13} /></button></div><div className="form-row"><select value={calibration.finish} onChange={event => setCalibration({ ...calibration, finish: event.target.value })}><option value="normal">普通</option><option value="golden">金色</option></select><select value={calibration.rarity} onChange={event => setCalibration({ ...calibration, rarity: event.target.value })}><option value="epic">史诗</option><option value="legendary">传说</option></select><input type="number" value={calibration.offset} onChange={event => setCalibration({ ...calibration, offset: Number(event.target.value) })} /><button onClick={() => void calibrate()}>校准</button></div>{openings.map(opening => <div className="list-row" key={opening.id}><small>{opening.opened_at}</small><span>{opening.pulls.map((pull: any) => pull.rarity).join(' / ')}</span><button onClick={() => void safeFetch(`/api/packs/open/${opening.id}`, { method: 'DELETE' }).then(() => void loadPacks())}><Trash2 size={12} /></button></div>)}</article><article><div className="card-title"><Radio /> 只读视觉 Pipeline</div><p className="muted">{pipelines.map(pipeline => pipeline.name).join('、') || '未加载'}</p><button className="ghost-btn" onClick={() => void reloadPipelines()}><RefreshCw size={13} />热重载资源</button><small className="muted">不含点击、按键或输入自动化。</small></article></div><footer className="dash-footer"><ShieldCheck size={14} /> 只读日志、局部图片与离线统计；未操作真实客户端。</footer></main>
 }
 function App() {
   const [route, setRoute] = useState(() => location.hash)
