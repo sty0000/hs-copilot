@@ -22,6 +22,7 @@ export type PublicTracker = {
   fatigue?: [number, number]
   faces?: Record<string, { name: string; cost: number | null }>
   remaining_deck?: { cards: Odds[]; exact: boolean; draws: number; depleted?: string[] }
+  draw_odds?: Record<string, Record<string, number>>
   draw_epoch?: number | null
   recent_draws?: DrawEvent[]
   held_cards?: { turns: number; source: keyof typeof sources }[]
@@ -31,17 +32,25 @@ export type PublicTracker = {
 }
 
 const probability = (value: number | null): value is number => value != null && Number.isFinite(value) && value >= 0 && value <= 1
-const odds = (value: number | null) => probability(value) ? (value * 100).toFixed(1) + '%' : '—'
+function odds(value: number | null) {
+  if (!probability(value)) return '—'
+  const rounded = (value * 100).toFixed(1)
+  if (value < 1 && rounded === '100.0') return '>99.9%'
+  if (value > 0 && rounded === '0.0') return '<0.1%'
+  return rounded + '%'
+}
 const pair = (values?: number[]) => values?.join(' / ') ?? '—'
 const clock = (sec: number) => [Math.floor(sec / 60), sec % 60].map(n => String(n).padStart(2, '0')).join(':')
 
-function useDeckSetting(key: string, options: string[]) {
+const horizons = Array.from({ length: 9 }, (_, i) => String(i + 2))
+
+function useDeckSetting(key: string, options: string[], fallback = options[0]) {
   const [value, setValue] = useState(() => {
     try {
       const saved = localStorage.getItem(key)
       if (saved && options.includes(saved)) return saved
     } catch { /* Use the default when storage is blocked. */ }
-    return options[0]
+    return fallback
   })
   const [temporary, setTemporary] = useState(false)
   function choose(next: string) {
@@ -69,6 +78,23 @@ function groupedOdds(rows: Odds[]) {
   return [...groups.values()].sort((a, b) => a.remaining - b.remaining)
 }
 
+// Use the table only as a whole. An older or incomplete snapshot can still
+// display its labelled default, never a default value under the user's N.
+function supportsHorizons(groups: Odds[], table: PublicTracker['draw_odds'], base?: number) {
+  if (!table || !groups.length || !horizons.includes(String(base))) return false
+  return groups.every(group => {
+    const series = table[group.remaining]
+    if (!series || series[String(base)] !== group.within_draws) return false
+    let previous = group.next_draw!
+    for (const n of horizons) {
+      const value = series[n]
+      if (!probability(value) || value < previous) return false
+      previous = value
+    }
+    return true
+  })
+}
+
 export function TurnStrip({ tracker, turn, live }: { tracker: PublicTracker; turn: number; live: boolean }) {
   const { elapsed_seconds, board_attack, fatigue } = tracker
   return <div className="turn-strip">
@@ -84,6 +110,8 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
 }) {
   const [layout, chooseLayout, temporary] = useDeckSetting('hs-copilot.deck-layout.v1', ['auto', 'compact', 'table'])
   const [include, chooseDepleted, unsaved] = useDeckSetting('hs-copilot.depleted.v1', ['hide', 'show'])
+  const [horizon, chooseHorizon, sessionOnly] = useDeckSetting('hs-copilot.draws.v1', horizons, '3')
+  const [explain, setExplain] = useState(false)
   const { held_cards = [], secret_slots = [] } = tracker
   const manual = tracker.manual_reference
   const estimate = manual && live && reference?.active && reference.eligible &&
@@ -117,6 +145,10 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   const groups = live && deck?.exact === true && Number.isSafeInteger(deck.draws) && deck.draws >= 1
     ? groupedOdds(cards) : []
   const visibleOdds = groups.length > 0
+  const selectable = supportsHorizons(groups, tracker.draw_odds, deck?.draws)
+  const count = selectable ? horizon : deck?.draws
+  const within = (row: Odds) => selectable && row.remaining > 0
+    ? tracker.draw_odds![row.remaining][horizon] : row.within_draws
   const referenceNotice = !live ? '等待日志恢复同步' : reference?.reason ||
     (referenceFailed ? '手选牌表读取失败，正在重试' : estimate ? '牌库已空' : '正在核对手选牌表')
   const ordered = tracker.hand_order_known === true && tracker.zone_counts?.opponent_hand === held_cards.length
@@ -133,13 +165,23 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
       </label>}
     </div>}
     <details open className="deck-list" onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
-      <summary>剩余牌表{cards.length > 0 && ` · ${cards.length} 种`} <small>{manual ? '本局手选 · 仅估算'
-        : !live ? '上次快照' : visibleOdds ? '均匀抽牌概率' : deck?.exact && !cards.length ? '牌库已空' : '牌表待核实'}</small></summary>
-      <select className="deck-layout" aria-label="余牌布局" value={layout}
-        onChange={e => chooseLayout(e.target.value)}>
-        <option value="auto">自动</option><option value="compact">双栏</option><option value="table">明细</option>
-      </select>
-      {(temporary || unsaved) && <p role="status">牌表设置仅本次生效。</p>}
+      <summary>剩余牌表{cards.length > 0 && ` · ${cards.length} 种`} {!visibleOdds && <small>{manual ? '本局手选 · 仅估算'
+        : !live ? '上次快照' : deck?.exact && !cards.length ? '牌库已空' : '牌表待核实'}</small>}</summary>
+      <div className="deck-controls">
+        {visibleOdds && <button type="button" className="odds-help" aria-expanded={explain}
+          aria-label="抽牌概率说明" onClick={() => setExplain(!explain)}>均匀抽取 ?</button>}
+        {selectable && <select aria-label="未来抽牌次数" value={horizon} onChange={e => chooseHorizon(e.target.value)}>
+          {horizons.map(n => <option key={n} value={n}>{n} 抽内</option>)}
+        </select>}
+        <select className="deck-layout" aria-label="余牌布局" value={layout}
+          onChange={e => chooseLayout(e.target.value)}>
+          <option value="auto">自动</option><option value="compact">双栏</option><option value="table">明细</option>
+        </select>
+      </div>
+      {visibleOdds && explain && <p>从剩余 {cards.reduce((n, row) => n + row.remaining, 0)} 张中均匀抽取且不放回。
+        下抽和未来 {count} 抽内分别表示下一张命中、从下一张起至少抽到一张该牌的概率。
+        抽空为止，不计检索、置顶或洗入等效果。</p>}
+      {(temporary || unsaved || sessionOnly) && <p role="status">牌表设置仅本次生效。</p>}
       {rows.length > 0 && compact ? <>
         <ol className="deck-grid" aria-label="按费用从低到高，先左栏后右栏" tabIndex={0}
           style={{ gridTemplateRows: `repeat(${Math.ceil(rows.length / 2)}, var(--row-height))` }}>
@@ -150,17 +192,17 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
           </li>)}
         </ol>
         {visibleOdds && <div className="copy-odds" title="按每种牌的剩余张数，显示均匀不放回抽取时至少抽中一张的概率">
-          下抽 / {deck?.draws} 抽内
+          下抽 / {count} 抽内
           {groups.map(row => <span key={row.remaining}>
-            <b>余 {row.remaining}</b> {odds(row.next_draw)} / {odds(row.within_draws)}
+            <b>余 {row.remaining}</b> {odds(row.next_draw)} / {odds(within(row))}
           </span>)}
         </div>}
       </> : rows.length > 0 ? <div className="deck-scroll">
-        <table><thead><tr><th>费用</th><th>卡牌</th><th>余</th>{!manual && <><th>下抽</th><th>{deck?.draws} 抽内</th></>}</tr></thead>
+        <table><thead><tr><th>费用</th><th>卡牌</th><th>余</th>{!manual && <><th>下抽</th><th>{count} 抽内</th></>}</tr></thead>
           <tbody>{rows.map(row => <tr key={row.card_id} {...rowStyle(row)}>
             <td>{faces[row.card_id]?.cost ?? '—'}</td><td>{inspector.label(row.card_id, name(row.card_id))}</td>
             <td>×{row.remaining}</td>{!manual && <><td>{visibleOdds ? odds(row.next_draw) : '—'}</td>
-            <td>{visibleOdds ? odds(row.within_draws) : '—'}</td></>}
+            <td>{visibleOdds ? odds(within(row)) : '—'}</td></>}
           </tr>)}</tbody>
         </table>
       </div> : <p>{manual ? referenceNotice : deck?.exact ? '牌库已空' : '等待可识别的己方牌表'}</p>}

@@ -23,6 +23,66 @@ const render = (tracker, props) => renderToStaticMarkup(createElement(TrackerPan
 const grid = 'class="deck-grid"'
 afterEach(() => vi.unstubAllGlobals())
 
+function adjustable() {
+  const tracker = fixture()
+  const series = f => Object.fromEntries(Array.from({ length: 9 }, (_, i) => [i + 2, f(i + 2)]))
+  tracker.draw_odds = { 1: series(n => n / 22), 2: series(n => 1 - (22 - n) * (21 - n) / (22 * 21)) }
+  return tracker
+}
+
+it.each(['compact', 'table'])('keeps a one-in-3003 miss distinct from certainty in %s mode', layout => {
+  const settings = { 'hs-copilot.deck-layout.v1': layout, 'hs-copilot.draws.v1': '10' }
+  vi.stubGlobal('localStorage', { getItem: k => settings[k] })
+  const tracker = fixture(3)
+  tracker.remaining_deck.deck_size = tracker.zone_counts.own_deck = 15
+  tracker.draw_odds = {}
+  tracker.remaining_deck.cards.forEach((card, i) => {
+    const remaining = i + 4
+    let miss = 1
+    const series = tracker.draw_odds[remaining] = {}
+    for (let n = 1; n <= 10; n++) {
+      miss *= (16 - n - remaining) / (16 - n)
+      if (n > 1) series[n] = 1 - miss
+    }
+    Object.assign(card, { remaining, next_draw: remaining / 15, within_draws: series[3] })
+  })
+  const page = render(tracker)
+  expect(page.match(/&gt;99\.9%/g)).toHaveLength(1)
+  expect(page.match(/100\.0%/g)).toHaveLength(1)
+})
+
+it.each(['compact', 'table'])('applies the same saved draw horizon to the %s probabilities', layout => {
+  const tracker = adjustable()
+  const settings = { 'hs-copilot.deck-layout.v1': layout, 'hs-copilot.draws.v1': '10' }
+  vi.stubGlobal('localStorage', { getItem: k => settings[k] })
+  const page = render(tracker)
+  expect(page).toContain('未来抽牌次数')
+  expect(page).toContain('抽牌概率说明')
+  expect(page).toContain('10 抽内')
+  for (const percent of ['4.5%', '9.1%', '45.5%', '71.4%']) expect(page).toContain(percent)
+  expect(page).not.toContain('13.6%')
+  expect(render(tracker, { live: false })).not.toMatch(/未来抽牌次数|抽牌概率说明|%/)
+  expect(render({ ...tracker, manual_reference: true })).not.toMatch(/未来抽牌次数|抽牌概率说明|%/)
+  tracker.remaining_deck.exact = false
+  expect(render(tracker)).not.toMatch(/未来抽牌次数|抽牌概率说明|%/)
+})
+
+it('never labels a default probability with a missing or inconsistent user horizon', () => {
+  const tracker = adjustable()
+  vi.stubGlobal('localStorage', { getItem: () => 'malformed' })
+  expect(render(tracker)).toContain('下抽 / 3 抽内')
+  vi.stubGlobal('localStorage', { getItem: k => k === 'hs-copilot.draws.v1' ? '5' : null })
+  expect(render(tracker)).toContain('下抽 / 5 抽内')
+  for (const broken of [undefined, {}, { 1: tracker.draw_odds[1] },
+    ...[NaN, 1.01, 0.1, 0.6].map(x => ({ ...tracker.draw_odds, 2: { ...tracker.draw_odds[2], 3: x } })),
+    { ...tracker.draw_odds, 1: { ...tracker.draw_odds[1], 5: 0.02 } }]) {
+    const page = render({ ...tracker, draw_odds: broken })
+    expect(page).not.toMatch(/未来抽牌次数|下抽 \/ 5 抽内/)
+    expect(page).toContain('下抽 / 3 抽内')
+    expect(page).toContain('13.6%')
+  }
+})
+
 it.each(['table', 'compact'])('shows exhausted originals separately from %s odds and highlights drawn copies', layout => {
   const tracker = fixture()
   tracker.remaining_deck.depleted = ['GONE']

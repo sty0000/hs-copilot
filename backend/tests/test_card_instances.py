@@ -54,6 +54,7 @@ def test_depleted_only_for_verified_starting_cards_and_never_a_probability_row()
         adapter.apply(f"DRAW entity_id={eid} card_id={cid}")
     adapter.apply("GENERATE entity_id=6 card_id=EXTRA")
     adapter.apply("SHUFFLE_INTO_DECK entity_id=6 card_id=EXTRA")
+    assert state_snapshot(adapter, modes)["live_tracker"]["draw_odds"] == {"1": {str(n): 1.0 for n in range(2, 11)}}
     assert remaining_deck(adapter, modes)["cards"] == [
         {"card_id": "EXTRA", "remaining": 1, "next_draw": 1.0, "within_draws": 1.0}
     ]
@@ -61,6 +62,7 @@ def test_depleted_only_for_verified_starting_cards_and_never_a_probability_row()
     deck = remaining_deck(adapter, modes)
     assert deck["exact"] and deck["depleted"] == list("ABCD")
     assert not deck["cards"] and deck["deck_size"] == 0
+    assert state_snapshot(adapter, modes)["live_tracker"]["draw_odds"] == {}
     for key, value in (("log_health", "stale"), ("deck_unavailable", True), ("parse_error", True)):
         before = getattr(adapter, key)
         setattr(adapter, key, value)
@@ -152,6 +154,10 @@ def test_deck_endpoint_uses_only_the_hypergeometric_distribution():
     add_phase3a_routes(app, get_store=lambda: None, adapter=adapter, mode_adapter=modes, router=LLMRouter())
     with TestClient(app) as client:
         result = client.get("/api/deck/remaining?draws=2").json()
+        assert "draw_odds" not in result
+        tracker = state_snapshot(adapter, modes)["live_tracker"]
+        assert client.get("/api/deck/remaining").json() == tracker["remaining_deck"]
+        assert tracker["draw_odds"]["2"]["2"] == result["cards"][0]["within_draws"]
         row = result["cards"][0]
         assert row["card_id"] == "A" and row["remaining"] == 2
         assert row["next_draw"] == pytest.approx(2 / 5)
@@ -163,12 +169,57 @@ def test_deck_endpoint_uses_only_the_hypergeometric_distribution():
         assert client.get("/api/deck/remaining?draws=7").json()["cards"][0]["within_draws"] == 1
 
 
+def test_snapshot_calculates_each_copy_count_and_horizon_once(monkeypatch):
+    from app import routes_phase3a
+
+    adapter, modes = setup_deck()
+    calls = []
+    probability = routes_phase3a.hand_probability
+
+    def count(copies, size, draws):
+        calls.append((copies, size, draws))
+        return probability(copies, size, draws)
+
+    monkeypatch.setattr(routes_phase3a, "hand_probability", count)
+    tracker = state_snapshot(adapter, modes)["live_tracker"]
+    assert sorted(calls) == [(copies, 5, n) for copies in (1, 2) for n in range(1, 11)]
+    assert set(tracker["draw_odds"]) == {"1", "2"}
+    for key, horizons in tracker["draw_odds"].items():
+        copies = int(key)
+        # Count all combinations containing at least one target copy.
+        assert set(horizons) == {str(n) for n in range(2, 11)}
+        for n in range(2, 11):
+            k = min(n, 5)
+            hits = sum(math.comb(copies, i) * math.comb(5 - copies, k - i) for i in range(1, min(k, copies) + 1))
+            assert horizons[str(n)] == pytest.approx(hits / math.comb(5, k))
+
+    adapter.apply("GENERATE entity_id=7 card_id=A")
+    adapter.apply("SHUFFLE_INTO_DECK entity_id=7 card_id=A")
+    updated = state_snapshot(adapter, modes)["live_tracker"]["draw_odds"]
+    assert set(updated) == {"1", "3"}
+    assert updated["3"]["2"] == pytest.approx(12 / 15)
+    assert updated["1"]["2"] == pytest.approx(2 / 6)
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("manual_reference", ((1, "A"),)), ("log_health", "stale"), ("log_valid_until", 0),
+    ("deck_unavailable", True), ("parse_error", True), ("waiting_first_options", True),
+])
+def test_snapshot_withdraws_draw_odds_when_evidence_is_lost(key, value):
+    adapter, modes = setup_deck()
+    adapter.tracker_only = True
+    assert state_snapshot(adapter, modes)["live_tracker"]["draw_odds"]
+    setattr(adapter, key, value)
+    assert state_snapshot(adapter, modes)["live_tracker"]["draw_odds"] == {}
+
+
 @pytest.mark.parametrize("event", ["DRAW", "DRAW card_id=UNKNOWN", "DRAW card_id=NOT_IN_DECK"])
 def test_inconsistent_deck_never_returns_precise_probabilities(event):
     adapter, modes = setup_deck()
     adapter.apply(event)
     report = remaining_deck(adapter, modes)
     assert not report["exact"]
+    assert state_snapshot(adapter, modes)["live_tracker"]["draw_odds"] == {}
     assert all(row["next_draw"] is None and row["within_draws"] is None for row in report["cards"])
 
 
