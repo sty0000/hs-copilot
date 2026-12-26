@@ -78,12 +78,14 @@ class DecksLogParser:
             data = None
         if isinstance(data, dict):
             deck_id = data.get("deckId", data.get("deck_id", data.get("selectedDeckId")))
+            cards = data.get("cards", data.get("cardIds"))
             if deck_id is not None:
-                if str(deck_id) != self.state.ranked_deck_id:
+                # A fresh selection can reuse the previous ID, including when
+                # the player queues the same deck twice in a row.
+                if str(deck_id) != self.state.ranked_deck_id or isinstance(cards, list):
                     self.state = DeckLogState(ranked_deck_id=str(deck_id), complete=False, listing_open=True)
             if data.get("name") or data.get("deckName"):
                 self.state.deck_name = str(data.get("name", data.get("deckName")))
-            cards = data.get("cards", data.get("cardIds"))
             if isinstance(cards, list):
                 ids = []
                 for item in cards:

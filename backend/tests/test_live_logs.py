@@ -513,6 +513,29 @@ async def test_deck_disappearance_reconnect_and_rewrite_clear_earlier_cards(powe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rotate", [False, True])
+async def test_reselected_json_deck_can_repeat_id_between_games(power, rotate):
+    decks = power.with_name("Decks.log")
+    first = b'{"deckId":"repeat","cards":[{"id":"C","count":30}]}\n'
+    decks.write_bytes(first)
+    power.write_bytes(b"GAME_START match_id=one\n")
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter())
+    await logs.poll()
+    with power.open("ab") as handle:
+        handle.write(b"GAME_OVER\n")
+    await logs.poll()
+    with decks.open("ab") as handle:
+        handle.write(first.replace(b'"C"', b'"D"'))
+    await logs.poll()
+    with power.open("wb" if rotate else "ab") as handle:
+        handle.write(b"GAME_START match_id=two\nDRAW entity_id=8 card_id=D\n")
+    await logs.poll()
+    report = state_snapshot(logs.adapter, logs.modes)["live_tracker"]["remaining_deck"]
+    assert report["exact"] and report["deck_size"] == 29
+    assert logs.adapter._loaded_ids == ("D",) * 30
+
+
+@pytest.mark.asyncio
 async def test_next_queue_survives_power_rotation_after_game_end(power):
     power.write_bytes(b"GAME_START match_id=a\n")
     decks = power.with_name("Decks.log")
