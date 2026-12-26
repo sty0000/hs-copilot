@@ -260,6 +260,29 @@ ipcMain.on('cancel-coach', (event, id) => {
   if (fromDashboard(event) && coachRequest && coachRequest.id === id) coachRequest.controller.abort()
 })
 
+ipcMain.handle('deck-reference', async (event, change) => {
+  const writing = change !== undefined
+  const allowed = () => fromDashboard(event) || (!writing && fromOverlay(event))
+  if (!allowed()) return null
+  if (writing && (!change || Object.keys(change).length !== 3 ||
+      typeof change.service_id !== 'string' || !/^[0-9a-f]{32}$/.test(change.service_id) ||
+      !Number.isSafeInteger(change.state_revision) || change.state_revision < 0 ||
+      (change.deckstring !== null && (typeof change.deckstring !== 'string' ||
+        change.deckstring.length > 1024 || !/^AA[A-Za-z0-9+/]+={0,2}$/.test(change.deckstring))))) return null
+  try {
+    const response = await fetch('http://127.0.0.1:8765/api/tracker/reference', {
+      redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(3000),
+      headers: { 'Content-Type': 'application/json', 'X-Local-Reference': 'local' },
+      ...(writing ? { method: 'POST', body: JSON.stringify(change) } : {}),
+    })
+    if (!response.ok && ![409, 422].includes(response.status)) return null
+    const result = await response.json()
+    return allowed() ? { ok: response.ok, result } : null
+  } catch {
+    return null
+  }
+})
+
 ipcMain.handle('local-history', async (event, enabled) => {
   if (!fromDashboard(event) || (enabled !== undefined && typeof enabled !== 'boolean')) {
     throw new Error('Invalid history request')

@@ -440,6 +440,10 @@ class StreamingStateAdapter:
         self._observed_state: GameState | None = None
         self._observed_extra: tuple = ()
         self._loaded_ids: tuple[str, ...] = ()
+        # An explicitly chosen list is a display aid for this game only.
+        # Never pass it to the log adapter, tactical engine or deck-size logic.
+        self.manual_reference: tuple[tuple[int, str], ...] = ()
+        self.reference_catalog_revision = 0
         self.active_analysis = None
         self.completed_steps: list[str] = []
         self.events: list[dict[str, Any]] = []
@@ -497,7 +501,16 @@ class StreamingStateAdapter:
         """Observe a batch atomically. Wall time and analysis output are not game changes."""
         if self.log_health == "live" and self.log_valid_until is not None and time.time() >= self.log_valid_until:
             self.log_health = "stale"
+        if self.state.game_over or not self.tracker_only:
+            self.manual_reference = ()
         extra = (
+            self.manual_reference, self.reference_catalog_revision,
+            # A late origin tag or an ambiguous transition can invalidate the
+            # selected list without changing the board or current slot count.
+            (self.instances.ambiguous, tuple(
+                (c.entity_id, c.original_id, c.origin, c.zone, c.controller, c.card_id)
+                for c in self.instances.cards.values() if c.original_owner == "me" or c.controller == "me"
+            )) if self.manual_reference else None,
             self.mode_epoch, self.parse_error, self.awaiting_player, self.action_player, self.log_health, self._loaded_ids,
             self.deck_unavailable, self.live_evidence.epoch,
             self._zone_snapshot_ready, self._has_starting_size, self.waiting_first_options,
@@ -595,6 +608,12 @@ class StreamingStateAdapter:
     @property
     def _own_snapshot(self) -> bool:
         return self._zone_snapshot_ready and self._my_player_id in self._opening_deck_owners
+
+    @property
+    def reference_ready(self) -> bool:
+        return (self.tracker_only and self._own_snapshot and not self.awaiting_player
+                and not self.waiting_first_options and not self.parse_error and not self.state.game_over
+                and self.log_health == "live" and not self.deck_unavailable)
 
     @property
     def _opponent_snapshot(self) -> bool:

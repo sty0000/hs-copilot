@@ -8,12 +8,15 @@ import { MatchHistory } from './MatchHistory'
 import { notifyTrackerMode, subscribeTrackerMode, trackerModeSnapshot, useTrackerMode } from './TrackerMode'
 import { StartupDiagnostics } from './StartupDiagnostics'
 import { DeckPreview } from './DeckPreview'
+import { useReference } from './MatchReference'
+import type { ReferenceChange } from './deckReference'
 import { canAnalyze, LogHealth, logState, turnPause, type LiveState } from './logHealth'
 import './styles.css'
 
 declare global { interface Window { hsCopilot?: {
   setAnalysisEnabled: (enabled: boolean) => void
   localHistory: (enabled?: boolean) => Promise<unknown>
+  deckReference: (change?: ReferenceChange) => Promise<unknown>
   coachLog: (id: number, data: ArrayBuffer, game: number, serviceId: string, modeEpoch: number) => Promise<unknown>
   cancelCoach: (id: number) => void
   importCards: (body: string) => Promise<{ ok: boolean; result: { imported?: number; detail?: string } }>
@@ -504,6 +507,7 @@ export function Overlay() {
   }, [ready])
   const pause = online && !pure && logState(state.log_status) === 'live' && turnPause(state)
   const tracker: OverlayTracker = state.live_tracker || {}
+  const { reference, failed } = useReference(live && state.tracker_only && tracker.manual_reference, state)
   const packVisible = packOpen || state.game_mode === 'pack_opening', probabilities = pack?.golden_pack_policy === 'all_golden' ? pack?.probabilities?.golden : pack?.probabilities?.normal
   const modeSelector = <div className="mode-select">
     <span className="eyebrow">分析模式</span>
@@ -530,7 +534,7 @@ export function Overlay() {
     {ready && overlayAnalysis}
     {ready && analysis !== fallback && <RouteRisk route={analysis.routes[0]} />}
     {!pure && modeSelector}
-    <TrackerPanel tracker={tracker} turn={state.turn} live={live} />
+    <TrackerPanel tracker={tracker} turn={state.turn} live={live} reference={reference} referenceFailed={failed} />
     {!pure && <section className="state-row"><div className="mana"><span className="eyebrow">法力</span><strong>{live ? publicCount(state.mana) : '—'}</strong></div><div><span className="eyebrow">翻盘估计分（0–1）</span><strong>{ready ? estimateScore(analysis.play_to_outs?.win_probability)?.toFixed(2) ?? '未知' : '—'}</strong></div></section>}
     {packVisible && <section className="pack-panel"><div className="card-title"><PackageOpen /> 开包保底 <select value={packType} onChange={event => setPackType(event.target.value)}><option value="standard">标准卡包</option><option value="golden">金色卡包</option></select><button onClick={() => void loadPack()}><RefreshCw size={13} /></button></div><PityLine title="下一包史诗" value={probabilities?.epic} /><PityLine title="下一包传说" value={probabilities?.legendary} /><input ref={fileInput} className="file-input" type="file" accept="image/png,image/jpeg,image/webp" onChange={event => void scanFile(event.target.files?.[0])} /><div className="button-row"><button onClick={() => fileInput.current?.click()}><Upload size={13} /> ROI 扫一包</button><button onClick={() => void recordPack([{ rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'rare' }])}>4白1蓝</button><button onClick={() => void recordPack([{ rarity: 'epic' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1紫4白</button><button onClick={() => void recordPack([{ rarity: 'legendary' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1橙4白</button></div>{scanCandidates.length > 0 && <div className="scan-results">{scanCandidates.map((candidate, index) => <label key={index}>槽位 {index + 1}：<select value={candidate.rarity} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, rarity: event.target.value } : item))}><option value="common">普通</option><option value="rare">稀有</option><option value="epic">史诗</option><option value="legendary">传说</option></select><label><input type="checkbox" checked={!!candidate.golden} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, golden: event.target.checked } : item))} /> 金色</label></label>)}<button onClick={() => void recordScan()}>确认并记包</button></div>}</section>}
     {!pure && <>

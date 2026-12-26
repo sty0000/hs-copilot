@@ -4,6 +4,7 @@ let nextListenerId = 0
 
 contextBridge.exposeInMainWorld('hsCopilot', {
   importCards: (body) => ipcRenderer.invoke('import-cards', body),
+  deckReference: (change) => ipcRenderer.invoke('deck-reference', change),
   localHistory: (enabled) => ipcRenderer.invoke('local-history', enabled),
   coachLog: (id, data, game, serviceId, modeEpoch) =>
     ipcRenderer.invoke('coach-log', id, data, game, serviceId, modeEpoch),

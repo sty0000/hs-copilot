@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { ReferencePicker } from './MatchReference'
 import { isDeckCode, LIBRARY_KEY, readVersions, removeVersion, saveVersion, type SavedDeck } from './deckVersions'
 import './deckPreview.css'
 
@@ -209,6 +210,7 @@ export function DeckPreview({ api }: { api: string }) {
       }
     }
   }
+  const referenceCode = deck && deck.mapped === deck.size ? selected?.code ?? singleDeckCode(text) : undefined
   return <details className="deck-preview">
     <summary>粘贴套牌码 <small>标准 / 狂野 · 30 或 40 张{versions.length > 0 && ` · 已存 ${versions.length} 版`}</small></summary>
     <div className="deck-preview-body">
@@ -249,6 +251,8 @@ export function DeckPreview({ api }: { api: string }) {
         {storageError && <p role="alert">{storageError}</p>}
         <p>仅在本机校验牌码结构，不判断当前环境合法性。预览不会更换本局牌表或影响抽牌概率。</p>
         {error && <p role="alert">{error}</p>}
+        {deck && deck.mapped !== deck.size && <p>主牌全部映射后才可手选。</p>}
+        <ReferencePicker key={referenceCode ?? 'auto'} code={referenceCode} />
       </div>
       {deck && <DeckList deck={deck} />}
     </div>
