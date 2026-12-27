@@ -17,6 +17,7 @@ from hslog.player import PlayerReference, coerce_to_entity_id
 from .graveyard import GraveyardHistory
 from .instances import CardInstance, CardInstances
 from .live_projection import LiveEvidence
+from .matchup import MatchupEvidence
 from .tracker import TrackerCounters
 from .powerlog import KEYWORDS as POWER_KEYWORDS, LOG_RECORD, PARSE_ERRORS, initial_tags
 
@@ -488,6 +489,7 @@ class StreamingStateAdapter:
         self._hslog_parser: LogParser | None = None
         self._awaiting_create = False
         self.live_evidence = LiveEvidence()
+        self.matchup = MatchupEvidence()
         self._spectating = False
         self.parse_error = False
         self.instances = CardInstances()
@@ -1035,6 +1037,7 @@ class StreamingStateAdapter:
                 self._hand_play.revealed = None
             self._update_tag(packet.entity, T.ZONE, packet.zone)
         elif isinstance(packet, packets.Choices) and packet.type == ChoiceType.MULLIGAN:
+            self.matchup.mulligan(self)
             # Both players' offers may appear, in either order. hslog populates
             # choices on subsequent lines. A repeated ID cannot identify a side.
             if not self._zone_snapshot_ready:
@@ -1150,6 +1153,8 @@ class StreamingStateAdapter:
 
     def _update_tag(self, eid: int, tag: T, value: int) -> None:
         tags = self._entity_tags.setdefault(eid, {})
+        if tag == T.FIRST_PLAYER and eid in self._player_entities:
+            self.matchup.first_player(eid, value)
         if tag == T.CARDTYPE:
             self._untyped_changes.discard(eid)
         if tag == T.SUPPRESS_MILL_ANIMATION and value:

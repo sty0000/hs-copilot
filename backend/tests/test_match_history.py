@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import main
+from app.game.matchup import OpeningMatchup
 from app.match_history import MatchHistory
 
 URL = "/api/tracker/history"
@@ -92,3 +93,101 @@ def test_default_off_known_denominator_unique_keys_and_storage_failure():
         assert len(history.summary()["recent"]) == 4
     finally:
         db.close()
+
+
+@pytest.fixture
+def db():
+    connection = sqlite3.connect(":memory:")
+    try:
+        yield connection
+    finally:
+        connection.close()
+
+
+def test_matchups_require_separate_consent_and_do_not_backfill_old_results(db):
+    db.executescript("""
+        CREATE TABLE tracker_settings(id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL);
+        CREATE TABLE tracker_results(game_key TEXT PRIMARY KEY, outcome TEXT NOT NULL);
+        INSERT INTO tracker_settings VALUES(1, 1);
+    """)
+    db.execute("INSERT INTO tracker_results VALUES(?, 'win')", ("a" * 64,))
+    h = MatchHistory(db)
+    opening = OpeningMatchup(own="MAGE", opponent="ROGUE", first=False)
+    h.record("b" * 64, "tie", opening)
+    assert h.summary()["matchups"] == {"enabled": False, "groups": [], "recent": []}
+    assert all(len(row) == 2 for row in db.execute("SELECT * FROM tracker_results"))
+    h.configure(True, matchups=True)
+    h = MatchHistory(db)
+    assert h.summary()["matchups"]["enabled"]
+    for key in ("a", "b", "c"):
+        h.record(key * 64, "loss", opening)
+    h.record("c" * 64, "win", OpeningMatchup(own="PRIEST", opponent=None, first=True))
+    assert h.summary()["recent"] == ["loss", "tie", "win"]
+    recent = [{"own": "MAGE", "opponent": "ROGUE", "first": False, "outcome": "loss"}]
+    assert h.summary()["matchups"]["recent"] == recent
+    h.configure(False)
+    h.record("d" * 64, "win", opening)
+    assert not h.summary()["matchups"]["enabled"]
+    with pytest.raises(ValueError):
+        h.configure(True, matchups=True)
+    assert not h.enabled()
+    h.configure(True)
+    with pytest.raises(ValueError):
+        h.configure(False, matchups=True)
+    h.record("e" * 64, "win", opening)
+    assert h.summary()["recent"] == ["win", "loss", "tie", "win"]
+    assert h.summary()["matchups"]["recent"] == recent
+
+
+def test_matchup_counts_use_all_saved_details_and_recent_only_the_last_ten(db):
+    h = MatchHistory(db)
+    h.configure(True)
+    h.configure(True, matchups=True)
+    for i, result in enumerate(("win", "loss", "tie", "unknown") * 3):
+        h.record(f"{i:064x}", result, OpeningMatchup(own="MAGE", opponent="ROGUE", first=True))
+    h.record("a" * 64, "win", OpeningMatchup(own="MAGE", opponent="ROGUE", first=False))
+    h.record("b" * 64, "loss", OpeningMatchup(own=None, opponent="DRUID", first=None))
+    h.record("c" * 64, "spectator", OpeningMatchup(own="MAGE", opponent="ROGUE", first=True))
+    h.record("d" * 64, "unknown")
+    h.configure(True, matchups=False)
+    h.record("e" * 64, "loss", OpeningMatchup(own="MAGE", opponent="ROGUE", first=True))
+    stats = h.summary()["matchups"]
+    assert not stats["enabled"]
+    assert stats["groups"] == [
+        dict(own=None, opponent="DRUID", first=None, win=0, loss=1, tie=0, unknown=0),
+        dict(own="MAGE", opponent="ROGUE", first=False, win=1, loss=0, tie=0, unknown=0),
+        dict(own="MAGE", opponent="ROGUE", first=True, win=3, loss=3, tie=3, unknown=3),
+    ]
+    assert [row["outcome"] for row in stats["recent"]] == ["loss", "win"] + ["unknown", "tie", "loss", "win"] * 2
+    assert stats["recent"][0] == {"own": None, "opponent": "DRUID", "first": None, "outcome": "loss"}
+    assert "a" * 64 not in str(stats)
+
+
+def test_bad_matchup_data_cannot_replace_or_leak_into_basic_results(db):
+    h = MatchHistory(db)
+    h.configure(True)
+    h.configure(True, matchups=True)
+    for i, malformed in enumerate([
+        OpeningMatchup(own="private-name", opponent=None, first=None),
+        OpeningMatchup(own=None, opponent="NEUTRAL", first=True),
+        OpeningMatchup(own=None, opponent=None, first=1),
+        {"own": "MAGE", "opponent": "ROGUE", "first": True},
+    ]):
+        h.record(f"{i:064x}", "win", malformed)
+    assert h.summary()["counts"]["win"] == 4
+    assert db.execute("SELECT * FROM tracker_matchups").fetchall() == []
+    db.execute("INSERT INTO tracker_matchups VALUES(?, 'private-name', NULL, NULL)", ("0" * 64,))
+    assert h.summary()["matchups"] == {"enabled": True, "groups": [], "recent": []}
+
+
+def test_matchup_write_failure_rolls_back_result_for_retry(db):
+    h = MatchHistory(db)
+    h.configure(True)
+    h.configure(True, matchups=True)
+    db.execute("""CREATE TRIGGER reject_details BEFORE INSERT ON tracker_matchups
+                  BEGIN SELECT RAISE(ABORT, 'test failure'); END""")
+    h.record("a" * 64, "win", OpeningMatchup(own="DRUID", opponent=None, first=True))
+    stats = h.summary()
+    assert stats["write_error"] and not stats["recent"] and not stats["matchups"]["recent"]
+    h.record("a" * 64, "win")
+    assert h.summary()["recent"] == ["win"]

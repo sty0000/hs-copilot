@@ -50,8 +50,13 @@ async def lifespan(app: FastAPI):
     router.inference_enabled = True
     mode_adapter.reset()
     app.state.history = MatchHistory(store.connection)
+
+    def record_result(key: str, outcome: str) -> None:
+        # Capture now. A single poll can also contain the next game's start.
+        app.state.history.record(key, outcome, adapter.matchup.result(adapter))
+
     app.state.logs = LiveLogs(HearthstoneLogWatcher(), adapter, mode_adapter, store.resolve_deck_ids,
-                              on_finish=app.state.history.record)
+                              on_finish=record_result)
     consumer = asyncio.create_task(app.state.logs.run(), name="hearthstone-log-consumer")
     try:
         yield
@@ -170,9 +175,12 @@ async def tracker_history(history: MatchHistory = Depends(local_history)) -> dic
 
 @app.post("/api/tracker/history")
 async def save_history(enabled: bool = Body(embed=True, strict=True),
+                       matchups: bool | None = Body(default=None, strict=True),
                        history: MatchHistory = Depends(local_history)) -> dict:
     try:
-        history.configure(enabled)
+        if matchups is not None and not (enabled and history.enabled()):
+            raise HTTPException(409, "请先开启基础战绩")
+        history.configure(enabled, matchups=matchups is True)
     except sqlite3.Error:
         raise HTTPException(503, "无法更新战绩设置") from None
     return await tracker_history(history)
