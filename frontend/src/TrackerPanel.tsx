@@ -267,9 +267,11 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
     (row.source === 'HAND' && (row.cause === null || row.cause === 'discard')) ||
     (row.source === 'DECK' && (row.cause === null || row.cause === 'burned')))
   const drawText = recent.map(e => name(e.card_id)).join('、')
-  const rowStyle = (row: Odds) => ({
+  const rowStyle = (row: Odds, index: number) => ({
     className: row.remaining === 0 ? 'depleted' : undefined,
     'data-drawn': recent.some(e => e.card_id === row.card_id) || undefined,
+    'data-multiple': row.remaining > 1 || undefined,
+    'data-cost-end': index + 1 < rows.length && cost(row.card_id) !== cost(rows[index + 1].card_id) || undefined,
   })
   function played(player: PublicPlay['side']) {
     const side = playSides[player]
@@ -322,7 +324,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
       {rows.length > 0 && compact ? <>
         <ol className="deck-grid" aria-label="按费用从低到高，先左栏后右栏" tabIndex={0}
           style={{ '--deck-rows': Math.ceil(rows.length / 2) } as React.CSSProperties}>
-          {rows.map(row => <li key={row.card_id} {...rowStyle(row)}>
+          {rows.map((row, index) => <li key={row.card_id} {...rowStyle(row, index)}>
             <span>{faces[row.card_id]?.cost ?? '—'}</span>
             {inspector.label(row.card_id, name(row.card_id))}
             <b>×{row.remaining}</b>
@@ -336,7 +338,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
         </div>}
       </> : rows.length > 0 ? <div className="deck-scroll">
         <table><thead><tr><th>费用</th><th>卡牌</th><th>余</th>{!manual && <><th>下抽</th><th>{count} 抽内</th></>}</tr></thead>
-          <tbody>{rows.map(row => <tr key={row.card_id} {...rowStyle(row)}>
+          <tbody>{rows.map((row, index) => <tr key={row.card_id} {...rowStyle(row, index)}>
             <td>{faces[row.card_id]?.cost ?? '—'}</td><td>{inspector.label(row.card_id, name(row.card_id))}</td>
             <td>×{row.remaining}</td>{!manual && <><td>{visibleOdds ? odds(row.next_draw) : '—'}</td>
             <td>{visibleOdds ? odds(within(row)) : '—'}</td></>}

@@ -1,13 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Activity, AlertTriangle, BookOpen, BrainCircuit, Check, Copy, Gauge, Library, PackageOpen, PanelsTopLeft, Plus, Radio, RefreshCw, Settings2, ShieldCheck, Swords, Trash2, Upload } from 'lucide-react'
+import { Activity, AlertTriangle, BookOpen, BrainCircuit, Check, Copy, Gauge, Library, PackageOpen, PanelsTopLeft, Plus, Radio, RefreshCw, Settings2, ShieldCheck, Trash2, Upload } from 'lucide-react'
 import { motion } from 'framer-motion'
 import { TrackerPanel, TurnStrip, type PublicTracker } from './TrackerPanel'
 import { drawScope, useRecentDraws } from './recentDraws'
 import { CoachPanel } from './Coach'
 import { MatchHistory } from './MatchHistory'
 import { notifyTrackerMode, subscribeTrackerMode, trackerModeSnapshot, useTrackerMode } from './TrackerMode'
-import { StartupDiagnostics } from './StartupDiagnostics'
+import { AppMark, StartupDiagnostics } from './StartupDiagnostics'
 import { CardSearch } from './CardSearch'
 import { useDashboardRead } from './dashboardRead'
 import { OverlaySettings, useOverlayPreferences, type PreferenceState, type PreferenceChange } from './OverlaySettings'
@@ -532,7 +532,7 @@ export function Overlay() {
   const overlayAnalysis = <>{state.completed_steps?.length > 0 && <section className="completed-steps"><span className="eyebrow">真机步序进度</span>{state.completed_steps.map((step: string, index: number) => <div key={`${step}-${index}`}><Check size={12} /> {step}</div>)}</section>}{mode === GATED_MODE && analysis.decision && <GateSummary decision={analysis.decision} />}{mode > 0 && analysis.analysis && <section className="llm-analysis"><ModelAdvice text={analysis.analysis} />{analysis.degraded && <Badge tone="gold">已降级为本地/纯算法</Badge>}</section>}</>
   return <main className="overlay" data-locked={preferences?.locked || undefined}
     style={{ '--tracker-size': (preferences?.font ?? 12) + 'px' } as React.CSSProperties}
-    onMouseEnter={() => window.hsCopilot?.setIgnoreMouseEvents(false)} onMouseLeave={() => window.hsCopilot?.setIgnoreMouseEvents(true)}><header className="overlay-titlebar"><div className="brand"><Swords size={18} /><span>{preferences?.locked ? '穿透锁 · Alt+L' : 'HS//COPILOT'}</span></div><div className="header-icons"><Radio size={15} /><span className={`live-dot ${online ? '' : 'offline'}`} /><button onClick={() => setPackOpen(value => !value)} title="开包保底"><PackageOpen size={15} /></button><button onClick={() => window.hsCopilot?.openDashboard()} aria-label="打开控制台"><Settings2 size={15} /></button><div className="window-controls" aria-label="悬浮窗控制"><button onClick={() => window.hsCopilot?.minimizeOverlay()} title="最小化悬浮窗" aria-label="最小化悬浮窗">−</button><button onClick={() => window.hsCopilot?.toggleOverlay()} title="隐藏悬浮窗" aria-label="隐藏悬浮窗">—</button><button className="close-overlay" onClick={() => window.hsCopilot?.closeOverlay()} title="关闭悬浮窗" aria-label="关闭悬浮窗">×</button></div></div></header>
+    onMouseEnter={() => window.hsCopilot?.setIgnoreMouseEvents(false)} onMouseLeave={() => window.hsCopilot?.setIgnoreMouseEvents(true)}><header className="overlay-titlebar"><div className="brand"><AppMark size={20} /><span>{preferences?.locked ? '穿透锁 · Alt+L' : 'HS Copilot'}</span></div><div className="header-icons"><Radio size={15} /><span className={`live-dot ${online ? '' : 'offline'}`} /><button onClick={() => setPackOpen(value => !value)} title="开包保底"><PackageOpen size={15} /></button><button onClick={() => window.hsCopilot?.openDashboard()} aria-label="打开控制台"><Settings2 size={15} /></button><div className="window-controls" aria-label="悬浮窗控制"><button onClick={() => window.hsCopilot?.minimizeOverlay()} title="最小化悬浮窗" aria-label="最小化悬浮窗">−</button><button onClick={() => window.hsCopilot?.toggleOverlay()} title="隐藏悬浮窗" aria-label="隐藏悬浮窗">—</button><button className="close-overlay" onClick={() => window.hsCopilot?.closeOverlay()} title="关闭悬浮窗" aria-label="关闭悬浮窗">×</button></div></div></header>
     <LogHealth online={online} logs={state.log_status} pure={pure} />
     <label className="tracker-switch"><input type="checkbox" checked={!!state.tracker_only}
       disabled={switching || !online} onChange={e => void switchTracker(e.target.checked)} />

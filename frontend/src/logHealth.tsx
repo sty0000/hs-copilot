@@ -48,7 +48,7 @@ export function canAnalyze(state: LiveState) {
 export function LogHealth({ online, logs, pure }: { online: boolean; logs?: LogStatus; pure?: boolean }) {
   const status = online ? logState(logs) : 'disconnected'
   const time = logs?.last_event_at ? new Date(logs.last_event_at * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—'
-  return <div className="notice" role="status">
+  return <div className="notice" role="status" data-log={status}>
     服务{online ? '已连接' : '离线'} · 日志{logLabels[status]} · 最近事件 {time}
     {!pure && status !== 'live' && <div>战术建议已暂停，等待有效对局日志</div>}
   </div>

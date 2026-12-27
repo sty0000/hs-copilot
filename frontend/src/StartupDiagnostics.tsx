@@ -154,6 +154,15 @@ export function DiagnosticsSummary({ data, api = '', refresh }: SetupProps & { a
   </section>
 }
 
+export function AppMark({ size = 48 }: { size?: number }) {
+  return <svg aria-hidden="true" viewBox="0 0 48 48" width={size} height={size} fill="none">
+    <rect x="2" y="11" width="25" height="32" rx="5" transform="rotate(-12 2 11)" fill="#5182b9" />
+    <rect x="19" y="4" width="25" height="34" rx="5" transform="rotate(7 19 4)"
+      fill="#aad5ff" stroke="#0d1119" strokeWidth="2" />
+    <path d="m30 13 6 10-9 8-5-10Z" fill="#23446b" />
+  </svg>
+}
+
 export function StartupDiagnostics({ api, controls }: {
   api: string; controls: React.ReactNode
 }) {
@@ -163,12 +172,7 @@ export function StartupDiagnostics({ api, controls }: {
   return <>
     <header className="setup-title">
       <div className="app-name">
-        <svg aria-hidden="true" viewBox="0 0 48 48" width="48" height="48" fill="none">
-          <rect x="2" y="11" width="25" height="32" rx="5" transform="rotate(-12 2 11)" fill="#5182b9" />
-          <rect x="19" y="4" width="25" height="34" rx="5" transform="rotate(7 19 4)"
-            fill="#aad5ff" stroke="#0d1119" strokeWidth="2" />
-          <path d="m30 13 6 10-9 8-5-10Z" fill="#23446b" />
-        </svg>
+        <AppMark />
         <div>
           <div className="app-identity">
             <span>HS Copilot</span>
