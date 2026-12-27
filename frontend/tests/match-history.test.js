@@ -1,7 +1,7 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, expect, it, vi } from 'vitest'
-import { HistoryCard, loadVersionHistory, matchupStats, watchHistory } from '../src/MatchHistory'
+import { HistoryCard, loadFilteredHistory, loadVersionHistory, matchupStats, watchHistory } from '../src/MatchHistory'
 
 const data = {
   enabled: false, write_error: false, win_rate: 0.75,
@@ -182,6 +182,94 @@ it.each([
 const versions = { enabled: false, recorded: 4 }
 const saved = { ...data, matchups, versions }
 const byVersion = { groups: [group], recent: [{ ...game, outcome: 'win' }] }
+
+const timed = { ...data, enabled: true, times: { enabled: true, recorded: 1 }, versions: { enabled: false, recorded: 1 } }
+const day = '2024-02-29'
+const row = { ...game, session_day: day, period: 'evening', outcome: 'win' }
+const selection = { groups: [{ ...group, win: 1, loss: 0, tie: 0 }], recent: [row] }
+const query = { since: day, until: day, period: 'evening', deckstring: 'AAECAQY=', own: 'MAGE', first: 'first' }
+
+it('requires explicit and confirmed time consent, keeping old times available when saving is off', async () => {
+  const disabled = { ...data, times: { enabled: false, recorded: 0 } }
+  const bridge = vi.fn().mockResolvedValueOnce(disabled).mockResolvedValueOnce({ ...disabled, enabled: true })
+    .mockResolvedValueOnce(timed).mockResolvedValueOnce(timed)
+  const views = setup(bridge)
+  await tick()
+  await history.setTimes(true)
+  expect(bridge).toHaveBeenCalledTimes(1)
+  expect(render(views.at(-1))).not.toContain('name="period"')
+  await history.setEnabled(true)
+  await history.setTimes(true)
+  expect(bridge).toHaveBeenLastCalledWith(true, undefined, undefined, true)
+  expect(views.at(-1)).toEqual(timed)
+  await history.setTimes(false)
+  expect(views.at(-1)).toBe('unavailable')
+  const html = render({ ...data, times: { enabled: false, recorded: 1 } })
+  for (const item of ['name="since"', 'name="until"', 'name="period"', '跨午夜', '清空筛选']) {
+    expect(html).toContain(item)
+  }
+})
+
+it('rejects time counts larger than all non-spectator results', async () => {
+  const views = setup(vi.fn().mockResolvedValue({ ...timed, times: { enabled: true, recorded: 8 } }))
+  await tick()
+  expect(views.at(-1)).toBe('unavailable')
+})
+
+it('drops late filtered responses and never falls back to unfiltered data or another transport', async () => {
+  vi.useFakeTimers()
+  let late
+  const filteredHistory = vi.fn().mockImplementationOnce(() => new Promise(resolve => { late = resolve }))
+    .mockResolvedValueOnce(selection).mockRejectedValueOnce(new Error('PRIVATE'))
+  vi.stubGlobal('window', { hsCopilot: { filteredHistory } })
+  vi.stubGlobal('fetch', vi.fn())
+  const views = []
+  const show = filters => loadFilteredHistory('', filters, timed, view => views.push(view))
+  const cancel = show({ period: 'night' })
+  cancel()
+  show(query)
+  await tick()
+  late({ groups: [], recent: [] })
+  await tick()
+  expect(views).toEqual(['loading', 'loading', selection])
+  show({})
+  await tick()
+  expect(views.slice(-2)).toEqual(['loading', 'unavailable'])
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+it('posts the combined selection locally and accepts undated or empty subsets', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('window', {})
+  const unknown = { ...selection, recent: [{ ...row, session_day: null, period: null }] }
+  const fetch = vi.fn()
+  vi.stubGlobal('fetch', fetch)
+  for (const [filters, expected] of [[query, selection], [{ period: 'unknown' }, unknown],
+    [{ since: '2026-01-01' }, { groups: [], recent: [] }]]) {
+    fetch.mockResolvedValueOnce({ ok: true, json: async () => expected })
+    const update = vi.fn()
+    loadFilteredHistory('', filters, timed, update)
+    await tick()
+    expect(fetch).toHaveBeenLastCalledWith('/api/tracker/history/filter',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify(filters), cache: 'no-store' }))
+    expect(update).toHaveBeenLastCalledWith(expected)
+  }
+})
+
+it.each([
+  { session_day: '2024-03-01' }, { session_day: '2024-02-28' }, { session_day: 'PRIVATE' },
+  { period: 'night' }, { period: null }, { period: 'PRIVATE' }, { period: null, session_day: null },
+  { first: false }, { own: 'ROGUE' },
+])('rejects mismatched filtered result %#', async override => {
+  vi.useFakeTimers()
+  const changed = { ...selection, recent: [{ ...row, ...override }] }
+  if (override.own || override.first === false) changed.groups = [{ ...selection.groups[0], ...override }]
+  vi.stubGlobal('window', { hsCopilot: { filteredHistory: async () => changed } })
+  const update = vi.fn()
+  loadFilteredHistory('', query, timed, update)
+  await tick()
+  expect(update).toHaveBeenLastCalledWith('unavailable')
+})
 
 it('gates version consent on basic history and keeps the other opt-in independent', async () => {
   const basic = { ...saved, enabled: true }
