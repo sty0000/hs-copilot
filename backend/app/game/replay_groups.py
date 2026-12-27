@@ -7,9 +7,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from hashlib import blake2b
 
-from hslog import tokens
-
-from .powerlog import LOG_RECORD
+from .powerlog import LOG_RECORD, SPECTATOR_EXITS, spectator_marker
 
 
 def _record(line: str):
@@ -27,12 +25,11 @@ def split_games(lines: Iterable[str], *, stats: Counter | None = None) -> Iterat
     current = []
     spectating = False
     for line in lines:
-        if tokens.SPECTATOR_MODE_TOKEN in line[:48]:
+        if (marker := spectator_marker(line)) is not None:
             if current:
                 yield current
                 current = []
-            spectating = not line.rstrip("\r\n").endswith(
-                (tokens.SPECTATOR_MODE_END_MODE, tokens.SPECTATOR_MODE_END_GAME))
+            spectating = marker not in SPECTATOR_EXITS
             continue
         if spectating:
             if stats is not None and is_start(line):
