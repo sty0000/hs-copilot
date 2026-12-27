@@ -71,14 +71,15 @@ const horizons = Array.from({ length: 9 }, (_, i) => String(i + 2))
 // Share the same height budget between automatic layout and the scrollport.
 // A shrinking deck must not suddenly hide its most expensive cards when locked.
 const minRow = 19
-const reservedHeight = 276
-const withHand = reservedHeight + 82
+// A single title bar and icon counters leave more space for the live list.
+const reservedHeight = (glance?: boolean) => glance ? 176 : 276
+const handHeight = 82
 function onResize(update: () => void) {
   window.addEventListener('resize', update)
   return () => window.removeEventListener('resize', update)
 }
-export function fitsSingleColumn(kinds: number, height: number) {
-  return kinds <= 16 && kinds * minRow <= height - withHand
+export function fitsSingleColumn(kinds: number, height: number, glance = false) {
+  return kinds <= (glance ? 24 : 16) && kinds * minRow <= height - reservedHeight(glance) - handHeight
 }
 
 function useDeckSetting(key: string, options: string[], fallback = options[0]) {
@@ -259,12 +260,40 @@ export function TurnStrip({ tracker, turn, live }: { tracker: PublicTracker; tur
   </div>
 }
 
-export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, pinned, snapshot, draws, playScope }: {
+function OpponentPlays({ plays, faces, inspector }: {
+  plays: PublicPlay[]; faces: PublicTracker['faces']; inspector: ReturnType<typeof useCardInspector>
+}) {
+  // Already checked against public totals and ordered newest first. A replay
+  // may start mid-match. Count observed plays only, never inferred copies.
+  const seen = new Map<string, { turn: number | null; count: number }>()
+  for (const { card_id, turn } of plays) {
+    const row = seen.get(card_id)
+    if (row) row.count++
+    else seen.set(card_id, { turn, count: 1 })
+  }
+  return <section className="opponent-plays" aria-label="对手公开出牌">
+    <header><strong>对手已出 · {seen.size} 种</strong><small>最近回合 / 出牌次数</small></header>
+    {seen.size > 0 ? <ol className="deck-grid" data-single="true" aria-label="按最后一次打出从新到旧">
+      {Array.from(seen, ([id, { turn, count }]) => {
+        const face = faces?.[id]
+        return <li key={id} data-multiple={count > 1 || undefined}>
+          <span className="mana-cost">{face?.cost ?? '—'}</span>
+          {inspector.label(id, face?.name || id, 'opponent-plays', 1, face?.card_type)}
+          <small>{turn === null ? '—' : `T${turn}`}</small><b>×{count}</b>
+        </li>
+      })}
+    </ol> : <p>暂无可核实的对手出牌。</p>}
+    <p><small>仅统计本次同步的公开记录，可能缺少早期出牌。</small></p>
+  </section>
+}
+
+export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, pinned, snapshot, draws, playScope, glance, rival }: {
   tracker: PublicTracker; turn: number; live: boolean; reference?: ReferenceState; referenceFailed?: boolean
-  pinned?: boolean; snapshot?: string; draws?: DrawEvent[]; playScope?: string
+  pinned?: boolean; snapshot?: string; draws?: DrawEvent[]; playScope?: string; glance?: boolean; rival?: boolean
 }) {
   const [layout, chooseLayout, temporary] = useDeckSetting('hs-copilot.deck-layout.v1', ['auto', 'single', 'compact', 'table'])
   const [include, chooseDepleted, unsaved] = useDeckSetting('hs-copilot.depleted.v1', ['hide', 'show'])
+  const [art, chooseArt, volatileArt] = useDeckSetting('hs-copilot.type-art.v1', ['on', 'off'])
   const [horizon, chooseHorizon, sessionOnly] = useDeckSetting('hs-copilot.draws.v1', horizons, '3')
   const [explain, setExplain] = useState(false)
   const { held_cards = [], secret_slots = [] } = tracker
@@ -283,11 +312,13 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   })) : []
   const rows = [...cards, ...empty].sort((a, b) =>
     cost(a.card_id) - cost(b.card_id) || name(a.card_id).localeCompare(name(b.card_id), 'zh-CN'))
-  const fits = useSyncExternalStore(onResize, () => fitsSingleColumn(rows.length, window.innerHeight),
-    () => fitsSingleColumn(rows.length, 720))
+  const fits = useSyncExternalStore(onResize, () => fitsSingleColumn(rows.length, window.innerHeight, glance),
+    () => fitsSingleColumn(rows.length, 720, glance))
   const single = layout === 'single' || (pinned && layout === 'auto' && fits)
   const compact = single || layout === 'compact' || (layout === 'auto' && rows.length > 10)
-  const inspector = useCardInspector(JSON.stringify([snapshot, playScope, live, manual, single, compact, estimate, include]))
+  const opponentView = live && glance && rival
+  const inspector = useCardInspector(
+    JSON.stringify([snapshot, playScope, live, manual, single, compact, estimate, include, opponentView]), art === 'on')
   const recent = live && draws ? draws : []
   const plays = publicPlays(tracker)
   const history = plays.all
@@ -332,10 +363,11 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
         对手已出{latest.turn !== null && ` · T${latest.turn}`}</span>
         {inspector.label(latest.card_id, name(latest.card_id), 'last-opponent')}</>}
   </div>
+  const reserved = reservedHeight(glance)
   return <section className="tracker-panel" aria-label="公开记牌" onFocusCapture={e => revealTrackerFocus(e.target)}>
     {!pinned && <TurnStrip turn={turn} live={live} tracker={tracker} />}
-    {event}
-    <details open className="deck-list" data-odds={visibleOdds || undefined}
+    {(!opponentView || drawText) && event}
+    {!opponentView && <details open className="deck-list" data-odds={visibleOdds || undefined}
       onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
       <summary>剩余牌表{cards.length > 0 && ` · ${cards.length} 种`} {!visibleOdds && <small>{manual ? '本局手选 · 仅估算'
         : !live ? '上次快照' : deck?.exact && !cards.length ? '牌库已空' : '牌表待核实'}</small>}</summary>
@@ -355,6 +387,10 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
               onChange={e => chooseDepleted(e.target.checked ? 'show' : 'hide')} />
             显示耗尽牌 · {depleted.length}
           </label>}
+          <label title="原创类型插图，仅作辨识，不表示稀有度">
+            <input type="checkbox" checked={art === 'on'} onChange={e => chooseArt(e.target.checked ? 'on' : 'off')} />
+            类型插图
+          </label>
           {visibleOdds && <button type="button" className="odds-help" aria-expanded={explain}
             aria-label="抽牌概率说明" onClick={() => setExplain(!explain)}>均匀抽取 ?</button>}
         </div>
@@ -363,13 +399,13 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
           抽空为止，不计检索、置顶或洗入等效果。</p>}
         <p><small>悬停查牌 · 点击展开{compact && rows.length > 0 && ' · 未标数量为 1 张'}</small></p>
       </details>
-      {(temporary || unsaved || sessionOnly) && <p role="status">牌表设置仅本次生效。</p>}
+      {(temporary || unsaved || sessionOnly || volatileArt) && <p role="status">牌表设置仅本次生效。</p>}
       {rows.length > 0 && compact ? <>
         <ol className="deck-grid" data-single={single || undefined} tabIndex={0}
           aria-label={single ? '按费用从低到高' : '按费用从低到高，先左栏后右栏'}
           style={{ '--deck-rows': single ? rows.length : Math.ceil(rows.length / 2),
-            '--reserved-height': `${reservedHeight}px`, '--min-row': `${minRow}px`,
-            '--preferred-height': `${pinned && layout === 'auto' ? withHand : reservedHeight}px` } as React.CSSProperties}>
+            '--reserved-height': `${reserved}px`, '--min-row': `${minRow}px`,
+            '--preferred-height': `${pinned && layout === 'auto' ? reserved + handHeight : reserved}px` } as React.CSSProperties}>
           {rows.map((row, index) => <li key={row.card_id} {...rowStyle(row, index)}>
             <span className="mana-cost">{faces[row.card_id]?.cost ?? '—'}</span>
             {inspector.label(row.card_id, name(row.card_id), 'deck', 1, faces[row.card_id]?.card_type)}
@@ -392,7 +428,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
         </table>
       </div> : <p>{manual ? referenceNotice : deck?.exact ? '牌库已空'
         : deck?.unknown_original ? '变形前的牌名未知，暂停逐牌计数和概率。' : '等待可识别的己方牌表'}</p>}
-    </details>
+    </details>}
     {slots.length > 0 && <div className="held-row">
       <small>对方手牌 · {ordered ? '按槽位' : '位置未知，按停留时长'}</small>
       <ol>{slots.map((slot, index) => <li key={index}>
@@ -403,6 +439,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
     {secret_slots.map((slot, index) => <p key={index}>奥秘候选 {index + 1} · {slot.candidates.map(t => triggers[t]).join(' / ')}
       {!!slot.excluded.length && <small> 已排除 {slot.excluded.map(t => triggers[t]).join('、')}</small>}
     </p>)}
+    {opponentView && <OpponentPlays plays={plays.opponent} faces={tracker.faces} inspector={inspector} />}
     <details onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
       <summary>双方公开出牌{history.length > 0 && <small>{!live && '上次快照 · '}新 → 旧</small>}</summary>
       {tracker.play_history != null && <p><small>

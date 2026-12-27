@@ -57,10 +57,17 @@ it('shows only recognized printed types and keeps the real name accessible when 
   values.forEach((type, index) => { tracker.faces['C' + (index + 1)].card_type = type })
   const page = render(tracker)
   expect(page.match(/class="printed-name"/g)).toHaveLength(known.length)
+  expect(page.match(/class="type-landscape" aria-hidden="true"/g)).toHaveLength(known.length)
+  expect(page).not.toMatch(/<image|<img|(?:src|href)="|url\(/)
   for (const kind of known) expect(page).toContain(`data-kind="${kind}"`)
   expect(page).toContain('aria-label="卡牌1 · 法术"')
   expect(page).not.toMatch(/PRIVATE|constructor|__proto__/)
   expect(page.match(/class="card-label"/g)).toHaveLength(15)
+  vi.stubGlobal('localStorage', { getItem: k => k === 'hs-copilot.type-art.v1' ? 'off' : null })
+  const plain = render(tracker)
+  expect(plain).not.toContain('type-landscape')
+  expect(plain).toContain('aria-label="卡牌1 · 法术"')
+  expect(plain.match(/class="printed-name"/g)).toHaveLength(known.length)
 })
 
 it('keeps settings folded and gives fresh draws priority over verified opponent plays', () => {
@@ -118,6 +125,39 @@ it('respects manual layouts and never adds odds to a stale single column', () =>
   expect(page).not.toContain('%')
   vi.stubGlobal('localStorage', { getItem: k => k === 'hs-copilot.deck-layout.v1' ? 'compact' : null })
   expect(render(fixture(7), { pinned: true })).toContain('--deck-rows:4')
+})
+
+it('keeps a continuous live list only if it fits above the public hand strip', () => {
+  for (const [height, kinds] of [[550, 15], [640, 20], [720, 24]]) {
+    expect(fitsSingleColumn(kinds, height, true)).toBe(true)
+    expect(fitsSingleColumn(kinds + 1, height, true)).toBe(false)
+  }
+  expect(render(fixture(21), { pinned: true, glance: true })).toContain('data-single="true"')
+  expect(render(fixture(37), { pinned: true, glance: true })).toContain('--deck-rows:19')
+  vi.stubGlobal('localStorage', { getItem: key => key === 'hs-copilot.deck-layout.v1' ? 'compact' : null })
+  expect(render(fixture(15), { pinned: true, glance: true })).toContain('--deck-rows:8')
+})
+
+it('shows public opponent plays by most recent appearance, separate from cards still in the deck', () => {
+  const tracker = fixture()
+  tracker.faces.C1.cost = 0
+  tracker.opponent_played_counts = { C1: 3, C2: 1 }
+  tracker.own_played_counts = { C3: 1 }
+  const play = (turn, card_id, side = 'opponent') => ({ turn, side, card_id })
+  tracker.play_history = [play(1, 'C1'), play(null, 'C2'), play(7, 'C1'), play(8, 'C3', 'me')]
+  const props = { pinned: true, rival: true, glance: true }
+  const page = render(tracker, props)
+  const rail = page.match(/<section class="opponent-plays".*?<\/section>/)[0]
+  expect(rail).toContain('对手已出 · 2 种')
+  expect(rail).toMatch(/mana-cost">0<.*卡牌1.*T7.*×2.*卡牌2.*<small>—<\/small><b>×1/)
+  expect(rail).not.toMatch(/卡牌3|×3/)
+  expect(page).not.toMatch(/PRIVATE|copy-odds|剩余牌表|deck-controls/)
+  expect(render(tracker, { ...props, live: false })).not.toContain('opponent-plays')
+  expect(render(tracker, { ...props, glance: false })).not.toContain('opponent-plays')
+  tracker.play_history.push(play(9, 'PRIVATE'))
+  const invalid = render(tracker, props)
+  expect(invalid).toContain('暂无可核实的对手出牌')
+  expect(invalid).not.toMatch(/PRIVATE|按最后一次打出/)
 })
 
 function adjustable() {

@@ -37,27 +37,28 @@ main.dashboard, main.overlay {
   background: var(--canvas);
   font-family: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
 }
-/* Keep the strongest blue on the mana column. Gold marks recent draws. */
+/* Quiet charcoal around the cards. Blue is mana, pale gold is a copy count. */
 main.overlay {
-  --canvas: #10151c;
-  --surface: #1c242f;
-  --raised: #273342;
-  --line: #344151;
-  --ink: #f5f7fa;
-  --secondary: #c9d3df;
-  --subtle: #acbbca;
-  --muted: #c9d3df;
+  --canvas: #131417;
+  --surface: #232428;
+  --raised: #303136;
+  --line: #3a3b41;
+  --ink: #faf7f0;
+  --secondary: #d9d8d6;
+  --subtle: #c2c2c7;
+  --muted: #cdccd0;
   --link: #afd7ff;
   --self: #abd5ff;
   --opponent: #f2c7a9;
-  --self-bg: #1b2a3c;
-  --opponent-bg: #2c2524;
-  --hover: #283747;
-  --mana: #2c527c;
+  --self-bg: #202934;
+  --opponent-bg: #332725;
+  --hover: #303235;
+  --mana: #22476e;
   --mana-ink: #f5fbff;
   --unit: #a7d8d2;
   --spell: #d0c9fe;
-  --multiple: #253445;
+  --multiple: #30291c;
+  --copies: #ffe099;
   --draw: #ffdb91;
   --draw-bg: #42341f;
   border-radius: 12px;

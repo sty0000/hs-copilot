@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react'
 import { Castle, ChessKnight, Crown, Sparkles, Sword, Zap } from 'lucide-react'
+import { TypeLandscape } from './TypeLandscape'
 import './cardInspector.css'
 
 type CardFace = {
@@ -110,7 +111,7 @@ function Popup({ target, dismiss, id }: { target: Target; dismiss: () => void; i
 }
 
 // Mount only one inspector, even when a player moves from the keyboard to the mouse.
-export function useCardInspector(scope: string) {
+export function useCardInspector(scope: string, illustrated = true) {
   const id = useId()
   const [target, setTarget] = useState<Target>()
   const dismiss = React.useCallback(() => setTarget(undefined), [])
@@ -136,7 +137,8 @@ export function useCardInspector(scope: string) {
       {KindIcon && kind ? <>
         <span className="printed-name">{name}</span>
         <span className="printed-type" data-kind={kind} aria-hidden="true">
-          <span data-caption={types[kind]}><KindIcon size={14} /></span>
+          {illustrated && <TypeLandscape kind={kind} card={card} />}
+          <span><KindIcon size={14} /></span>
         </span>
       </> : name + (copies > 1 ? ' ×' + copies : '')}
     </button>
