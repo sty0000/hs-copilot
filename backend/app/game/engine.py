@@ -499,6 +499,11 @@ class StreamingStateAdapter:
         self._deck_draws: set[int] = set()
         self._concealed_ids: set[int] = set()
         self._non_original: set[int] = set()
+        # A transformation may precede the first local option, or be reported
+        # in trailing tags of a SHOW/FULL_ENTITY that already names the result.
+        self._pending_transforms: dict[int, tuple[int, str] | None] = {}
+        self._before_packet: tuple[int, str] | None = None
+        self._identified_changes: dict[int, int] = {}
         self._opponent_plays: dict[int, str] = {}
         self._hand_play: _HandPlay | None = None
         self._death_waves: list[_DeathWave] = []
@@ -566,7 +571,7 @@ class StreamingStateAdapter:
         if self.state.game_over or not self.tracker_only:
             self.manual_reference = ()
         extra = (
-            self.manual_reference, self.reference_catalog_revision,
+            self.manual_reference, self.reference_catalog_revision, self.instances.unknown_original,
             # A late origin tag or an ambiguous transition can invalidate the
             # selected list without changing the board or current slot count.
             (self.instances.ambiguous, tuple(
@@ -771,7 +776,10 @@ class StreamingStateAdapter:
                 # Removing an arbitrary copy would invalidate later explicit actions.
                 self.parse_error = True
                 return
-        eid = self.instances.event_id(event.get("entity_id"), owner, cid, source, origin_hint)
+        transformed = event.get("transformed", False) not in (False, "false", "0")
+        # A replacement name is no evidence of which original left the deck.
+        source_card = None if transformed and source == "DECK" else cid
+        eid = self.instances.event_id(event.get("entity_id"), owner, source_card, source, origin_hint)
         origin = origin_hint or "deck"
         previous = self.instances.cards.get(eid)
         was_in_hand = previous is not None and previous.zone == "HAND"
@@ -790,7 +798,7 @@ class StreamingStateAdapter:
                 self.state.hand.remove(legacy[0])
         if explicit:
             if (origin_hint == "generated" or event.get("creator") or event.get("copied_from_entity_id")
-                    or event.get("transformed") or event.get("origin") not in (None, "deck")
+                    or transformed or event.get("origin") not in (None, "deck")
                     or (previous and previous.controller != owner)):
                 self._non_original.add(eid)
             if origin_hint == "generated" or event.get("creator"):
@@ -809,9 +817,8 @@ class StreamingStateAdapter:
                      and not event.get("creator") and not event.get("copied_from_entity_id"))
         drawn = (self._hslog_parser is None and source == "DECK" and from_deck and owner == "me"
                  and event.get("visible", True) in (True, "true", "1")
-                 and event.get("controller") in (None, "me", "self", 1, "1")
-                 and event.get("transformed", False) in (False, "false", "0"))
-        item = self.instances.move(eid, cid, owner, zone, self.state.turn, origin=origin)
+                 and event.get("controller") in (None, "me", "self", 1, "1") and not transformed)
+        item = self.instances.move(eid, cid, owner, zone, self.state.turn, origin=origin, transformed=transformed)
         if drawn and cid and item.card_id == cid:
             self._record_draw(cid)
         self.sync_deck_size()
@@ -920,7 +927,12 @@ class StreamingStateAdapter:
         # delta, never mark a whole packet done or walk the growing tree again.
         ps = parser._parsing_state
         previous_block = ps.current_block
-        packet = parser.read_line(line)
+        # hslog requires a nonempty ID for CHANGE_ENTITY. Preserve the
+        # notification for an anonymous replacement without logging its line.
+        unnamed = method == "DebugPrintPower" and body.startswith("CHANGE_ENTITY ") and body.endswith(" CardID=")
+        packet = parser.read_line(line + "UNKNOWN" if unnamed else line)
+        if unnamed and isinstance(packet, packets.ChangeEntity):
+            packet.card_id = None
         # Only a direct move is evidence of a return. Entity snapshots can
         # initialize a hidden zone without showing how the card got there.
         destination = None
@@ -990,15 +1002,25 @@ class StreamingStateAdapter:
                 # A recruit can be revealed inside another card's POWER.
                 # Only its own SHOW_ENTITY tags may authorize this transition.
                 self._concealed_ids.discard(eid)
-            self._update_tag(eid, tag, value)
+            self._update_tag(eid, tag, value, inline=True)
         elif isinstance(packet, (packets.FullEntity, packets.ShowEntity, packets.ChangeEntity)):
             eid = coerce_to_entity_id(packet.entity)
+            self._before_packet = self._original_identity(eid)
+            # A CHANGE may arrive either side of its count tag. A later SHOW
+            # supplies the missing result without counting a second change.
+            identified = self._identified_changes.get(eid, 0)
+            if isinstance(packet, packets.ChangeEntity):
+                identified += 1
+            changes = max(identified, self._entity_tags.get(eid, {}).get(T.TIMES_BEEN_TRANSFORMED, 0))
+            if changes and packet.card_id:
+                self._identified_changes[eid] = changes
             # Tracker tags survive reveals. Never use a previous identity's
             # stats as evidence for a newly revealed instance.
             if self._entity_tags.get(eid):
                 self.live_evidence.stale_instances.add(eid)
             if isinstance(packet, packets.ChangeEntity):
                 # CARDTYPE can still describe the pre-transform identity.
+                self._pending_transforms.setdefault(eid, self._before_packet)
                 self._untyped_changes.add(eid)
                 self._pending_draws.discard(eid)
                 self._non_original.add(eid)
@@ -1151,7 +1173,21 @@ class StreamingStateAdapter:
         for eid in self._entity_tags:
             self._project_entity(eid)
 
-    def _update_tag(self, eid: int, tag: T, value: int) -> None:
+    def _original_identity(self, eid: int) -> tuple[int, str] | None:
+        if item := self.instances.cards.get(eid):
+            if item.original_owner == "me" and item.original_id and self._my_player_id:
+                return self._my_player_id, item.original_id
+            return None
+        # Before perspective binding, keep the controller with the evidence.
+        # Only the same confirmed local player can use it in the projection.
+        controller = self._entity_tags.get(eid, {}).get(T.CONTROLLER)
+        cid = self._entity_cards.get(eid)
+        if (controller and self._my_player_id in (None, controller) and cid
+                and cid.upper() not in {"?", "UNKNOWN", "UNKNOWN_CARD"}):
+            return controller, cid
+        return None
+
+    def _update_tag(self, eid: int, tag: T, value: int, *, inline: bool = False) -> None:
         tags = self._entity_tags.setdefault(eid, {})
         if tag == T.FIRST_PLAYER and eid in self._player_entities:
             self.matchup.first_player(eid, value)
@@ -1197,6 +1233,13 @@ class StreamingStateAdapter:
             if tag != T.CREATOR:
                 self._pending_draws.discard(eid)
                 self.live_evidence.stale_instances.add(eid)
+                previous = self._before_packet if inline else self._original_identity(eid)
+                if tag == T.TIMES_BEEN_TRANSFORMED:
+                    if inline and self._entity_cards.get(eid):
+                        self._identified_changes[eid] = max(value, self._identified_changes.get(eid, 0))
+                    elif value > self._identified_changes.get(eid, 0):
+                        self._entity_cards.pop(eid, None)
+                self._pending_transforms.setdefault(eid, previous)
             if tag in (T.CREATOR, T.COPIED_FROM_ENTITY_ID):
                 self._opponent_plays.pop(eid, None)
         if tag == T.CURRENT_PLAYER and eid in self._player_entities and value == 1:
@@ -1292,7 +1335,12 @@ class StreamingStateAdapter:
                 origin = "generated"
             before = (existing.zone, existing.controller, existing.origin) if existing else None
             item = self.instances.move(eid, card_id, "me" if own else "opponent",
-                                       Zone(zone).name, self._entered_turn.get(eid, self.state.turn), origin=origin)
+                                       Zone(zone).name, self._entered_turn.get(eid, self.state.turn), origin=origin,
+                                       transformed=eid in self._pending_transforms)
+            if eid in self._pending_transforms:
+                prior = self._pending_transforms.pop(eid)
+                item.original_id = (prior[1] if prior and prior[0] == self._my_player_id
+                                    and item.original_owner == "me" else None)
             if own and zone == Zone.HAND and eid in self._pending_draws and card_id and item.card_id == card_id:
                 self._pending_draws.remove(eid)
                 self._record_draw(card_id)

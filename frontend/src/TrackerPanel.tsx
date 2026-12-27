@@ -27,7 +27,7 @@ export type PublicTracker = {
   board_attack?: [number, number]
   fatigue?: [number, number]
   faces?: Record<string, { name: string; cost: number | null }>
-  remaining_deck?: { cards: Odds[]; exact: boolean; draws: number; depleted?: string[] }
+  remaining_deck?: { cards: Odds[]; exact: boolean; draws: number; depleted?: string[]; unknown_original?: boolean }
   draw_odds?: Record<string, Record<string, number>>
   draw_epoch?: number | null
   recent_draws?: DrawEvent[]
@@ -344,7 +344,8 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
             <td>{visibleOdds ? odds(within(row)) : '—'}</td></>}
           </tr>)}</tbody>
         </table>
-      </div> : <p>{manual ? referenceNotice : deck?.exact ? '牌库已空' : '等待可识别的己方牌表'}</p>}
+      </div> : <p>{manual ? referenceNotice : deck?.exact ? '牌库已空'
+        : deck?.unknown_original ? '变形前的牌名未知，暂停逐牌计数和概率。' : '等待可识别的己方牌表'}</p>}
     </details>
     {slots.length > 0 && <div className="held-row">
       <small>对方手牌 · {ordered ? '按槽位' : '位置未知，按停留时长'}</small>
