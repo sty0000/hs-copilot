@@ -67,11 +67,16 @@ function Popup({ target, dismiss, id }: { target: Target; dismiss: () => void; i
     }, 150)
     const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') dismiss() }
     const scroll = (e: Event) => { if (e.target !== panel.current) dismiss() }
-    // Focus can scroll a row into view first. Position the popup after that frame.
-    const frame = requestAnimationFrame(() => window.addEventListener('scroll', scroll, true))
+    // A resize queued before Tab can arrive after focus, alongside the focus scroll.
+    // The preview measures its anchor when shown, after this initial layout.
+    const keyboard = !pinned && anchor.matches(':focus-visible')
+    const frame = requestAnimationFrame(() => {
+      window.addEventListener('scroll', scroll, true)
+      if (keyboard) window.addEventListener('resize', dismiss)
+    })
     window.addEventListener('keydown', escape)
     window.addEventListener('blur', dismiss)
-    window.addEventListener('resize', dismiss)
+    if (!keyboard) window.addEventListener('resize', dismiss)
     return () => {
       clearTimeout(show)
       controller.abort()

@@ -30,6 +30,18 @@ it.each([[37, 19], [40, 20], [15, 8]])('sizes both columns for all %i visible ca
   expect(page.match(/class="card-label"/g)).toHaveLength(kinds)
 })
 
+it.each(['compact', 'table'])('separates cost groups and emphasizes extra copies in %s', layout => {
+  vi.stubGlobal('localStorage', { getItem: k => k === 'hs-copilot.deck-layout.v1' ? layout : null })
+  const tracker = fixture()
+  tracker.faces.C2.cost = tracker.faces.C1.cost
+  const page = render(tracker)
+  // Two equal costs, twelve other known costs and one unknown cost.
+  expect(page.match(/data-cost-end=/g)).toHaveLength(13)
+  expect(page.match(/data-multiple=/g)).toHaveLength(7)
+  expect(page.match(/×1/g)).toHaveLength(8)
+  expect(page.match(/×2/g)).toHaveLength(7)
+})
+
 it('counts depleted rows when the user chooses to show them', () => {
   const tracker = fixture(37)
   tracker.remaining_deck.depleted = ['D1', 'D2', 'D3']
