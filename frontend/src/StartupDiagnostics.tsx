@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { Layers, Library, Radio, RefreshCw } from 'lucide-react'
+import { RefreshCw } from 'lucide-react'
 import { CardImport } from './CardImport'
 import { logLabels, logState, type LogStatus } from './logHealth'
 import './startup.css'
@@ -18,11 +18,11 @@ type Diagnostics = {
 }
 
 const logHints = {
-  disconnected: '未连接，检查日志目录和读取权限',
+  disconnected: '请检查日志目录和读取权限。',
   waiting: '等待对局开始或确认行动方',
-  stale: '已停滞，检查日志是否仍在写入',
-  error: '读取异常，检查日志格式和权限后重新开局',
-  live: '正在读取对局事件。',
+  stale: '请检查日志是否仍在写入。',
+  error: '请检查日志格式和权限后重新开局。',
+  live: '',
 }
 
 export function watchDiagnostics(api: string, update: (value: Diagnostics | null) => void) {
@@ -67,7 +67,7 @@ type SetupProps = { data: Diagnostics | null | undefined; refresh?: () => void }
 
 function LogSetup({ data, refresh }: SetupProps) {
   if (!data) return <>
-    <h2><Radio />游戏日志</h2>
+    <h2>游戏日志</h2>
     {data === undefined ? <p>正在连接本机服务…</p> : <>
       <p>请检查本机后端是否启动及 8765 端口是否被占用。每 5 秒自动重试。</p>
       <div className="setup-tools"><button onClick={refresh}>重新连接</button></div>
@@ -78,12 +78,14 @@ function LogSetup({ data, refresh }: SetupProps) {
   const time = logs.last_event_at ? new Date(logs.last_event_at * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—'
   const source = discovery?.source === 'override' ? '指定目录' : '自动发现'
   return <>
-    <h2><Radio />游戏日志 <span data-ready={phase === 'live'}>{logLabels[phase]}</span></h2>
-    <b>最近事件 {time}</b>
-    <p>{discovery ? source + ' · ' : ''}{logGuide(discovery, phase)}</p>
+    <h2>游戏日志 <span data-warning={phase !== 'live' && phase !== 'waiting'}>{logLabels[phase]}</span></h2>
+    {!!logs.last_event_at && <b>最近事件 {time}</b>}
+    {phase !== 'live' && <p>{logGuide(discovery, phase)}</p>}
     <div className="setup-tools">
       <details>
         <summary>日志目录设置</summary>
+        <p>本机服务版本 · v{data.version}</p>
+        {discovery && <p>当前来源 · {source}</p>}
         <p>使用游戏安装目录下的 <code>Logs</code>，里面应有以 <code>Hearthstone_</code> 开头的会话目录。不要选单个会话或文件。</p>
         <p>若自动发现失败，在 PowerShell 中运行下方命令，按提示粘贴 Logs 完整路径，再从同一窗口启动记牌器。</p>
         <code>$env:HS_LOGS_DIR = Read-Host 'Logs 目录'</code>
@@ -100,7 +102,7 @@ function catalogReady({ catalog, deck }: Diagnostics) {
 
 function CatalogStatus({ data }: SetupProps) {
   if (!data) return <>
-    <h2><Library />本地卡库</h2>
+    <h2>本地卡库</h2>
     <p>服务连接后可提交导入。</p>
   </>
   const { catalog, deck } = data
@@ -108,10 +110,13 @@ function CatalogStatus({ data }: SetupProps) {
     : !catalog.patch || catalog.patch === 'unknown' || /[\\/]/.test(catalog.patch) ? '版本未知' : catalog.patch
   const ready = catalogReady(data)
   return <>
-    <h2><Library />本地卡库 <span data-ready={ready}>{catalog.total ? ready ? '已载入' : '待核对' : '待导入'}</span></h2>
-    <b>{catalog.total} 张 · {patch}</b>
-    {!catalog.total ? <p>没有卡表也能看双方数量。导入后可识别牌名和费用。</p>
-      : <p>按副本映射 {deck.mapped} · 缺失 {deck.missing} · 冲突 {deck.ambiguous}</p>}
+    <h2>本地卡库 {!ready && <span data-warning={catalog.total > 0}
+      title={!catalog.total ? patch : undefined}>{catalog.total ? '待核对' : '待导入'}</span>}</h2>
+    {catalog.total ? <b>{catalog.total} 张 · {patch}</b>
+      : <p>没有卡表也能看双方数量。导入后可识别牌名和费用。</p>}
+    {!!catalog.total && !ready && <p>按副本映射 {deck.mapped}
+      {deck.missing > 0 && ` · 缺失 ${deck.missing}`}
+      {deck.ambiguous > 0 && ` · 冲突 ${deck.ambiguous}`}</p>}
     {!!catalog.total && deck.missing > 0 && <p>请导入与当前游戏版本一致的卡表。</p>}
     {deck.ambiguous > 0 && <p>卡牌编号冲突，请核对本地卡库的重复映射。</p>}
   </>
@@ -119,12 +124,12 @@ function CatalogStatus({ data }: SetupProps) {
 
 function DeckStatus({ data }: SetupProps) {
   if (!data) return <>
-    <h2><Layers />本局套牌</h2>
+    <h2>本局套牌</h2>
     <p>等待本机服务，精确概率暂停。</p>
   </>
   const { deck, logs } = data
   if (deck.manual_reference) return <>
-    <h2><Layers />本局套牌 <span>精确概率暂停</span></h2>
+    <h2>本局套牌 <span data-warning="true">精确概率暂停</span></h2>
     <b>已手选 · 余牌仅供参考</b>
     <p>悬浮窗按可核对的记录估算。打开「粘贴套牌码」可恢复自动识别。</p>
   </>
@@ -132,13 +137,17 @@ function DeckStatus({ data }: SetupProps) {
   const ready = catalogReady(data)
   const exact = ready && deck.exact && deck.complete && phase === 'live'
   return <>
-    <h2><Layers />本局套牌 <span data-ready={exact}>{exact ? '精确概率可用' : '精确概率暂停'}</span></h2>
-    <b>{deck.received ? `牌表 ${deck.received}/${deck.expected ?? '待确认'} · ${deck.complete ? '完整' : '待补全'}` : '尚未识别套牌'}</b>
-    <p>{!deck.received ? '选择套牌并排队后自动识别。只编辑套牌不会切换本局牌表。'
+    <h2>本局套牌 <span data-warning={!exact && deck.received > 0}>
+      {exact ? '精确概率可用' : '精确概率暂停'}</span></h2>
+    {!!deck.received && <b>牌表 {deck.received}/{deck.expected ?? '待确认'}{!deck.complete && ' · 待补全'}</b>}
+    {exact ? <details>
+      <summary>概率说明</summary>
+      <p>有余牌时显示下一抽和未来 2 至 10 抽的均匀抽取概率。</p>
+    </details> : <p>
+      {!deck.received ? '选择套牌并排队后自动识别，仅编辑不会切换。'
       : !ready ? '卡表缺失或有冲突，暂不计算逐牌概率。'
       : !deck.complete ? '等待完整牌表。若持续缺失，请重新选择套牌并排队。'
-      : exact ? '有余牌时显示下一抽和未来 2 至 10 抽的均匀抽取概率。'
-      : phase !== 'live' ? '等待日志同步和有效对局。' : '等待换牌结束、有效行动选项及可核实的牌库数量。'}</p>
+      : phase !== 'live' ? '等待日志同步和有效对局。' : '等待换牌结束、有效行动选项及可核实的牌库数量。'}</p>}
   </>
 }
 
@@ -154,12 +163,12 @@ export function DiagnosticsSummary({ data, api = '', refresh }: SetupProps & { a
   </section>
 }
 
-export function AppMark({ size = 48 }: { size?: number }) {
+export function AppMark({ size = 38 }: { size?: number }) {
   return <svg aria-hidden="true" viewBox="0 0 48 48" width={size} height={size} fill="none">
-    <rect x="2" y="11" width="25" height="32" rx="5" transform="rotate(-12 2 11)" fill="#5182b9" />
+    <rect x="2" y="11" width="25" height="32" rx="5" transform="rotate(-12 2 11)" fill="var(--selected)" opacity=".48" />
     <rect x="19" y="4" width="25" height="34" rx="5" transform="rotate(7 19 4)"
-      fill="#aad5ff" stroke="#0d1119" strokeWidth="2" />
-    <path d="m30 13 6 10-9 8-5-10Z" fill="#23446b" />
+      fill="var(--selected)" stroke="var(--canvas)" strokeWidth="2" />
+    <path d="m30 13 6 10-9 8-5-10Z" fill="var(--on-selected)" />
   </svg>
 }
 
@@ -177,7 +186,7 @@ export function StartupDiagnostics({ api, controls }: {
           <div className="app-identity">
             <span>HS Copilot</span>
             <span className="service-state" role="status" data-online={!!data}>
-              {data === undefined ? '连接中' : data ? `本机服务在线 · v${data.version}` : '本机服务离线'}
+              {data === undefined ? '连接中' : data ? '本机服务在线' : '本机服务离线'}
             </span>
           </div>
           <h1>构筑记牌器</h1>

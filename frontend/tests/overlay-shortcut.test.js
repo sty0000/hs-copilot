@@ -34,6 +34,14 @@ it('waits for a playable turn before startup and rechecks Alt+A on each snapshot
   const cleanups = []
   try {
     const html = renderToStaticMarkup(React.createElement(Overlay))
+    const header = html.match(/<header class="overlay-titlebar">(.+?)<\/header>/)[1]
+    expect(Array.from(header.matchAll(/<button [^>]*aria-label="([^"]+)"/g), m => m[1])).toEqual([
+      '开包保底', '打开控制台', '最小化悬浮窗', '隐藏悬浮窗', '关闭悬浮窗',
+    ])
+    expect(html.match(/data-log=/g)).toHaveLength(1)
+    expect(html).toContain('服务离线 · 日志未连接')
+    expect(html).toContain('纯记牌模式')
+    expect(html).not.toContain('模型与战术建议已关闭')
     expect(html).not.toContain('重新分析')
     expect(html).not.toContain('本回合决策')
     for (const effect of effects) cleanups.push(effect())

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Activity, AlertTriangle, BookOpen, BrainCircuit, Check, Copy, Gauge, Library, PackageOpen, PanelsTopLeft, Plus, Radio, RefreshCw, Settings2, ShieldCheck, Trash2, Upload } from 'lucide-react'
+import { Activity, AlertTriangle, BookOpen, BrainCircuit, Check, Copy, EyeOff, Gauge, Library, Minus, PackageOpen, PanelsTopLeft, Plus, Radio, RefreshCw, Settings2, ShieldCheck, Trash2, Upload, X } from 'lucide-react'
 import { motion } from 'framer-motion'
 import { TrackerPanel, TurnStrip, type PublicTracker } from './TrackerPanel'
 import { drawScope, useRecentDraws } from './recentDraws'
@@ -16,6 +16,7 @@ import { useReference } from './MatchReference'
 import type { ReferenceChange } from './deckReference'
 import { canAnalyze, LogHealth, logState, turnPause, type LiveState } from './logHealth'
 import './styles.css'
+import './theme.css'
 
 declare global { interface Window { hsCopilot?: {
   overlayPreferences?: (change?: PreferenceChange) => Promise<PreferenceState>
@@ -533,12 +534,37 @@ export function Overlay() {
   const overlayAnalysis = <>{state.completed_steps?.length > 0 && <section className="completed-steps"><span className="eyebrow">真机步序进度</span>{state.completed_steps.map((step: string, index: number) => <div key={`${step}-${index}`}><Check size={12} /> {step}</div>)}</section>}{mode === GATED_MODE && analysis.decision && <GateSummary decision={analysis.decision} />}{mode > 0 && analysis.analysis && <section className="llm-analysis"><ModelAdvice text={analysis.analysis} />{analysis.degraded && <Badge tone="gold">已降级为本地/纯算法</Badge>}</section>}</>
   return <main className="overlay" data-locked={preferences?.locked || undefined}
     style={{ '--tracker-size': (preferences?.font ?? 12) + 'px' } as React.CSSProperties}
-    onMouseEnter={() => window.hsCopilot?.setIgnoreMouseEvents(false)} onMouseLeave={() => window.hsCopilot?.setIgnoreMouseEvents(true)}><header className="overlay-titlebar"><div className="brand"><AppMark size={20} /><span>{preferences?.locked ? '穿透锁 · Alt+L' : 'HS Copilot'}</span></div><div className="header-icons"><Radio size={15} /><span className={`live-dot ${online ? '' : 'offline'}`} /><button onClick={() => setPackOpen(value => !value)} title="开包保底"><PackageOpen size={15} /></button><button onClick={() => window.hsCopilot?.openDashboard()} aria-label="打开控制台"><Settings2 size={15} /></button><div className="window-controls" aria-label="悬浮窗控制"><button onClick={() => window.hsCopilot?.minimizeOverlay()} title="最小化悬浮窗" aria-label="最小化悬浮窗">−</button><button onClick={() => window.hsCopilot?.toggleOverlay()} title="隐藏悬浮窗" aria-label="隐藏悬浮窗">—</button><button className="close-overlay" onClick={() => window.hsCopilot?.closeOverlay()} title="关闭悬浮窗" aria-label="关闭悬浮窗">×</button></div></div></header>
-    <LogHealth online={online} logs={state.log_status} pure={pure} />
-    <label className="tracker-switch"><input type="checkbox" checked={!!state.tracker_only}
-      disabled={switching || !online} onChange={e => void switchTracker(e.target.checked)} />
-      纯记牌模式 <small>{switching ? '切换中' : state.tracker_only ? '模型与战术建议已关闭' : '仅本次服务有效'}</small>
-    </label>
+    onMouseEnter={() => window.hsCopilot?.setIgnoreMouseEvents(false)}
+    onMouseLeave={() => window.hsCopilot?.setIgnoreMouseEvents(true)}>
+    <header className="overlay-titlebar">
+      <div className="brand"><AppMark size={18} /><span>{preferences?.locked ? '穿透锁 · Alt+L' : 'HS Copilot'}</span></div>
+      <div className="header-icons">
+        <button onClick={() => setPackOpen(value => !value)} title="开包保底" aria-label="开包保底"
+          aria-expanded={packVisible}><PackageOpen size={15} /></button>
+        <button onClick={() => window.hsCopilot?.openDashboard()} aria-label="打开控制台" title="打开控制台">
+          <Settings2 size={15} />
+        </button>
+        <div className="window-controls" aria-label="悬浮窗控制">
+          <button onClick={() => window.hsCopilot?.minimizeOverlay()} title="最小化悬浮窗" aria-label="最小化悬浮窗">
+            <Minus size={15} />
+          </button>
+          <button onClick={() => window.hsCopilot?.toggleOverlay()} title="隐藏悬浮窗 · Alt+H" aria-label="隐藏悬浮窗">
+            <EyeOff size={14} />
+          </button>
+          <button className="close-overlay" onClick={() => window.hsCopilot?.closeOverlay()} title="关闭悬浮窗" aria-label="关闭悬浮窗">
+            <X size={15} />
+          </button>
+        </div>
+      </div>
+    </header>
+    <div className="session-strip">
+      <LogHealth online={online} logs={state.log_status} pure={pure} />
+      <label className="tracker-switch" title="开启后停用模型、战术建议和自动复盘，仅本次服务有效">
+        <input type="checkbox" checked={!!state.tracker_only} disabled={switching || !online}
+          onChange={e => void switchTracker(e.target.checked)} />
+        {switching ? '切换中…' : '纯记牌模式'}
+      </label>
+    </div>
     {switchError && <div role="alert" className="notice">切换失败，请确认服务状态</div>}
     <div className="tracker-pinned">
       <TrackerRow tracker={tracker} live={live} ready={ready} />
@@ -558,7 +584,12 @@ export function Overlay() {
     <section className="section-title"><div><span className="eyebrow">TACTICAL ROUTES · {analysis.sources?.join(', ') || '暂无结果'}</span><h2>本回合决策</h2></div><Badge tone={ready ? 'green' : 'gold'}><Activity size={12} /> {ready ? '同步中' : state.game_over ? '已结束' : '已暂停'}</Badge></section>
     <section className="routes">{ready && analysis.routes.map((route, index) => <RouteCard route={route} routeIndex={index} primary={index === 0} key={index} onToggle={toggleStep} />)}</section>
     <details className="arena"><summary>竞技场三选一 · 支持模糊名称</summary><div className="arena-form"><textarea value={arenaText} onChange={event => setArenaText(event.target.value)} placeholder="输入三张卡牌名称，以逗号或换行分隔" /><button onClick={() => void suggestArena()}>评分</button></div>{arenaPicks.map((pick, index) => <p key={index}>{index + 1}. {pick.name} · {Number(pick.score).toFixed(2)} <small>{pick.reasons?.join('、')}</small></p>)}</details></>}
-    <footer>{ready && <div className="shortcut"><kbd>Alt</kbd>+<kbd>A</kbd> 分析</div>}<span className="bug-hint">只读日志与局部图片；未执行客户端操作</span></footer></main>
+    <footer>
+      {ready && <div className="shortcut"><kbd>Alt</kbd>+<kbd>A</kbd> 分析</div>}
+      <span className="bug-hint">{online && !switching && state.tracker_only
+        ? '只读日志 · 模型与战术建议已关闭' : '只读日志与局部图片，不操作游戏'}</span>
+    </footer>
+  </main>
 }
 
 export function Dashboard() {
@@ -622,16 +653,16 @@ export function Dashboard() {
   const probabilities = pack?.golden_pack_policy === 'all_golden' ? pack?.probabilities?.golden : pack?.probabilities?.normal
   return <main className="dashboard">
     <StartupDiagnostics api={API} controls={<>
-    <label className="tracker-switch">
+    <label className="tracker-switch" title="仅本次服务有效，重启后需重新开启">
       <input type="checkbox" checked={trackerMode.pure} disabled={!trackerMode.known || trackerMode.busy}
         onChange={e => void trackerMode.setEnabled(e.target.checked)} />
       纯记牌模式
       <small>{trackerMode.busy ? '切换中' : trackerMode.error ? '服务不可用，已暂停战术功能' :
-        !trackerMode.known ? '正在确认服务状态' : trackerMode.pure ? '分析与复盘已停用 · 仅本次服务' : '开启后停用分析与复盘'}</small>
+        !trackerMode.known ? '正在确认服务状态' : trackerMode.pure ? '本次停用分析与复盘' : '开启后停用分析与复盘'}</small>
     </label>
     {typeof window !== 'undefined' && window.hsCopilot
-      ? <button className="primary-btn" onClick={() => window.hsCopilot?.toggleOverlay()}>
-          <PanelsTopLeft size={17} aria-hidden="true" /> 显示 / 隐藏悬浮窗 <kbd>Alt+H</kbd>
+      ? <button className="primary-btn" title="显示或隐藏悬浮窗" onClick={() => window.hsCopilot?.toggleOverlay()}>
+          <PanelsTopLeft size={17} aria-hidden="true" /> 切换悬浮窗 <kbd>Alt+H</kbd>
         </button>
       : <a className="primary-btn" href="#/overlay"><PanelsTopLeft size={17} aria-hidden="true" /> 查看悬浮窗</a>}
     </>} />
