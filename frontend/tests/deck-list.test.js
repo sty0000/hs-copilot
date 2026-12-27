@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, expect, it, vi } from 'vitest'
-import { TrackerPanel } from '../src/TrackerPanel'
+import { fitsSingleColumn, TrackerPanel } from '../src/TrackerPanel'
 
 function fixture(kinds = 15) {
   const size = kinds === 15 ? 22 : kinds
@@ -48,6 +48,40 @@ it('counts depleted rows when the user chooses to show them', () => {
   expect(render(tracker)).toContain('--deck-rows:19')
   vi.stubGlobal('localStorage', { getItem: key => key === 'hs-copilot.depleted.v1' ? 'show' : null })
   expect(render(tracker)).toContain('--deck-rows:20')
+})
+
+it('uses full-width rows for short pinned decks and keeps large decks in two columns', () => {
+  const page = render(fixture(), { pinned: true })
+  expect(page).toContain('data-single="true"')
+  expect(page).toContain('--deck-rows:15')
+  expect(page.match(/class="single-copy">×1/g)).toHaveLength(8)
+  expect(page.match(/<b>×2/g)).toHaveLength(7)
+  expect(page).toContain('未标数量为 1 张')
+  expect(page).toContain('class="mana-cost">0</span>')
+  expect(page).toContain('class="mana-cost">—</span>')
+  expect(page).not.toContain('先左栏后右栏')
+  expect(render(fixture(16), { pinned: true })).toContain('data-single="true"')
+  const long = render(fixture(17), { pinned: true })
+  expect(long).toContain('--deck-rows:9')
+  expect(long).toContain('先左栏后右栏')
+  expect(long).not.toContain('data-single')
+})
+
+it('does not automatically switch to one column if that would clip the last rows', () => {
+  expect([17, 16, 15, 13, 10].map(n => fitsSingleColumn(n, 550))).toEqual([false, false, false, false, true])
+  expect(fitsSingleColumn(16, 661)).toBe(false)
+  expect(fitsSingleColumn(16, 662)).toBe(true)
+  expect(fitsSingleColumn(17, 720)).toBe(false)
+})
+
+it('respects manual layouts and never adds odds to a stale single column', () => {
+  vi.stubGlobal('localStorage', { getItem: k => k === 'hs-copilot.deck-layout.v1' ? 'single' : null })
+  const page = render(fixture(37), { pinned: true, live: false })
+  expect(page).toContain('--deck-rows:37')
+  expect(page).toContain('上次快照')
+  expect(page).not.toContain('%')
+  vi.stubGlobal('localStorage', { getItem: k => k === 'hs-copilot.deck-layout.v1' ? 'compact' : null })
+  expect(render(fixture(7), { pinned: true })).toContain('--deck-rows:4')
 })
 
 function adjustable() {

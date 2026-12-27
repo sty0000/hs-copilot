@@ -309,23 +309,22 @@ export function hasTrackerSnapshot(tracker?: OverlayTracker) {
 export function TrackerRow({ tracker, live, ready }: { tracker: OverlayTracker; live: boolean; ready: boolean }) {
   const counts = tracker.zone_counts
   const snapshot = counts || tracker.own_played_count != null || tracker.opponent_played_count != null
+  function side(name: string, hand?: number | null, deck?: number | null, played?: number | null) {
+    return <section aria-label={name}>
+      <b>{name}</b>
+      <dl>
+        <div><dt>手牌</dt><dd>{publicCount(hand)}</dd></div>
+        <div><dt>牌库</dt><dd>{publicCount(deck)}</dd></div>
+        <div><dt>已打出</dt><dd>{publicCount(played)}</dd></div>
+      </dl>
+    </section>
+  }
   return <section className="tracker-row" aria-label="对局追踪">
-    <table className="zone-counts">
-      <thead><tr>
-        <th scope="col">{live ? '当前' : snapshot ? '上次快照' : '待同步'}</th>
-        <th scope="col">手牌</th><th scope="col">牌库</th><th scope="col">已打出</th>
-      </tr></thead>
-      <tbody>
-        <tr><th scope="row">己方</th>
-          <td>{publicCount(counts?.own_hand)}</td><td>{publicCount(counts?.own_deck)}</td>
-          <td>{publicCount(tracker.own_played_count)}</td>
-        </tr>
-        <tr><th scope="row">对手</th>
-          <td>{publicCount(counts?.opponent_hand)}</td><td>{publicCount(counts?.opponent_deck)}</td>
-          <td>{publicCount(tracker.opponent_played_count)}</td>
-        </tr>
-      </tbody>
-    </table>
+    {!live && <small className="snapshot-label">{snapshot ? '上次快照' : '待同步'}</small>}
+    <section className="zone-counts" aria-label="双方数量">
+      {side('己方', counts?.own_hand, counts?.own_deck, tracker.own_played_count)}
+      {side('对手', counts?.opponent_hand, counts?.opponent_deck, tracker.opponent_played_count)}
+    </section>
     {live && ready && tracker.candidate_coverage && <div><span className="eyebrow">候选覆盖</span><strong>{tracker.candidate_coverage}</strong></div>}
     {live && ready && tracker.gate3?.status && tracker.gate3.status !== 'not_run' && <div><span className="eyebrow">Gate 3</span><strong>{tracker.gate3?.reranked ? '已重排' : tracker.gate3?.status}</strong></div>}
   </section>

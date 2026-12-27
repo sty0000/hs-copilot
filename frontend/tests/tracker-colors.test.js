@@ -3,12 +3,14 @@ import { expect, it } from 'vitest'
 
 const read = file => readFileSync(new URL(file, import.meta.url), 'utf8')
 const theme = read('../src/theme.css')
-const colors = Object.fromEntries([...theme.matchAll(/--([\w-]+):\s*(#[\da-f]{6});/gi)]
+const palette = css => Object.fromEntries([...css.matchAll(/--([\w-]+):\s*(#[\da-f]{6});/gi)]
   .map(([, name, hex]) => [name, hex]))
+const base = palette(theme.match(/:root\s*\{([^}]+)\}/)[1])
+const colors = { ...base, ...palette(theme.match(/main\.overlay\s*\{\s*--[^}]+\}/)[0]) }
 
 it('uses the same window background before and after the dashboard loads', () => {
-  expect(read('../index.html')).toContain(`name="theme-color" content="${colors.canvas}"`)
-  expect(read('../electron/main.cjs')).toContain(`backgroundColor: '${colors.canvas}'`)
+  expect(read('../index.html')).toContain(`name="theme-color" content="${base.canvas}"`)
+  expect(read('../electron/main.cjs')).toContain(`backgroundColor: '${base.canvas}'`)
 })
 
 // Simulate the entire overlay composited over a dark or bright play area.
@@ -23,6 +25,8 @@ function luminance(hex, opacity, scene) {
 it.each([
   ['ink', 'canvas'], ['subtle', 'canvas'], ['subtle', 'surface'],
   ['self', 'surface'], ['opponent', 'surface'], ['secondary', 'raised'],
+  ['mana-ink', 'mana'], ['self', 'self-bg'], ['opponent', 'opponent-bg'],
+  ['secondary', 'self-bg'], ['secondary', 'opponent-bg'], ['link', 'hover'],
   ['muted', 'hover'], ['link', 'raised'], ['link', 'accent-dark'],
   ['draw', 'draw-bg'], ['problem', 'alert-bg'], ['on-selected', 'selected'],
 ])('keeps %s legible on %s at full and 0.8 opacity', (text, surface) => {
