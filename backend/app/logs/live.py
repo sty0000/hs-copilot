@@ -108,13 +108,15 @@ class LiveLogs:
             if session_changed or self.watcher.power_reset:
                 self._outcomes = OutcomeCursor()
                 self.adapter.reset()
+                # The old start no longer bounds incoming queues. Power.log
+                # can stay empty for several polls before the next start.
+                self._queue_window = None
+                self._allow_append = False
                 # Decks.log can outlive Power.log. Only a new session clears
                 # the last game boundary used to validate a pending selection.
                 if session_changed:
                     self._deck_in_play = None
-                    self._queue_window = None
                     self._ended_at = None
-                    self._allow_append = False
                     self._selected_at = None
                     self.modes.reset()
                 self._session = self.watcher.active_session

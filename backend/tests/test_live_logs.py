@@ -625,7 +625,7 @@ async def test_two_games_distinguish_new_queue_from_reopened_file(power, deliver
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("delivery", [
-    "batch", "late", "split_code", "after_end", "before_start", "rotate", "rotate_batch",
+    "batch", "late", "split_code", "after_end", "before_start", "rotate", "rotate_batch", "empty_rotation",
 ])
 @pytest.mark.parametrize("selection", [None, "01:03:00", "01:04:00", "01:05:00", "01:06:01"])
 async def test_two_games_require_a_queue_between_end_and_start(power, delivery, selection):
@@ -634,7 +634,7 @@ async def test_two_games_require_a_queue_between_end_and_start(power, delivery, 
                    + local_action())
     end = record("TAG_CHANGE Entity=1 tag=STATE value=COMPLETE").replace("01:02:03", "01:04:00")
     second = game.replace("01:02:03", "01:06:00")
-    split = delivery in {"after_end", "before_start", "rotate", "rotate_batch"}
+    split = delivery in {"after_end", "before_start", "rotate", "rotate_batch", "empty_rotation"}
     power.write_text(game + end + ("" if split else second), encoding="utf8")
     decks = power.with_name("Decks.log")
 
@@ -647,6 +647,15 @@ async def test_two_games_require_a_queue_between_end_and_start(power, delivery, 
         return ["OWN" if i == 1 else f"C{i}" for i in ids]
 
     logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter(), resolve)
+    if delivery == "empty_rotation":
+        # A finished game with a previous queue window, followed by a poll
+        # between truncation and CREATE_GAME. Decks.log can lead Power.log.
+        earlier = game.replace("01:02:03", "00:45:00") + end.replace("01:04:00", "00:55:00")
+        power.write_text(earlier + game + end, encoding="utf8")
+        await logs.poll()
+        power.write_bytes(b"")
+        await logs.poll()
+        assert logs.watcher.power_reset
     if delivery in {"late", "after_end", "rotate"}:
         await logs.poll()
     history = queue("01:01:00", 17, 30)
@@ -662,6 +671,8 @@ async def test_two_games_require_a_queue_between_end_and_start(power, delivery, 
         decks.write_text(history, encoding="utf8")
     await logs.poll()
     if split:
+        if delivery == "empty_rotation":
+            assert_no_odds(state_snapshot(logs.adapter, logs.modes)["live_tracker"]["remaining_deck"])
         with power.open("w" if delivery.startswith("rotate") else "a", encoding="utf8") as handle:
             handle.write(second)
         await logs.poll()
