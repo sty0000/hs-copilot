@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -13,6 +14,13 @@ from .parsers import LogModeAdapter
 from .watcher import HearthstoneLogWatcher
 
 STALE_AFTER_SECONDS = 30
+_CLOCK = re.compile(r"^[DIEW] ((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,9}))? ")
+
+
+def _clock(line: str) -> str | None:
+    """Compare same-day log clocks without rounding fractional seconds."""
+    stamp = _CLOCK.match(line.lstrip("\ufeff"))
+    return stamp[1] + (stamp[2] or "").ljust(9, "0") if stamp else None
 
 
 class LiveLogs:
@@ -26,6 +34,10 @@ class LiveLogs:
         self._lock = asyncio.Lock()
         self._session: Path | None = None
         self._deck_in_play = None
+        self._ended_at: str | None = None
+        self._allow_append = False
+        self._queue_window: tuple[str | None, str | None] | None = None
+        self._selected_at: str | None = None
         self.last_event_at: float | None = None
         self._connected = False
         self._error = False
@@ -55,6 +67,36 @@ class LiveLogs:
         self.adapter.sync_deck_size(decks.card_ids if decks.complete else [], expected_size=decks.expected_size)
         self.adapter.sync_revision()
 
+    def _selection_matches(self) -> bool:
+        # Power.log and Decks.log have independent cursors. After multiple
+        # starts, even a complete list matching the opening hand can be old.
+        if self._queue_window is None:
+            return True
+        end, start = self._queue_window
+        if self._allow_append and self._selected_at is None:
+            return self.modes.state.decks.ranked_deck_id is not None
+        return bool(end and self._selected_at and start and end < self._selected_at < start)
+
+    def _forget_deck(self) -> None:
+        self._selected_at = None
+        self.modes.reset_deck()
+        self.adapter.state.ranked_deck_id = None
+        self.adapter.state.game_mode = self.modes.state.mode
+
+    def _begin_game(self, line: str) -> None:
+        if self._deck_in_play is not None:
+            self._queue_window = self._ended_at, _clock(line)
+            # Compact replays can prove a new selection by an append to the
+            # same cursor after a known deck and a confirmed end. Always drop
+            # the old object, even if the new selection will repeat its ID.
+            self._allow_append = (self._queue_window == ("", None)
+                                  and self._deck_in_play.ranked_deck_id is not None)
+            if ((self._allow_append and self._deck_in_play is self.modes.state.decks)
+                    or not self._selection_matches()):
+                self._forget_deck()
+        self._ended_at = None
+        self._deck_in_play = self.modes.state.decks
+
     async def poll(self) -> int:
         async with self._lock:
             events = await self.watcher.poll_once()
@@ -63,22 +105,34 @@ class LiveLogs:
             if self.adapter.log_valid_until is not None and time.time() >= self.adapter.log_valid_until:
                 self.adapter.sync_revision()
             session_changed = self._session != self.watcher.active_session
-            # An observed end can be followed by a new queue selection before
-            # Power.log rotates. Its lines have already passed the Decks cursor.
-            queued_next = (self.adapter.state.game_over and self._deck_in_play is not None
-                           and self._deck_in_play is not self.modes.state.decks)
             if session_changed or self.watcher.power_reset:
                 self._outcomes = OutcomeCursor()
-                self._deck_in_play = None
                 self.adapter.reset()
+                # Decks.log can outlive Power.log. Only a new session clears
+                # the last game boundary used to validate a pending selection.
                 if session_changed:
+                    self._deck_in_play = None
+                    self._queue_window = None
+                    self._ended_at = None
+                    self._allow_append = False
+                    self._selected_at = None
                     self.modes.reset()
                 self._session = self.watcher.active_session
                 self.last_event_at = None
-            if self.watcher.deck_reset or (self.watcher.power_reset and not queued_next):
-                self.modes.reset_deck()
-                self.adapter.state.ranked_deck_id = None
-                self.adapter.state.game_mode = self.modes.state.mode
+            if self.watcher.deck_reset:
+                self._forget_deck()
+                self._allow_append = False
+                if self._deck_in_play is not None:
+                    self._deck_in_play = self.modes.state.decks
+            elif self.watcher.power_reset:
+                # A later queue can already have passed the Decks cursor when
+                # we read the finished game. Validate it at the next start.
+                pending = (self._ended_at is not None and (
+                    self._deck_in_play is not self.modes.state.decks
+                    or (self._selected_at and self._ended_at < self._selected_at)
+                ))
+                if not pending:
+                    self._forget_deck()
             # Power.log is consumed before Decks.log. A selection arriving in
             # the same poll as GAME_OVER must not replace the finished game's
             # known deck. On first attach, both logs can contain old history.
@@ -95,10 +149,11 @@ class LiveLogs:
                         if self.adapter.consume_power_line(line):
                             # Reading an old session at startup must not make it fresh.
                             self.last_event_at = event_time
-                        if previous is not self.adapter.state and self._deck_in_play is self.modes.state.decks:
-                            self.modes.reset_deck()
                         if previous is not self.adapter.state:
-                            self._deck_in_play = self.modes.state.decks
+                            self._begin_game(line)
+                        elif not was_over and self.adapter.state.game_over:
+                            # Empty marks an observed untimed end, None means no end.
+                            self._ended_at = _clock(line) or ""
                         if self._on_finish and self._session and (
                                 previous is not self.adapter.state or (not was_over and self.adapter.state.game_over)):
                             finished = self._outcomes.boundary(self.adapter, self._session, line)
@@ -109,14 +164,22 @@ class LiveLogs:
                                     # A storage failure must not drop the remainder of this poll.
                                     logging.warning("Match recording failed (%s)", type(exc).__name__)
                     else:
+                        before = self.modes.state.decks
+                        cards = before.card_ids
                         mode = self.modes.apply(name, line)
+                        if name == "Decks.log" and (mode.decks is not before or mode.decks.card_ids is not cards):
+                            # Use the selection header, never the last card or a later editor line.
+                            self._selected_at = _clock(line)
                         self.adapter.state.game_mode = mode.mode
                         self.adapter.state.ranked_deck_id = mode.decks.ranked_deck_id
                 except (ValueError, TypeError, LookupError, AttributeError):
                     if name == "Power.log":
                         self.adapter.parse_error = True
                     self._error = True
-            if self.watcher.deck_reset or self.watcher.power_reset or any(name == "Decks.log" for name, _, _ in events):
+            deck_updated = any(name == "Decks.log" for name, _, _ in events)
+            if deck_updated and not self.adapter.state.game_over and not self._selection_matches():
+                self._forget_deck()
+            if self.watcher.deck_reset or self.watcher.power_reset or deck_updated:
                 self.refresh_deck()
             elif events:
                 decks = self.modes.state.decks

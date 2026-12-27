@@ -562,6 +562,124 @@ async def test_next_queue_survives_power_rotation_after_game_end(power):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["batch", "split", "after_end", "late", "cards_only"])
+async def test_two_games_cannot_share_an_untimed_deck_selection(power, delivery):
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter())
+    decks = power.with_name("Decks.log")
+    first = b"selectedDeckId=old DeckSize=30\n" + b"CardID=C\n" * 30
+    if delivery == "cards_only":
+        first = b'{"cards":[{"id":"C","count":30}]}\n'
+    power.write_bytes(b"GAME_START match_id=one\nGAME_OVER\n")
+    if delivery in {"after_end", "late"}:
+        await logs.poll()
+    if delivery != "late":
+        decks.write_bytes(first)
+    if delivery in {"split", "after_end"}:
+        await logs.poll()
+    with power.open("ab") as handle:
+        handle.write(b"GAME_START match_id=two\nDRAW entity_id=8 card_id=C\n")
+    await logs.poll()
+    if delivery == "late":
+        decks.write_bytes(first)
+        await logs.poll()
+    snapshot = state_snapshot(logs.adapter, logs.modes)
+    assert snapshot["ranked_deck_id"] is None
+    deck = snapshot["live_tracker"]["remaining_deck"]
+    assert not deck["cards"]
+    assert_no_odds(deck)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["appended", "appended_rotate", "reopened", "reopened_late"])
+async def test_two_games_distinguish_new_queue_from_reopened_file(power, delivery):
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter())
+    decks = power.with_name("Decks.log")
+    first = b"selectedDeckId=old DeckSize=30\n" + b"CardID=C\n" * 30
+    decks.write_bytes(first)
+    power.write_bytes(b"GAME_START match_id=one\nGAME_OVER\n")
+    await logs.poll()
+    if delivery == "reopened":
+        decks.rename(power.with_name("Decks.old"))
+        await logs.poll()
+        decks.write_bytes(first)
+        await logs.poll()
+    elif delivery.startswith("appended"):
+        with decks.open("ab") as handle:
+            handle.write(first.replace(b"old", b"new"))
+    with power.open("wb" if delivery == "appended_rotate" else "ab") as handle:
+        handle.write(b"GAME_START match_id=two\nDRAW entity_id=8 card_id=C\n")
+    await logs.poll()
+    if delivery == "reopened_late":
+        decks.rename(power.with_name("Decks.old"))
+        await logs.poll()
+        decks.write_bytes(first)
+        await logs.poll()
+    snapshot = state_snapshot(logs.adapter, logs.modes)
+    deck = snapshot["live_tracker"]["remaining_deck"]
+    if delivery.startswith("appended"):
+        assert snapshot["ranked_deck_id"] == "new" and deck["exact"]
+    else:
+        assert snapshot["ranked_deck_id"] is None
+        assert_no_odds(deck)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", [
+    "batch", "late", "split_code", "after_end", "before_start", "rotate", "rotate_batch",
+])
+@pytest.mark.parametrize("selection", [None, "01:03:00", "01:04:00", "01:05:00", "01:06:01"])
+async def test_two_games_require_a_queue_between_end_and_start(power, delivery, selection):
+    # Both decks have the same visible opening card and the same number of slots.
+    game = "".join(opening() + [line for i in range(7, 36) for line in entity(i, "", CONTROLLER=2, ZONE="DECK")]
+                   + local_action())
+    end = record("TAG_CHANGE Entity=1 tag=STATE value=COMPLETE").replace("01:02:03", "01:04:00")
+    second = game.replace("01:02:03", "01:06:00")
+    split = delivery in {"after_end", "before_start", "rotate", "rotate_batch"}
+    power.write_text(game + end + ("" if split else second), encoding="utf8")
+    decks = power.with_name("Decks.log")
+
+    def queue(at, deck_id, last):
+        code = DeckCodec.encode([*range(1, 30), last], [42])
+        lines = ["Finding Game With Deck:", "### demo", f"# Deck ID: {deck_id}", code]
+        return "".join(f"D {at}.0000000 {line}\n" for line in lines)
+
+    def resolve(ids):
+        return ["OWN" if i == 1 else f"C{i}" for i in ids]
+
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter(), resolve)
+    if delivery in {"late", "after_end", "rotate"}:
+        await logs.poll()
+    history = queue("01:01:00", 17, 30)
+    if selection:
+        history += queue(selection, 18, 31)
+    if delivery == "split_code":
+        decks.write_text(history[:-6], encoding="utf8")
+        await logs.poll()
+        assert_no_odds(state_snapshot(logs.adapter, logs.modes)["live_tracker"]["remaining_deck"])
+        with decks.open("a", encoding="utf8") as handle:
+            handle.write(history[-6:])
+    else:
+        decks.write_text(history, encoding="utf8")
+    await logs.poll()
+    if split:
+        with power.open("w" if delivery.startswith("rotate") else "a", encoding="utf8") as handle:
+            handle.write(second)
+        await logs.poll()
+    assert await logs.poll() == 0
+    snapshot = state_snapshot(logs.adapter, logs.modes)
+    tracker = snapshot["live_tracker"]
+    assert tracker["zone_counts"]["own_deck"] == 29
+    deck = tracker["remaining_deck"]
+    if selection == "01:05:00":
+        assert snapshot["ranked_deck_id"] == "18"
+        assert deck["exact"] and {row["card_id"] for row in deck["cards"]} == set(resolve([*range(2, 30), 31]))
+    else:
+        assert snapshot["ranked_deck_id"] is None
+        assert not deck["cards"] and not tracker["draw_odds"]
+        assert_no_odds(deck)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("rotate", [False, True])
 async def test_new_power_game_cannot_reuse_previous_deck(power, rotate):
     power.write_bytes(b"GAME_START match_id=a\n")
