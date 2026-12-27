@@ -8,7 +8,7 @@ from pathlib import Path
 from hslog import tokens
 
 from app.game import StreamingStateAdapter
-from app.game.powerlog import LOG_RECORD
+from app.game.powerlog import LOG_RECORD, spectator_marker
 
 _STAMP = re.compile(r"^[DWE] ((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?) ")
 _RESULTS = {"won": "win", "win": "win", "lost": "loss", "loss": "loss",
@@ -29,8 +29,7 @@ class OutcomeCursor:
         if adapter.parse_error:
             return None
         stamp = _STAMP.match(line)
-        if tokens.SPECTATOR_MODE_TOKEN in line[:48]:
-            marker = line.partition(tokens.SPECTATOR_MODE_TOKEN)[2].strip()
+        if (marker := spectator_marker(line)) is not None:
             if marker in (tokens.SPECTATOR_MODE_BEGIN_FIRST, tokens.SPECTATOR_MODE_BEGIN_SECOND):
                 if source == "spectator":
                     self._key, self._source = previous, source

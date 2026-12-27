@@ -1,10 +1,8 @@
 """Measure live projection scope at option boundaries without running analysis."""
 from collections import Counter
 
-from hslog import tokens
-
 from .engine import StreamingStateAdapter, can_act
-from .powerlog import LOG_RECORD
+from .powerlog import LOG_RECORD, spectator_marker
 from .replay_groups import is_end
 
 
@@ -25,7 +23,7 @@ def option_counts(lines: list[str]) -> Counter[str]:
     counts: Counter[str] = Counter()
     pending = False
     for line in lines:
-        if tokens.SPECTATOR_MODE_TOKEN in line[:48]:
+        if spectator_marker(line) is not None:
             if pending:
                 counts[_status(adapter)] += 1
             adapter.consume_power_line(line)

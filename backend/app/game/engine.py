@@ -10,7 +10,7 @@ from enum import Enum
 from typing import Any, Iterable
 
 from hearthstone.enums import BlockType, CardType, ChoiceType, GameTag as T, Mulligan, OptionType, PlayState, State, Zone
-from hslog import packets, tokens
+from hslog import packets
 from hslog.parser import LogParser
 from hslog.player import PlayerReference, coerce_to_entity_id
 
@@ -20,6 +20,7 @@ from .live_projection import LiveEvidence
 from .matchup import MatchupEvidence
 from .tracker import TrackerCounters
 from .powerlog import KEYWORDS as POWER_KEYWORDS, LOG_RECORD, PARSE_ERRORS, initial_tags
+from .powerlog import SPECTATOR_EXITS, spectator_marker
 
 try:
     from app.core.contracts import CandidateLine, CardCoverage
@@ -467,7 +468,7 @@ class StreamingStateAdapter:
         self.log_valid_until: float | None = None
         self.reset()
 
-    def reset(self, match_id: str | None = None) -> None:
+    def reset(self, match_id: str | None = None, *, spectating: bool = False) -> None:
         # Offline puzzles may default to our turn. A live session never can.
         self.state = GameState(match_id=match_id, current_player="unknown")
         self._turn_evidence = "unknown"
@@ -490,7 +491,7 @@ class StreamingStateAdapter:
         self._awaiting_create = False
         self.live_evidence = LiveEvidence()
         self.matchup = MatchupEvidence()
-        self._spectating = False
+        self._spectating = spectating
         self.parse_error = False
         self.instances = CardInstances()
         self.draw_epoch += 1
@@ -624,9 +625,8 @@ class StreamingStateAdapter:
     def consume_power_line(self, line: str) -> bool:
         """Return whether a game event was consumed, excluding duplicated task-list records."""
         line = line.lstrip("\ufeff").rstrip("\r\n")
-        if tokens.SPECTATOR_MODE_TOKEN in line[:48]:
-            self.reset()
-            self._spectating = not line.endswith((tokens.SPECTATOR_MODE_END_MODE, tokens.SPECTATOR_MODE_END_GAME))
+        if (marker := spectator_marker(line)) is not None:
+            self.reset(spectating=marker not in SPECTATOR_EXITS)
             return False
         if self._spectating:
             return False

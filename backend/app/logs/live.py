@@ -6,15 +6,52 @@ import logging
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 from app.game import StreamingStateAdapter
+from app.game.powerlog import LOG_RECORD, SPECTATOR_EXITS, spectator_marker
 from .outcomes import OutcomeCursor
 from .parsers import DecksLogParser, LogModeAdapter, log_clock
 from .watcher import SESSION_PATTERN, HearthstoneLogWatcher
 
 STALE_AFTER_SECONDS = 30
+
+
+@dataclass
+class _SpectatorWindow:
+    """Only retain time evidence and visibility, never the watched entities."""
+    clock: str | None
+    watching: bool = True
+    ordered: bool = True
+    resumed: bool = False
+
+    def observe(self, line: str, *, exiting: bool = False) -> None:
+        at = log_clock(line)
+        # A restarted cursor can repeat earlier records. Never move the high
+        # water mark back, or certify an exit earlier than a watched event.
+        if not at or (exiting and self.clock and at < self.clock):
+            self.ordered = False
+        if at:
+            self.clock = max(self.clock or at, at)
+
+    @property
+    def exit_clock(self) -> str | None:
+        return self.clock if self.ordered and not self.watching else None
+
+    def skip_replayed_start(self, line: str) -> bool:
+        record = LOG_RECORD.match(line)
+        if not record or record["stream"] != "GameState":
+            return False
+        if self.watching:
+            self.observe(line)
+            return False  # The adapter ignores all records while spectating.
+        # A rotated file can repeat a watched game without its opening
+        # marker. Conflicting clocks cannot erase that earlier evidence.
+        return (self.resumed and record["method"] == "DebugPrintPower"
+                and record["body"].strip() == "CREATE_GAME"
+                and (not self.clock or (log_clock(line) or "") <= self.clock))
 
 
 class LiveLogs:
@@ -33,6 +70,10 @@ class LiveLogs:
         self._queue_window: tuple[str | None, str | None] | None = None
         self._selected_at: str | None = None
         self._started_at: str | None = None
+        # A temporarily inaccessible directory can make the watcher fall back
+        # to a different session. Keep unresolved boundaries independent.
+        self._spectators: dict[Path, _SpectatorWindow] = {}
+        self._spectator: _SpectatorWindow | None = None
         # A Decks cursor can run ahead by several selections. Retain parsed
         # records only, never raw lines or player-supplied deck names.
         self._early: deque[tuple[str, DecksLogParser]] = deque()
@@ -71,6 +112,8 @@ class LiveLogs:
     def _selection_matches(self) -> bool:
         # Power.log and Decks.log have independent cursors. After multiple
         # starts, even a complete list matching the opening hand can be old.
+        if self._spectator is not None and (self._spectator.watching or not self.modes.decks.queue_clock):
+            return False
         if self._queue_window is None:
             return True
         end, start = self._queue_window
@@ -153,8 +196,28 @@ class LiveLogs:
                 chosen = at, parser
         if chosen:
             self._selected_at, parser = chosen
+            if self._spectator and not parser.queue_clock:
+                self._forget_deck()
+                return
             self.modes.adopt_queue(parser)
             self.adapter.state.game_mode = self.modes.state.mode
+
+    def _spectator_boundary(self, marker: str, line: str) -> None:
+        # Resetting for a viewpoint change must not claim the next player's
+        # selection. Leave timed Decks blocks staged until their CREATE_GAME.
+        if self._spectator is None:
+            self._spectator = _SpectatorWindow(self._ended_at or self._started_at)
+            if self._session is not None:
+                self._spectators[self._session] = self._spectator
+        self._spectator.watching = marker not in SPECTATOR_EXITS
+        self._spectator.observe(line, exiting=not self._spectator.watching)
+        self._ended_at = self._spectator.exit_clock
+        self._started_at = None
+        self.last_event_at = None
+        self._allow_append = False
+        self._queue_window = (None, None)
+        self._forget_deck()
+        self._deck_in_play = self.modes.state.decks
 
     def _begin_game(self, line: str) -> None:
         self._started_at = log_clock(line)
@@ -187,7 +250,13 @@ class LiveLogs:
                 self._clock_conflict = False
             if session_changed or self.watcher.power_reset:
                 self._outcomes = OutcomeCursor()
-                self.adapter.reset()
+                # A new cursor in the same session can still be showing a
+                # spectator's game without repeating the initial marker.
+                active = self.watcher.active_session
+                self._spectator = self._spectators.get(active) if active else None
+                if self._spectator:
+                    self._spectator.resumed = True
+                self.adapter.reset(spectating=bool(self._spectator and self._spectator.watching))
                 # The old start no longer bounds incoming queues. Power.log
                 # can stay empty for several polls before the next start.
                 self._queue_window = None
@@ -196,10 +265,10 @@ class LiveLogs:
                 # Decks.log can outlive Power.log. Only a new session clears
                 # the last game boundary used to validate a pending selection.
                 if session_changed:
-                    self._deck_in_play = None
-                    self._ended_at = None
                     self._selected_at = None
                     self.modes.reset()
+                    self._deck_in_play = self.modes.state.decks if self._spectator else None
+                    self._ended_at = self._spectator.exit_clock if self._spectator else None
                 self._session = self.watcher.active_session
                 self.last_event_at = None
             if self.watcher.deck_reset:
@@ -238,16 +307,26 @@ class LiveLogs:
             for i, (name, line, _) in enumerate(events):
                 try:
                     if name == "Power.log":
+                        line = line.lstrip("\ufeff")
+                        if self._spectator and self._started_at is None and self._spectator.skip_replayed_start(line):
+                            continue
                         previous = self.adapter.state
                         was_over = previous.game_over
                         if self.adapter.consume_power_line(line):
                             # Reading an old session at startup must not make it fresh.
                             self.last_event_at = event_time
                         if previous is not self.adapter.state:
-                            self._begin_game(line)
+                            marker = spectator_marker(line)
+                            if marker is not None:
+                                self._spectator_boundary(marker, line)
+                            else:
+                                self._begin_game(line)
                         elif not was_over and self.adapter.state.game_over:
                             # Empty marks an observed untimed end, None means no end.
                             self._ended_at = log_clock(line) or ""
+                            if self._session and self._spectator:
+                                self._spectators.pop(self._session, None)
+                                self._spectator = None
                         if self._on_finish and self._session and (
                                 previous is not self.adapter.state or (not was_over and self.adapter.state.game_over)):
                             finished = self._outcomes.boundary(self.adapter, self._session, line)
