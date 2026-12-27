@@ -40,9 +40,19 @@ class ArenaLogState:
 class DecksLogParser:
     """只读解析 Decks.log 中活动的构筑卡组标识与牌表。"""
 
+    QUEUE_HEADER = "Finding Game With Deck:"
+
     def __init__(self) -> None:
         self.state = DeckLogState()
         self._deck_line = 0
+
+    @property
+    def reading_queue(self) -> bool:
+        return self._deck_line != 0
+
+    @staticmethod
+    def body(line: str) -> str:
+        return re.sub(r"^[DIEW] [\d:.]+\s+", "", line.lstrip("\ufeff").strip())
 
     def parse(self, line: str) -> DeckLogState:
         text = line.strip()
@@ -50,8 +60,8 @@ class DecksLogParser:
             return self.state
         # Only the queue-selection block belongs to the active player. Ignore
         # collection listings, editor previews, and their neighbouring codes.
-        body = re.sub(r"^[DIEW] [\d:.]+\s+", "", text)
-        if body == "Finding Game With Deck:":
+        body = self.body(line)
+        if body == self.QUEUE_HEADER:
             self.state = DeckLogState(complete=False)
             self._deck_line = 1
             return self.state
@@ -217,6 +227,12 @@ class LogModeAdapter:
         if self.state.mode == MODE_RANKED:
             self.state.mode = MODE_UNKNOWN
 
+    def adopt_queue(self, parser: DecksLogParser) -> None:
+        """Resume a selection, including a header whose code is still pending."""
+        self.decks = parser
+        self.state.decks = parser.state
+        self._update_mode(True)
+
     def apply(self, log_name: str, line: str) -> LogModeState:
         if log_name.lower() == "decks.log":
             self.state.decks = self.decks.parse(line)
@@ -235,8 +251,11 @@ class LogModeAdapter:
                     self.state.mode = MODE_RANKED
                 else:
                     self.state.mode = MODE_UNKNOWN
+        self._update_mode(log_name.lower() == "decks.log")
+        return self.state
+
+    def _update_mode(self, deck_changed: bool) -> None:
         if self.state.arena.mode != MODE_UNKNOWN and self.state.arena.draft_status in {"drafting", "redraft", "complete"}:
             self.state.mode = self.state.arena.mode
-        elif log_name.lower() == "decks.log" and self.state.decks.ranked_deck_id:
+        elif deck_changed and self.state.decks.ranked_deck_id:
             self.state.mode = MODE_RANKED
-        return self.state

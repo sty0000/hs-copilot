@@ -690,6 +690,134 @@ async def test_two_games_require_a_queue_between_end_and_start(power, delivery, 
         assert_no_odds(deck)
 
 
+def queued_deck(at, last):
+    code = DeckCodec.encode([*range(1, 30), last], [42])
+    rows = ["Finding Game With Deck:", "### demo", f"# Deck ID: {last}", code]
+    return [f"D {at}.0000000 {row}\n" for row in rows]
+
+
+def append_log(path, *lines):
+    with path.open("a", encoding="utf8") as handle:
+        handle.writelines(lines)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", [
+    "during", "before_power", "batch", "header", "split_code", "no_current", "rotate", "too_soon", "tied",
+    "tie_early", "tie_batch", "tie_late", "overflow", "several",
+])
+async def test_future_queues_do_not_replace_the_active_deck_or_disappear_before_the_next_start(power, delivery):
+    decks = power.with_name("Decks.log")
+    game = "".join(opening() + [line for i in range(7, 36) for line in entity(i, "", CONTROLLER=2, ZONE="DECK")]
+                   + local_action())
+    end = record("TAG_CHANGE Entity=1 tag=STATE value=COMPLETE")
+    def resolve(ids):
+        return ["OWN" if i == 1 else f"C{i}" for i in ids]
+
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter(), resolve)
+
+    async def check(last):
+        await logs.poll()
+        snapshot = state_snapshot(logs.adapter, logs.modes)
+        tracker = snapshot["live_tracker"]
+        deck = tracker["remaining_deck"]
+        assert tracker["zone_counts"]["own_deck"] == 29
+        if last is None:
+            assert snapshot["ranked_deck_id"] is None and not deck["cards"] and not tracker["draw_odds"]
+            assert_no_odds(deck)
+        else:
+            assert snapshot["ranked_deck_id"] == str(last) and deck["exact"]
+            assert {row["card_id"] for row in deck["cards"]} == set(resolve([*range(2, 30), last]))
+            assert all(row["next_draw"] == pytest.approx(1 / 29) for row in deck["cards"])
+
+    # Decks.log advances first, while the previous game is still live in Power.log.
+    first = None if delivery == "no_current" else 30
+    if first:
+        append_log(decks, *queued_deck("01:01:00", first))
+    if delivery not in {"before_power", "batch"}:
+        append_log(power, game)
+        await check(first)
+    stamp = {"too_soon": "01:03:00", "tied": "01:06:00"}.get(delivery, "01:05:00")
+    second = queued_deck(stamp, 31)
+    cut = {"header": 1, "split_code": 3}.get(delivery, 4)
+    append_log(decks, *second[:cut])
+    if delivery == "several":
+        append_log(decks, *queued_deck("01:09:00", 32))
+    if delivery == "before_power":
+        await logs.poll()
+    if delivery in {"before_power", "batch"}:
+        append_log(power, game)
+    await check(first)
+    if delivery == "rotate":
+        decks.write_bytes(b"")
+        await logs.poll()
+        assert logs.watcher.deck_reset
+    if delivery == "overflow":
+        for last in range(40, 56):
+            append_log(decks, *queued_deck("01:05:30", last))
+        await check(first)
+    # The final selection ties the next start. Never fall back to the
+    # cancelled one at 01:05, even when it has already been displayed.
+    if delivery in {"tie_early", "tie_batch"}:
+        append_log(decks, *queued_deck("01:06:00", 33))
+        if delivery == "tie_early":
+            await check(first)
+    append_log(power, end.replace("01:02:03", "01:04:00"), game.replace("01:02:03", "01:06:00"))
+    if delivery == "tie_late":
+        await check(31)
+        append_log(decks, *queued_deck("01:06:00", 33))
+    if cut < 4:
+        await logs.poll()
+        assert_no_odds(state_snapshot(logs.adapter, logs.modes)["live_tracker"]["remaining_deck"])
+        append_log(decks, *second[cut:])
+    expected = 55 if delivery == "overflow" else 31
+    if delivery in {"rotate", "too_soon", "tied", "tie_early", "tie_batch", "tie_late"}:
+        expected = None
+    await check(expected)
+    if delivery != "several":
+        append_log(decks, *queued_deck("01:09:00", 32))
+    await check(expected)
+    append_log(power, end.replace("01:02:03", "01:08:00"))
+    await logs.poll()
+    append_log(power, game.replace("01:02:03", "01:10:00"))
+    await check(32)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["before_power", "batch", "late"])
+async def test_queue_clock_rollback_cannot_certify_a_deck_from_tomorrow(power, delivery):
+    decks = power.with_name("Decks.log")
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter(),
+                    lambda ids: ["OWN" if i == 1 else f"C{i}" for i in ids])
+    game = "".join(opening() + [line for i in range(7, 36) for line in entity(i, "", CONTROLLER=2, ZONE="DECK")]
+                   + local_action()).replace("01:02:03", "23:58:00")
+
+    append_log(decks, *queued_deck("23:57:00", 30))
+    if delivery == "late":
+        power.write_text(game, encoding="utf8")
+        await logs.poll()
+        assert state_snapshot(logs.adapter, logs.modes)["ranked_deck_id"] == "30"
+    append_log(decks, *queued_deck("00:01:00", 31))
+    if delivery == "before_power":
+        await logs.poll()
+    if delivery != "late":
+        power.write_text(game, encoding="utf8")
+    for at in (None, "00:02:00"):
+        if at:
+            append_log(decks, *queued_deck(at, 32))
+        await logs.poll()
+        snapshot = state_snapshot(logs.adapter, logs.modes)
+        tracker = snapshot["live_tracker"]
+        assert snapshot["ranked_deck_id"] is None and not tracker["draw_odds"]
+        assert_no_odds(tracker["remaining_deck"])
+    decks.write_bytes(b"")
+    await logs.poll()
+    assert logs.watcher.deck_reset
+    append_log(decks, *queued_deck("23:57:00", 30))
+    await logs.poll()
+    assert state_snapshot(logs.adapter, logs.modes)["ranked_deck_id"] == "30"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rotate", [False, True])
 async def test_new_power_game_cannot_reuse_previous_deck(power, rotate):
