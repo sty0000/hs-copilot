@@ -517,6 +517,8 @@ class StreamingStateAdapter:
         self._game_entity: int | None = None
         self._zone_snapshot_ready = False
         self._mulligan_offers: dict[int, packets.Choices | None] = {}
+        self._mulligan_bound = False
+        self._opening_pass_confirmed = False
         self.waiting_first_options = False
         self._player_entities: dict[int, int] = {}
         self._my_player_id: int | None = None
@@ -527,8 +529,14 @@ class StreamingStateAdapter:
         """Return confirmed friendly draws in confirmation order, without entity IDs."""
         return [{"seq": seq, "card_id": cid} for seq, cid in self._recent_draws]
 
+    @property
+    def tracker_ready(self) -> bool:
+        """A verified pass can end the mulligan pause for tracking alone."""
+        return (not self.state.game_over and not self.parse_error and not self.awaiting_player
+                and (not self.waiting_first_options or self._opening_pass_confirmed))
+
     def _record_draw(self, card_id: str) -> None:
-        if not (self.state.game_over or self.parse_error or self.awaiting_player or self.waiting_first_options):
+        if self.tracker_ready:
             seq = self._recent_draws[-1][0] + 1 if self._recent_draws else 1
             self._recent_draws.append((seq, card_id))
 
@@ -565,7 +573,7 @@ class StreamingStateAdapter:
             )) if self.manual_reference else None,
             self.mode_epoch, self.parse_error, self.awaiting_player, self.action_player, self.log_health, self._loaded_ids,
             self.deck_unavailable, self.live_evidence.epoch,
-            self._zone_snapshot_ready, self._has_starting_size, self.waiting_first_options,
+            self._zone_snapshot_ready, self._has_starting_size, self.waiting_first_options, self._opening_pass_confirmed,
             self.counters.enemy_fatigue, len(self.counters.plays), len(self.counters.deaths),
             len(self.counters.returns), len(self.graveyard.rows),
             tuple(self.completed_steps[-20:]), self.opponent_evidence(),
@@ -665,8 +673,7 @@ class StreamingStateAdapter:
 
     @property
     def reference_ready(self) -> bool:
-        return (self.tracker_only and self._own_snapshot and not self.awaiting_player
-                and not self.waiting_first_options and not self.parse_error and not self.state.game_over
+        return (self.tracker_only and self._own_snapshot and self.tracker_ready
                 and self.log_health == "live" and not self.deck_unavailable)
 
     @property
@@ -1039,6 +1046,11 @@ class StreamingStateAdapter:
             self._mulligan_offers.clear()
             if offer is None or not self._bind_mulligan(offer):
                 return False
+            self._mulligan_bound = True
+        elif isinstance(packet, packets.Option) and packet.type == OptionType.END_TURN:
+            if not self._confirmed_opening_pass(packet, previous_block):
+                return False
+            self._opening_pass_confirmed = True
         elif isinstance(packet, packets.Option) and packet.optype == "option" and packet.type == OptionType.POWER:
             # Opposing hero powers are also listed with error=REQ_YOUR_TURN.
             # A disabled option is never evidence of the local perspective.
@@ -1083,6 +1095,21 @@ class StreamingStateAdapter:
         else:
             return body == "CREATE_GAME"
         return True
+
+    def _confirmed_opening_pass(self, packet: packets.Option, block) -> bool:
+        # END_TURN has no source. It cannot identify our side or release
+        # action_player. Only accept the first option of a fresh root group.
+        if (not self.waiting_first_options or not self._mulligan_bound
+                or self._turn_evidence != "me" or self.state.current_player != "me"
+                or not self.live_evidence.accepting or not isinstance(block, packets.PacketTree)):
+            return False
+        group = block.packets[-1] if block.packets else None
+        return (isinstance(group, packets.Options) and group.options == [packet]
+                and packet.optype == "option" and packet.id == 0
+                and packet.entity is None and packet.error is None
+                and len(self._player_entities) == 2
+                and all(self._entity_tags.get(eid, {}).get(T.MULLIGAN_STATE) == Mulligan.DONE
+                        for eid in self._player_entities))
 
     def _bind_mulligan(self, offer: packets.Choices) -> bool:
         """A local SendChoices plus a unique complete offer can identify our hand."""
@@ -1143,7 +1170,7 @@ class StreamingStateAdapter:
             self._deck_draws.add(eid)
             # A SHOW_ENTITY can follow the zone change in a later poll. Only
             # bind a pending draw if we knew the perspective at the transition.
-            if (self._zone_snapshot_ready and not self.waiting_first_options
+            if (self._zone_snapshot_ready and self.tracker_ready
                     and self._my_player_id is not None and tags.get(T.CONTROLLER) == self._my_player_id):
                 self._pending_draws.add(eid)
         if tag == T.CONTROLLER and tags.get(tag) and tags[tag] != value:
@@ -1171,6 +1198,13 @@ class StreamingStateAdapter:
             if self._turn_entity is not None and eid != self._turn_entity:
                 self._flag_ahead = True
             self._turn_entity = eid
+        if (tag == T.MULLIGAN_STATE and eid in self._player_entities
+                and tags.get(tag) == Mulligan.DONE and value != Mulligan.DONE):
+            # Re-entering the mulligan invalidates the previous acknowledgement.
+            self._mulligan_bound = self._opening_pass_confirmed = False
+            self._pending_draws.clear()
+            self._recent_draws.clear()
+            self.draw_epoch += 1
         tags[tag] = value
         if tag in (T.ZONE, T.CONTROLLER):
             self._observe_play(eid, self._hslog_parser._parsing_state.current_block)
@@ -1207,8 +1241,7 @@ class StreamingStateAdapter:
         tags = self._entity_tags.get(eid, {})
         if eid in self._player_entities:
             own = self._player_entities[eid] == self._my_player_id
-            # A missing SendChoices must not bypass the pause. Once a mulligan
-            # is observed, only a usable local option after DONE can release it.
+            # Only a usable local POWER after DONE can release the action gate.
             if own and T.MULLIGAN_STATE in tags and tags[T.MULLIGAN_STATE] != Mulligan.DONE:
                 self.waiting_first_options = True
             # The two flags can change in either order, even across polls.

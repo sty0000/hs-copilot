@@ -2,11 +2,13 @@
 import json
 
 import pytest
+from fastapi import HTTPException
 
+from app.analysis_state import AnalysisTicket
 from app.game import StreamingStateAdapter
 from app.logs import LogModeAdapter
 from app.routes_phase3a import state_snapshot
-from test_live_logs import entity, local_action, record
+from test_live_logs import assert_no_odds, entity, local_action, record
 
 
 def offer(number, player, choices, maximum=3):
@@ -116,3 +118,103 @@ def test_early_options_cannot_skip_an_unfinished_mulligan(ack, phase):
     for line in local_action():
         adapter.consume_power_line(line)
     assert adapter.action_player == "me" and state_snapshot(adapter, modes)["live_tracker"]["remaining_deck"]["exact"]
+
+
+END_TURN = "option 0 type=END_TURN mainEntity="
+DISABLED_POWER = "option 1 type=POWER mainEntity=6 error=REQ_ENOUGH_MANA errorParam=2"
+
+
+def test_pass_only_opening_confirms_the_deck_without_authorizing_analysis():
+    adapter, modes = ready_game()
+    adapter.log_health = "live"
+    for line in [
+        *offer(2, 3, (6, 7, 8)), send(2),
+        # Exchange LOCAL_8 for NEXT. A replacement is not a recent draw.
+        record("TAG_CHANGE Entity=9 tag=ZONE value=HAND"),
+        record("SHOW_ENTITY - Updating Entity=9 CardID=NEXT"),
+        record("TAG_CHANGE Entity=8 tag=ZONE value=DECK"),
+        record("TAG_CHANGE Entity=2 tag=MULLIGAN_STATE value=DONE"),
+        record("TAG_CHANGE Entity=3 tag=MULLIGAN_STATE value=DONE"),
+        record("id=2", "DebugPrintOptions"),
+    ]:
+        adapter.consume_power_line(line)
+    before = state_snapshot(adapter, modes)
+    assert_no_odds(before["live_tracker"]["remaining_deck"])
+    assert not adapter.reference_ready
+    for body in (END_TURN, DISABLED_POWER):
+        adapter.consume_power_line(record(body, "DebugPrintOptions"))
+        snapshot = state_snapshot(adapter, modes)
+        assert snapshot["state_revision"] > before["state_revision"]
+        assert snapshot["current_player"] == "unknown" and adapter.reference_ready
+        assert "PRIVATE_TEST" not in json.dumps(snapshot)
+        tracker = snapshot["live_tracker"]
+        deck = tracker["remaining_deck"]
+        assert deck["exact"] and deck["depleted"] == ["LOCAL_6", "LOCAL_7", "NEXT"]
+        assert {c["card_id"]: c["next_draw"] for c in deck["cards"]} == {"LAST": 0.5, "LOCAL_8": 0.5}
+        assert tracker["draw_odds"]["1"]["2"] == 1 and not tracker["recent_draws"]
+
+    adapter.consume_power_line(record("TAG_CHANGE Entity=10 tag=ZONE value=HAND"))
+    adapter.consume_power_line(record("SHOW_ENTITY - Updating Entity=10 CardID=LAST"))
+    assert state_snapshot(adapter, modes)["live_tracker"]["recent_draws"] == [{"seq": 1, "card_id": "LAST"}]
+    adapter.tracker_only = False
+    with pytest.raises(HTTPException) as exc:
+        AnalysisTicket.begin(adapter, state_snapshot(adapter, modes), None)
+    assert exc.value.status_code == 409 and adapter.action_player == "unknown"
+    for line in local_action():
+        adapter.consume_power_line(line)
+    assert adapter.action_player == "me"
+    adapter.consume_power_line(record("CREATE_GAME"))
+    fresh = state_snapshot(adapter, modes)["live_tracker"]
+    assert_no_odds(fresh["remaining_deck"])
+    assert not fresh["recent_draws"]
+
+
+def test_end_turn_cannot_reuse_a_previous_mulligan_after_input_resumes():
+    adapter, modes = ready_game()
+    options = [record("id=2", "DebugPrintOptions"), record(END_TURN, "DebugPrintOptions")]
+    done = record("TAG_CHANGE Entity=3 tag=MULLIGAN_STATE value=DONE")
+    for line in [*offer(2, 3, (6, 7, 8)), send(2),
+                 record("TAG_CHANGE Entity=2 tag=MULLIGAN_STATE value=DONE"), done, *options]:
+        adapter.consume_power_line(line)
+    assert state_snapshot(adapter, modes)["live_tracker"]["remaining_deck"]["exact"]
+    for line in [record("TAG_CHANGE Entity=3 tag=MULLIGAN_STATE value=INPUT"), done, *options]:
+        adapter.consume_power_line(line)
+        assert_no_odds(state_snapshot(adapter, modes)["live_tracker"]["remaining_deck"])
+
+
+@pytest.mark.parametrize("case", [
+    "unbound", "no_ack", "opponent", "both_active", "waiting", "interrupted", "not_first",
+    "disabled", "wrong_index", "nonempty_entity",
+])
+def test_end_turn_requires_a_fresh_local_opening_after_both_mulligans(case):
+    adapter, modes = ready_game()
+    adapter.log_health = "live"
+    lines = offer(2, 3, (6, 7, 8))
+    if case == "no_ack":
+        lines.extend(local_action())  # Pre-DONE POWER alone does not acknowledge the offer.
+    elif case != "unbound":
+        lines.append(send(2))
+    if case != "waiting":
+        lines.append(record("TAG_CHANGE Entity=2 tag=MULLIGAN_STATE value=DONE"))
+    lines.append(record("TAG_CHANGE Entity=3 tag=MULLIGAN_STATE value=DONE"))
+    if case == "opponent":
+        lines.append(record("TAG_CHANGE Entity=3 tag=CURRENT_PLAYER value=0"))
+    if case in ("opponent", "both_active"):
+        lines.append(record("TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1"))
+    lines.append(record("id=2", "DebugPrintOptions"))
+    if case == "interrupted":
+        lines.append(record("TAG_CHANGE Entity=3 tag=RESOURCES value=1"))
+    if case == "not_first":
+        lines.append(record(DISABLED_POWER, "DebugPrintOptions"))
+    option = {
+        "disabled": END_TURN + " error=REQ_YOUR_TURN errorParam=",
+        "wrong_index": "option 1 type=END_TURN mainEntity=",
+        "nonempty_entity": END_TURN + "6",
+    }.get(case, END_TURN)
+    for line in [*lines, record(option, "DebugPrintOptions")]:
+        adapter.consume_power_line(line)
+    snapshot = state_snapshot(adapter, modes)
+    assert not adapter.parse_error and adapter.awaiting_player == (case == "unbound")
+    assert not adapter.reference_ready and snapshot["current_player"] == "unknown"
+    assert_no_odds(snapshot["live_tracker"]["remaining_deck"])
+    assert "PRIVATE_TEST" not in json.dumps(snapshot)

@@ -52,9 +52,8 @@ def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter,
     size = adapter.public_deck_size
     fresh = (adapter.log_health in (None, "live") and not adapter.deck_unavailable
              and (adapter.log_valid_until is None or time.time() < adapter.log_valid_until))
-    exact = (exact and size is not None and bool(deck.card_ids) and deck.complete and fresh and not adapter.state.game_over
-             and sum(counts.values()) == size
-             and not adapter.awaiting_player and not adapter.waiting_first_options and not adapter.parse_error)
+    exact = (exact and size is not None and bool(deck.card_ids) and deck.complete and fresh
+             and sum(counts.values()) == size and adapter.tracker_ready)
     # Uniform draws depend on the number of copies, not on card identity.
     odds = {
         copies: (hand_probability(copies, size, 1), hand_probability(copies, size, draws))
@@ -95,8 +94,7 @@ def state_snapshot(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter)
     own_played = list(getattr(state, "own_played_cards", state.played_cards))
     opponent_played = list(getattr(state, "opponent_played_cards", []))
     remaining = remaining_deck(adapter, mode_adapter)
-    track_draws = not (adapter.parse_error or adapter.awaiting_player or adapter.waiting_first_options
-                        or state.game_over)
+    track_draws = adapter.tracker_ready
     gated_summary = None if adapter.tracker_only else adapter.last_gated_summary
     if gated_summary is not None and (gated_summary.get("match_id") != state.match_id
                                       or gated_summary.get("state_revision") != revision):
