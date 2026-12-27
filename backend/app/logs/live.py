@@ -122,8 +122,10 @@ class LiveLogs:
             return self.modes.state.decks.ranked_deck_id is not None
         return bool(end and self._selected_at and start and end < self._selected_at < start)
 
-    def _forget_deck(self) -> None:
-        self._selected_at = None
+    def _forget_deck(self, *, rejected_header: str | None = None) -> None:
+        # A rejected timed selection still supersedes older entries. Retain
+        # only its cursor so the second pass cannot revive an untimed prefix.
+        self._selected_at = rejected_header
         self.modes.reset_deck()
         self.adapter.state.ranked_deck_id = None
         self.adapter.state.game_mode = self.modes.state.mode
@@ -176,6 +178,11 @@ class LiveLogs:
         if parser is None:
             return None
         parser.parse(line)
+        # Timed headers can be adopted while their code is still pending.
+        # A later line can invalidate that selection, but never a different
+        # deck already in play while a future queue is being staged.
+        if parser is self.modes.decks and not parser.queue_clock:
+            self._forget_deck(rejected_header=self._selected_at)
         if not parser.reading_queue:
             self._incoming = None
         return self._last_queue_at
@@ -197,8 +204,8 @@ class LiveLogs:
                 chosen = at, parser
         if chosen:
             self._selected_at, parser = chosen
-            if self._spectator and not parser.queue_clock:
-                self._forget_deck()
+            if not parser.queue_clock:
+                self._forget_deck(rejected_header=self._selected_at)
                 return
             self.modes.adopt_queue(parser)
             self.adapter.state.game_mode = self.modes.state.mode
