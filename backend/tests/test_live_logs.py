@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -899,6 +900,86 @@ async def test_old_power_and_unrelated_files_cannot_signal_live(power):
         handle.write("TURN_START turn=4\n")
     await logs.poll()
     assert logs.status()["status"] == "live"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True])
+async def test_completed_poll_wakes_all_sockets_even_during_a_send(power, monkeypatch, failed):
+    logs = LiveLogs(HearthstoneLogWatcher(interval=60), StreamingStateAdapter(), LogModeAdapter())
+    monkeypatch.setattr(main, "app", SimpleNamespace(state=SimpleNamespace(logs=logs)))
+    polled, release = asyncio.Event(), asyncio.Event()
+
+    async def poll():
+        polled.set()
+        if failed:
+            raise OSError("synthetic")
+        logs.adapter.log_health = "live"
+        return 1
+
+    async def snapshot():
+        return logs.adapter.log_health
+
+    monkeypatch.setattr(logs, "poll", poll)
+    monkeypatch.setattr(main, "current_state", snapshot)
+
+    class Socket:
+        def __init__(self, slow):
+            self.slow = slow
+            self.frames = []
+
+        async def accept(self):
+            pass
+
+        async def send_json(self, frame):
+            self.frames.append(frame)
+            if len(self.frames) > 1:
+                raise main.WebSocketDisconnect()
+            if self.slow:
+                await release.wait()
+
+    sockets = [Socket(False), Socket(True)]
+    tasks = [asyncio.create_task(main.events(socket)) for socket in sockets]
+    try:
+        await asyncio.sleep(0)
+        assert all(len(s.frames) == 1 for s in sockets)
+        tasks.append(asyncio.create_task(logs.run()))
+        await asyncio.wait_for(polled.wait(), timeout=2)
+        release.set()
+        # No wall-clock race against the periodic heartbeat. Both clients
+        # must be runnable immediately, including the one finishing its send.
+        await asyncio.sleep(0)
+        assert [s.frames[1:] for s in sockets] == [["error" if failed else "live"]] * 2
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_socket_keeps_sending_when_background_consumer_is_stalled(power, monkeypatch):
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter())
+    monkeypatch.setattr(main, "app", SimpleNamespace(state=SimpleNamespace(logs=logs)))
+
+    async def snapshot():
+        return logs.adapter.state.match_id
+
+    monkeypatch.setattr(main, "current_state", snapshot)
+    frames = []
+
+    class Socket:
+        async def accept(self):
+            pass
+
+        async def send_json(self, frame):
+            frames.append(frame)
+            if len(frames) > 1:
+                raise main.WebSocketDisconnect()
+            # No background ticks. A manual poll should reach the next heartbeat.
+            power.write_bytes(b"GAME_START match_id=manual\nTURN_START turn=5\n")
+            assert await logs.poll() == 2
+
+    await asyncio.wait_for(main.events(Socket()), timeout=3)
+    assert frames == [None, "manual"]
 
 
 def test_lifespan_consumes_without_poll_and_stops_after_shutdown(power, monkeypatch):

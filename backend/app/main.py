@@ -386,7 +386,12 @@ async def events(websocket: WebSocket) -> None:
     await websocket.accept()
     try:
         while True:
+            # Capture before sending so a poll during socket backpressure is not lost.
+            tick = app.state.logs.next_poll
             await websocket.send_json(await current_state())
-            await asyncio.sleep(0.5)
+            # Keep the heartbeat alive even when a filesystem read stalls.
+            with suppress(TimeoutError):
+                async with asyncio.timeout(1):
+                    await tick.wait()
     except (WebSocketDisconnect, RuntimeError):
         return

@@ -63,6 +63,7 @@ class LiveLogs:
         self._outcomes = OutcomeCursor()
         self.watcher, self.adapter, self.modes = watcher, adapter, modes
         self._lock = asyncio.Lock()
+        self.next_poll = asyncio.Event()
         self._session: Path | None = None
         self._deck_in_play = None
         self._ended_at: str | None = None
@@ -401,4 +402,8 @@ class LiveLogs:
                 self.adapter.sync_revision()
                 self.adapter.last_gated_summary = None
                 logging.warning("Log poll failed (%s)", type(exc).__name__)
+            # One shared tick per consumer cycle, including idle and failed reads.
+            # Slow clients catch up to the latest state without queuing log data.
+            self.next_poll.set()
+            self.next_poll = asyncio.Event()
             await asyncio.sleep(self.watcher.interval)
