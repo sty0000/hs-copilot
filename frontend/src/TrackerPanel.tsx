@@ -15,6 +15,8 @@ const sources = { deck: '抽取', returned: '回手', generated: '生成', unkno
 const triggers = { spell: '施法必触发', minion: '下怪必触发', attack: '攻击相关', other: '其他' }
 type Trigger = keyof typeof triggers
 export type PublicTracker = {
+  has_snapshot?: boolean
+  turn_number?: number | null
   manual_reference?: boolean
   zone_counts?: {
     own_hand: number | null
@@ -223,9 +225,10 @@ export function revealTrackerFocus(target: HTMLElement) {
 }
 
 export function TurnStrip({ tracker, turn, live }: { tracker: PublicTracker; turn: number; live: boolean }) {
-  const { elapsed_seconds, board_attack, fatigue } = tracker
+  const { elapsed_seconds, board_attack, fatigue, turn_number = turn } = tracker
   return <div className="turn-strip">
-    <b>第 {turn} 回合 · {live && elapsed_seconds != null ? clock(elapsed_seconds) : '—'}</b>
+    <b>{turn_number == null ? '回合待确认' :
+      <>第 {turn_number} 回合 · {live && elapsed_seconds != null ? clock(elapsed_seconds) : '—'}</>}</b>
     <span title="己方 / 对方随从面板攻击力">场攻 {pair(board_attack)}</span>
     <span title="己方 / 对方疲劳计数">疲劳 {pair(fatigue)}</span>
   </div>

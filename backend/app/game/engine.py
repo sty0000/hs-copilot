@@ -454,6 +454,10 @@ class _DeathWave:
     rows: list[tuple[int | None, str, str | None]] = field(default_factory=list)
 
 
+_GAME_STARTS = frozenset({"GAME_START", "MATCH_START", "CREATE_GAME"})
+_GAME_ENDS = frozenset({"GAME_OVER", "MATCH_END", "GAME_END"})
+
+
 class StreamingStateAdapter:
     """把 hslog Power.log、结构化事件与简化回放收敛为 GameState。"""
 
@@ -524,6 +528,7 @@ class StreamingStateAdapter:
         self._visible_cards: dict[int, Card] = {}
         self._game_entity: int | None = None
         self._zone_snapshot_ready = False
+        self._compact_snapshot_ready = False
         self._mulligan_offers: dict[int, packets.Choices | None] = {}
         self._mulligan_bound = False
         self._opening_pass_confirmed = False
@@ -581,6 +586,7 @@ class StreamingStateAdapter:
             )) if self.manual_reference else None,
             self.mode_epoch, self.parse_error, self.awaiting_player, self.action_player, self.log_health, self._loaded_ids,
             self.deck_unavailable, self.live_evidence.epoch,
+            self._compact_snapshot_ready, self.counters.numbered_turn,
             self._zone_snapshot_ready, self._has_starting_size, self.waiting_first_options, self._opening_pass_confirmed,
             self.counters.enemy_fatigue, len(self.counters.plays), len(self.counters.deaths),
             len(self.counters.returns), len(self.graveyard.rows),
@@ -633,7 +639,7 @@ class StreamingStateAdapter:
         record = LOG_RECORD.match(line)
         if not record:
             event = self._parse_line(line)
-            if self._hslog_parser is not None and event.get("type") in {"GAME_OVER", "GAME_END", "MATCH_END"}:
+            if self._hslog_parser is not None and event.get("type") in _GAME_ENDS:
                 return False  # A simplified event cannot settle a real game.
             consumed = self._apply_event(event)
             if consumed and self._hslog_parser is not None:
@@ -708,7 +714,7 @@ class StreamingStateAdapter:
     def zone_counts(self) -> dict[str, int | None]:
         """Count anonymous slots too. Partial opening dumps cannot establish an empty zone."""
         ready = not (self.awaiting_player or self.parse_error) and (
-            self._zone_snapshot_ready if self._hslog_parser is not None else bool(self.events)
+            self._zone_snapshot_ready if self._hslog_parser is not None else self._compact_snapshot_ready
         )
         return {
             "own_hand": sum(c.zone == "HAND" and c.controller == "me"
@@ -895,12 +901,12 @@ class StreamingStateAdapter:
             amount = int(event.get("amount", event.get("damage", 0)))
             player = event.get("player", "me")
             _deal_hero_damage(self.state, amount, friendly=player in {"me", "self", 1, "1"})
-        elif kind in {"GAME_START", "MATCH_START", "CREATE_GAME"}:
+        elif kind in _GAME_STARTS:
             match_id = _boundary_id(event)
             self.reset(match_id)
             if match_id is None:
                 event = {"type": kind}
-        elif kind in {"GAME_OVER", "MATCH_END", "GAME_END"}:
+        elif kind in _GAME_ENDS:
             # Check identity before changing the live board or redacting an
             # opponent result. A delayed end cannot close the next game.
             if "match_id" in event or "matchId" in event:
@@ -917,6 +923,9 @@ class StreamingStateAdapter:
         if (event.get("player", event.get("controller")) not in {None, "me", "self", 1, "1"}
                 and kind not in {"PLAY_CARD", "CARD_PLAYED"}):
             event = {"type": kind, "player": "opponent"}
+        # A boundary alone cannot establish empty zones. Preserve real counts on settlement.
+        if self._hslog_parser is None and kind not in _GAME_STARTS and not self.state.game_over:
+            self._compact_snapshot_ready = True
         self.events.append(event)
         return True
 
@@ -1520,11 +1529,11 @@ class StreamingStateAdapter:
         if text.startswith("{"):
             payload = json.loads(text)
             kind = str(payload.get("type", payload.get("event", ""))).upper()
-            if kind not in {"GAME_START", "MATCH_START", "CREATE_GAME", "GAME_OVER", "GAME_END", "MATCH_END"}:
+            if kind not in _GAME_STARTS and kind not in _GAME_ENDS:
                 return {"type": ""}
             fields = {key: payload[key] for key in ("match_id", "matchId", "result", "player", "controller")
                       if key in payload}
-            if kind in {"GAME_START", "MATCH_START", "CREATE_GAME"}:
+            if kind in _GAME_STARTS:
                 return {"type": kind, "match_id": _boundary_id(fields)}
             if not isinstance(fields.get("result"), str):
                 fields.pop("result", None)

@@ -15,7 +15,6 @@ TRIGGERS = ("spell", "minion", "attack", "other")
 class TrackerCounters:
     def __init__(self) -> None:
         self.turn_started: float | None = None
-        self.turn: int | None = None
         self.numbered_turn: int | None = None
         # One row per resolved use, not per instance. Never retain event payloads.
         self.plays: list[tuple[int | None, str, str]] = []
@@ -25,10 +24,10 @@ class TrackerCounters:
         self.secrets: dict[int, set[str]] = {}
 
     def start_turn(self, turn: int, *, numbered: bool = True) -> None:
-        self.numbered_turn = turn if numbered and turn > 0 else None
-        if self.turn != turn:
-            self.turn = turn
-            self.turn_started = time.monotonic()
+        confirmed = turn if numbered and turn > 0 else None
+        if self.numbered_turn != confirmed:
+            self.numbered_turn = confirmed
+            self.turn_started = time.monotonic() if confirmed is not None else None
 
     def secret(self, eid: int, active: bool) -> None:
         if active:
@@ -48,9 +47,13 @@ class TrackerCounters:
         if counts["opponent_hand"] is None:
             held, ordered = [], False
         elapsed = None
-        if self.turn_started is not None and not state.game_over:
+        # zone_counts distinguishes a confirmed empty hand (0) from an incomplete snapshot.
+        visible = counts["own_hand"] is not None
+        if visible and self.turn_started is not None and not state.game_over:
             elapsed = max(0, int(time.monotonic() - self.turn_started))
         return {
+            "has_snapshot": visible,
+            "turn_number": self.numbered_turn if visible else None,
             "zone_counts": counts,
             "hand_order_known": ordered,
             "elapsed_seconds": elapsed,
