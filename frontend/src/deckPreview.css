@@ -17,7 +17,7 @@
 .deck-preview-scroll { overflow: auto; max-height: 270px; }
 .deck-result ul { margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr)); gap: 4px 10px; }
 .deck-result li { display: grid; grid-template-columns: 22px 1fr auto; gap: 6px; align-items: center; padding: 6px 8px; border-bottom: 1px solid var(--line); font-size: 13px; overflow-wrap: anywhere; }
-.deck-result li > :first-child { text-align: center; color: var(--link); }
+.deck-result li > :first-child { text-align: center; color: var(--secondary); }
 .deck-result li b { color: var(--primary); }
 @media (max-width: 960px) {
   .deck-preview-body { grid-template-columns: 1fr; }

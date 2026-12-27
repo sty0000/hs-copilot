@@ -15,7 +15,7 @@
   box-shadow: 0 6px 20px #0007; font-size: 13px;
 }
 .card-face header { justify-content: flex-start; gap: 9px; margin-bottom: 6px; }
-.card-face header b { color: var(--selected); white-space: nowrap; }
+.card-face header b { color: var(--secondary); white-space: nowrap; }
 .card-face header strong { font-size: 15px; }
 .card-face header small { margin-left: auto; color: var(--secondary); white-space: nowrap; }
 .face-text { white-space: pre-line; line-height: 1.55; color: var(--ink); }

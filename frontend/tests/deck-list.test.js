@@ -134,6 +134,32 @@ it.each(['table', 'compact'])('shows exhausted originals separately from %s odds
   expect(render(tracker)).not.toMatch(/耗尽样本|显示耗尽牌/)
 })
 
+it('keeps the copy count next to a single recent draw even when zero rows are hidden', () => {
+  const tracker = fixture()
+  const draw = card_id => render(tracker, { draws: [{ seq: 1, card_id }] })
+  expect(draw('C2')).toContain('余 1 张')
+  expect(draw('C1')).toContain('余 2 张')
+  tracker.remaining_deck.depleted = ['GONE']
+  expect(draw('GONE')).toContain('已耗尽')
+  expect(draw('GONE')).not.toContain('×0')
+  expect(draw('OTHER')).not.toContain('已耗尽')
+})
+
+it('does not claim a count for ambiguous, stale or unverified draws', () => {
+  const tracker = fixture()
+  tracker.remaining_deck.depleted = ['GONE']
+  const draws = [{ seq: 1, card_id: 'GONE' }]
+  const count = /已耗尽|余 \d+ 张/
+  expect(render(tracker, { draws, live: false })).not.toMatch(count)
+  expect(render({ ...tracker, manual_reference: true }, { draws })).not.toMatch(count)
+  expect(render(tracker, { draws: [...draws, { seq: 2, card_id: 'C2' }] })).not.toMatch(count)
+  const conflict = { ...tracker.remaining_deck, depleted: ['C2'] }
+  expect(render({ ...tracker, remaining_deck: conflict }, { draws: [{ seq: 1, card_id: 'C2' }] })).not.toMatch(count)
+  tracker.remaining_deck.exact = false
+  expect(render(tracker, { draws })).not.toMatch(count)
+  expect(render(tracker, { draws: [{ seq: 1, card_id: 'C2' }] })).not.toMatch(count)
+})
+
 it('labels an empty deck even with exhausted names visible', () => {
   vi.stubGlobal('localStorage', { getItem: () => 'show' })
   const tracker = fixture(0)

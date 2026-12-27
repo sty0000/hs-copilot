@@ -54,6 +54,17 @@ function odds(value: number | null) {
 const pair = (values?: number[]) => values?.join(' / ') ?? '—'
 const clock = (sec: number) => [Math.floor(sec / 60), sec % 60].map(n => String(n).padStart(2, '0')).join(':')
 
+function recentDrawCount(deck: PublicTracker['remaining_deck'], draws: DrawEvent[]) {
+  if (deck?.exact !== true || draws.length !== 1) return null
+  const id = draws[0].card_id
+  const matches = deck.cards.filter(row => row.card_id === id)
+  // An absent row alone cannot establish depletion, especially for generated cards.
+  if (deck.depleted?.includes(id)) return matches.length ? null : '已耗尽'
+  if (matches.length !== 1) return null
+  const copies = matches[0].remaining
+  return Number.isSafeInteger(copies) && copies > 0 ? `余 ${copies} 张` : null
+}
+
 const horizons = Array.from({ length: 9 }, (_, i) => String(i + 2))
 
 function useDeckSetting(key: string, options: string[], fallback = options[0]) {
@@ -270,6 +281,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
     (row.source === 'HAND' && (row.cause === null || row.cause === 'discard')) ||
     (row.source === 'DECK' && (row.cause === null || row.cause === 'burned')))
   const drawText = recent.map(e => name(e.card_id)).join('、')
+  const drawCount = recentDrawCount(deck, recent)
   const rowStyle = (row: Odds, index: number) => ({
     className: row.remaining === 0 ? 'depleted' : undefined,
     'data-drawn': recent.some(e => e.card_id === row.card_id) || undefined,
@@ -299,7 +311,8 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
     {!pinned && <TurnStrip turn={turn} live={live} tracker={tracker} />}
     {live && <div className="draw-tools">
       <span role="status" title={drawText || undefined}>{drawText
-        ? <strong>刚抽到 · {drawText}</strong> : '悬停查牌 · 点击展开'}</span>
+        ? <><strong>刚抽到 · {drawText}</strong>{drawCount && <small> {drawCount}</small>}</>
+        : '悬停查牌 · 点击展开'}</span>
       {deck?.exact && <label title="按初始牌表显示已无剩余副本的牌">
         <input type="checkbox" checked={include === 'show'}
           onChange={e => chooseDepleted(e.target.checked ? 'show' : 'hide')} />
