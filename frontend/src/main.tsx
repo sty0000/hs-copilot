@@ -21,7 +21,7 @@ declare global { interface Window { hsCopilot?: {
   overlayPreferences?: (change?: PreferenceChange) => Promise<PreferenceState>
   onOverlayPreferences?: (callback: (v: PreferenceState) => void) => () => void
   setAnalysisEnabled: (enabled: boolean) => void
-  localHistory: (enabled?: boolean) => Promise<unknown>
+  localHistory: (enabled?: boolean, matchups?: boolean) => Promise<unknown>
   deckReference: (change?: ReferenceChange) => Promise<unknown>
   coachLog: (id: number, data: ArrayBuffer, game: number, serviceId: string, modeEpoch: number) => Promise<unknown>
   cancelCoach: (id: number) => void

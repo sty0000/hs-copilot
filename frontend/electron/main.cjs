@@ -339,14 +339,15 @@ ipcMain.handle('deck-reference', async (event, change) => {
   }
 })
 
-ipcMain.handle('local-history', async (event, enabled) => {
-  if (!fromDashboard(event) || (enabled !== undefined && typeof enabled !== 'boolean')) {
+ipcMain.handle('local-history', async (event, enabled, matchups) => {
+  if (!fromDashboard(event) || (enabled !== undefined && typeof enabled !== 'boolean') ||
+      (matchups !== undefined && (enabled !== true || typeof matchups !== 'boolean'))) {
     throw new Error('Invalid history request')
   }
   const response = await fetch('http://127.0.0.1:8765/api/tracker/history', {
     redirect: 'error', signal: AbortSignal.timeout(3500),
     headers: { 'Content-Type': 'application/json', 'X-Local-History': 'local' },
-    ...(enabled === undefined ? {} : { method: 'POST', body: JSON.stringify({ enabled }) }),
+    ...(enabled === undefined ? {} : { method: 'POST', body: JSON.stringify({ enabled, matchups }) }),
   })
   if (!response.ok) throw new Error('History unavailable')
   return response.json()

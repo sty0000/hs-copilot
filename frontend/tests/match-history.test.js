@@ -1,12 +1,20 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, expect, it, vi } from 'vitest'
-import { HistoryCard, watchHistory } from '../src/MatchHistory'
+import { HistoryCard, matchupStats, watchHistory } from '../src/MatchHistory'
 
 const data = {
   enabled: false, write_error: false, win_rate: 0.75,
   counts: { win: 3, loss: 1, tie: 2, unknown: 1, spectator: 1 },
   recent: ['tie', 'spectator', 'unknown', 'win', 'loss'],
+}
+const game = { own: 'MAGE', opponent: 'WARRIOR', first: true }
+const group = { ...game, win: 2, loss: 1, tie: 1, unknown: 0 }
+const matchups = {
+  enabled: false,
+  groups: [group, { ...group, first: false, win: 1, loss: 0, tie: 0 },
+    { own: 'DEATHKNIGHT', opponent: null, first: null, win: 0, loss: 0, tie: 1, unknown: 1 }],
+  recent: [{ ...game, outcome: 'win' }, { own: 'DEATHKNIGHT', opponent: null, first: null, outcome: 'unknown' }],
 }
 const render = view => renderToStaticMarkup(React.createElement(HistoryCard, { view, onChange: vi.fn() }))
 const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms)
@@ -96,5 +104,77 @@ it('refuses malformed outcomes, a biased denominator and mismatched write replie
   await tick(5000)
   expect(views.at(-1)).toEqual(data)
   await history.setEnabled(true)
+  expect(views.at(-1)).toBe('unavailable')
+})
+
+it('keeps the breakdown readable after disabling storage and supports pre-matchup servers', () => {
+  expect(render(data)).not.toContain('matchup-switch')
+  const html = render({ ...data, matchups })
+  expect(html).toMatch(/matchup-switch"><input[^>]*disabled=/)
+  expect(html).toContain('只记录新保存的对局')
+  expect(html).toContain('胜率 75.0%')
+  expect(html).toContain('最近 2 局职业对阵')
+  expect(html).toMatch(/data-outcome="win"><strong>胜.*法师.*战士.*先手/)
+  expect(html).toMatch(/data-outcome="unknown"><strong>未知.*死亡骑士.*未知.*顺序未知/)
+  expect(html.match(/value="unknown"/g)).toHaveLength(3)
+  const empty = render({ ...data, enabled: true, matchups: { enabled: true, groups: [], recent: [] } })
+  expect(empty).toContain('暂无已保存的职业对阵')
+  expect(empty).toContain('胜率 —')
+  expect(empty).toContain('胜负共 0 局')
+})
+
+it('combines all three filters, treats unknown separately and excludes ties from the denominator', () => {
+  const stats = filters => matchupStats(matchups.groups, { own: 'all', opponent: 'all', first: 'all', ...filters })
+  expect(stats({ own: 'MAGE', opponent: 'WARRIOR', first: 'first' })).toEqual({
+    totals: { win: 2, loss: 1, tie: 1, unknown: 0 }, decisions: 3, rate: 2 / 3,
+  })
+  expect(stats({ first: 'second' })).toMatchObject({ decisions: 1, rate: 1 })
+  expect(stats({ opponent: 'unknown', first: 'unknown' })).toEqual({
+    totals: { win: 0, loss: 0, tie: 1, unknown: 1 }, decisions: 0, rate: null,
+  })
+  expect(stats({ own: 'HUNTER' })).toMatchObject({ decisions: 0, rate: null })
+  expect(stats({ opponent: 'DRUID' })).toMatchObject({ decisions: 0, rate: null })
+})
+
+it('requires confirmed basic consent, then ignores stale polls and verifies the separate opt-in', async () => {
+  const basic = { ...data, enabled: true, matchups }
+  const full = { ...basic, matchups: { ...matchups, enabled: true } }
+  let delayed
+  const bridge = vi.fn().mockResolvedValueOnce({ ...data, matchups }).mockResolvedValueOnce(basic)
+    .mockImplementationOnce(() => new Promise(resolve => { delayed = resolve })).mockResolvedValue(full)
+  const views = setup(bridge)
+  await tick()
+  await history.setMatchups(true)
+  expect(bridge).toHaveBeenCalledTimes(1)
+  await history.setEnabled(true)
+  await tick(5000)
+  await history.setMatchups(true)
+  delayed(basic)
+  await tick()
+  expect(bridge.mock.calls).toEqual([[undefined], [true], [undefined], [true, true]])
+  expect(views.at(-1)).toEqual(full)
+  await history.setMatchups(false)
+  expect(bridge).toHaveBeenLastCalledWith(true, false)
+  expect(views.at(-1)).toBe('unavailable')
+})
+
+it('writes matchup consent only on explicit browser requests', async () => {
+  const basic = { ...data, enabled: true, matchups }
+  const fetch = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => basic })
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ ...basic, matchups: { ...matchups, enabled: true } }) })
+  const views = setup(undefined, fetch)
+  await tick()
+  await history.setMatchups(true)
+  expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ enabled: true, matchups: true })
+  expect(views.at(-1).matchups.enabled).toBe(true)
+})
+
+it.each([
+  { groups: [{ ...group, own: 'private' }] }, { groups: [{ ...group, opponent: 'constructor' }] },
+  { groups: [{ ...group, first: 1 }] }, { groups: [{ ...group, win: -1 }] },
+  { groups: [group, group] }, { recent: [{ ...game, outcome: 'spectator' }] }, { enabled: true },
+])('refuses malformed or inconsistent matchup data %o', async change => {
+  const views = setup(vi.fn().mockResolvedValue({ ...data, matchups: { ...matchups, ...change } }))
+  await tick()
   expect(views.at(-1)).toBe('unavailable')
 })
