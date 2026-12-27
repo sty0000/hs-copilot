@@ -22,6 +22,11 @@ from .tracker import TrackerCounters
 from .powerlog import KEYWORDS as POWER_KEYWORDS, LOG_RECORD, PARSE_ERRORS, initial_tags
 from .powerlog import SPECTATOR_EXITS, spectator_marker
 
+
+_PLAYER_NAME_RECORD = re.compile(r"^PlayerID=(\d+),\s*PlayerName=(.*?)\s*$")
+_PLAYSTATE_ENTITY = re.compile(r"^(TAG_CHANGE Entity=)(.+?)( tag=PLAYSTATE value=[A-Z_]+)$")
+_UNKNOWN_PLAYER_NAMES = {"", "unknown human player", "unknown", "player"}
+
 try:
     from app.core.contracts import CandidateLine, CardCoverage
 except ImportError:  # Keep the engine usable on the pre-contract baseline.
@@ -536,6 +541,10 @@ class StreamingStateAdapter:
         self._player_entities: dict[int, int] = {}
         self._my_player_id: int | None = None
         self._terminal_states: dict[int, set[int]] = {}
+        # Names are transient log evidence. Keep only their relation to numeric
+        # player IDs, and refuse ambiguous aliases when interpreting outcomes.
+        self._player_id_names: dict[int, set[str]] = {}
+        self._player_name_ids: dict[str, set[int]] = {}
 
     @property
     def recent_draws(self) -> list[dict[str, int | str]]:
@@ -569,6 +578,56 @@ class StreamingStateAdapter:
         if self._terminal_states.get(other, set()) - {expected[result]}:
             return "unknown"
         return {PlayState.WON: "win", PlayState.LOST: "loss", PlayState.TIED: "tie"}[result]
+
+    def _remember_player_name(self, body: str) -> bool:
+        match = _PLAYER_NAME_RECORD.fullmatch(body.strip())
+        if not match:
+            return False
+        player_id, name = int(match[1]), match[2].strip()
+        normalized = name.casefold()
+        if normalized in _UNKNOWN_PLAYER_NAMES:
+            return True
+        self._player_id_names.setdefault(player_id, set()).add(normalized)
+        self._player_name_ids.setdefault(normalized, set()).add(player_id)
+        return True
+
+    def _resolve_named_player_entity(self, reference: str) -> int | None:
+        """Resolve only a unique explicit PlayerID/PlayerName mapping."""
+        reference = reference.strip()
+        if reference.isdecimal():
+            entity_id = int(reference)
+            return entity_id if entity_id in self._player_entities else None
+
+        normalized = reference.casefold()
+        candidates = set(self._player_name_ids.get(normalized, ()))
+        # Hearthstone logs sometimes use the untagged short name after
+        # recording a unique name#tag in DebugPrintGame.
+        candidates.update(
+            player_id for name, player_ids in self._player_name_ids.items()
+            if "#" in name and name.split("#", 1)[0] == normalized
+            for player_id in player_ids
+        )
+        if len(candidates) != 1:
+            return None
+        player_id = next(iter(candidates))
+        if len(self._player_id_names.get(player_id, ())) != 1:
+            return None
+        entities = [entity_id for entity_id, known_id in self._player_entities.items()
+                    if known_id == player_id]
+        return entities[0] if len(entities) == 1 else None
+
+    def _canonicalize_playstate(self, line: str, body: str) -> tuple[str, str] | None:
+        """Replace a named terminal reference only when its public mapping is unique."""
+        match = _PLAYSTATE_ENTITY.fullmatch(body)
+        if not match:
+            return None
+        entity_id = self._resolve_named_player_entity(match[2])
+        if entity_id is None:
+            # hslog can guess a player's entity from name order. An unresolved
+            # terminal tag is not safe evidence, so leave it out of its parser.
+            return None
+        canonical_body = f"{match[1]}{entity_id}{match[3]}"
+        return line[:-len(body)] + canonical_body, canonical_body
 
     def sync_revision(self) -> int:
         """Observe a batch atomically. Wall time and analysis output are not game changes."""
@@ -932,6 +991,16 @@ class StreamingStateAdapter:
     def _apply_power_line(self, line: str, body: str, method: str) -> bool:
         parser = self._hslog_parser
         assert parser is not None
+        if method == "DebugPrintGame" and self._remember_player_name(body):
+            # These lines only contain display-name metadata. Letting hslog's
+            # name resolver consume them can guess a player entity by order,
+            # before the numeric Player Entity records have arrived.
+            return False
+        if method == "DebugPrintPower" and body.startswith("TAG_CHANGE Entity=") and " tag=PLAYSTATE " in body:
+            canonical = self._canonicalize_playstate(line, body)
+            if canonical is None:
+                return False
+            line, body = canonical
         # hslog 1.20 mutates the current packet for each tag= line. Consume the
         # delta, never mark a whole packet done or walk the growing tree again.
         ps = parser._parsing_state
