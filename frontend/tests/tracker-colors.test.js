@@ -28,6 +28,7 @@ it.each([
   ['mana-ink', 'mana'], ['self', 'self-bg'], ['opponent', 'opponent-bg'],
   ['unit', 'surface'], ['spell', 'surface'], ['opponent', 'canvas'],
   ['unit', 'multiple'], ['spell', 'multiple'], ['self', 'multiple'], ['opponent', 'multiple'],
+  ['copies', 'multiple'], ['copies', 'canvas'], ['copies', 'hover'],
   ['unit', 'hover'], ['spell', 'hover'], ['self', 'hover'], ['opponent', 'hover'],
   ['secondary', 'self-bg'], ['secondary', 'opponent-bg'], ['link', 'hover'],
   ['muted', 'hover'], ['link', 'raised'], ['link', 'accent-dark'],

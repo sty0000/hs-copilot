@@ -69,6 +69,13 @@ main.overlay, .tracker-panel :is(.deck-grid, .deck-scroll, [data-history-list], 
 }
 .held-row b { color: var(--opponent); font-size: 11px; }
 .held-row li span { color: var(--ink); font-weight: 600; }
+.overlay[data-glance] .held-row { padding: 4px 0; }
+.overlay[data-glance] .held-row ol { margin-top: 3px; gap: 3px; }
+.overlay[data-glance] .held-row li {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: center; gap: 0 4px;
+  border-radius: 2px; padding: 3px 1px; font-size: 12px;
+}
+.overlay[data-glance] .held-row li span { order: -1; width: 100%; text-align: center; }
 .overlay .state-row, .overlay .tracker-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 /* Keep the title's initial inset out of the scrollport. Otherwise card names
    scroll through the gap above the pinned counters. */
@@ -83,6 +90,8 @@ main.overlay { padding-top: 0; }
 .overlay:has(.tracker-switch input:checked) .overlay-titlebar { margin-top: 10px; }
 .overlay:has(.tracker-switch input:checked) :is(header, .notice) { margin-bottom: 5px; }
 .overlay:has(.tracker-switch input:checked) :is(.tracker-row, .tracker-switch, .tracker-panel) { margin: 5px 0; }
+.overlay[data-glance]:has(.tracker-switch input:checked) .tracker-panel { margin-top: 0; }
+.overlay[data-glance] .turn-strip { padding: 0 3px 4px; }
 .snapshot-label { grid-column: 1 / -1; color: var(--problem); font-size: 12px; }
 .zone-counts {
   grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px;
@@ -99,10 +108,39 @@ main.overlay { padding-top: 0; }
 }
 .zone-counts dt { font-size: 11px; color: var(--secondary); white-space: nowrap; }
 .zone-counts dd { margin: 0; color: var(--ink); font-size: calc(1em + 4px); line-height: 1.25; font-weight: 650; }
+.zone-counts svg { display: none; }
 @media (max-width: 360px) {
   .zone-counts { gap: 4px; }
   .zone-counts section { padding-inline: 4px; gap: 2px; }
   .zone-counts b { font-size: 11px; }
+}
+/* The whole scoreboard side is a target. Its labels stay in the accessibility tree. */
+.overlay[data-glance] .zone-counts { gap: 3px; }
+.overlay[data-glance] .zone-counts section {
+  position: relative; background: var(--surface); border-radius: 4px 4px 0 0;
+  padding: 0 6px; min-height: 30px; gap: 5px;
+}
+.overlay[data-glance] .zone-counts [data-active] {
+  background: var(--self-bg); box-shadow: inset 0 -2px currentColor;
+}
+.overlay[data-glance] .zone-counts [data-active]:last-child { background: var(--opponent-bg); }
+.zone-counts button {
+  position: absolute; inset: 0; background: none; padding: 0; border: 0; border-radius: inherit; cursor: pointer;
+}
+.zone-counts button:enabled:hover { background: #ffffff0a; }
+.overlay[data-locked] .zone-counts button { pointer-events: none; }
+.overlay[data-glance] .zone-counts dl { display: flex; justify-content: space-around; gap: 2px; }
+.overlay[data-glance] .zone-counts dl div { display: flex; align-items: center; gap: 3px; }
+.overlay[data-glance] .zone-counts dt { color: inherit; }
+.overlay[data-glance] .zone-counts dt span {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+}
+.overlay[data-glance] .zone-counts svg { display: block; width: 13px; height: 13px; }
+.overlay[data-glance] .zone-counts dd { font-size: calc(1em + 1px); }
+@media (max-width: 359px) {
+  .overlay[data-glance] .zone-counts section { padding: 0 3px; gap: 3px; }
+  .overlay[data-glance] .zone-counts dl div { gap: 2px; }
+  .overlay[data-glance] .zone-counts svg { width: 12px; }
 }
 .deck-scroll { max-height: 182px; overflow: auto; }
 .overlay:has(.tracker-switch input:checked) .deck-scroll { max-height: min(40vh, 286px); }
@@ -143,13 +181,10 @@ main.overlay { padding-top: 0; }
   .deck-scroll tr > :nth-child(2) { width: 34%; }
   .deck-scroll tr > :last-child { padding-right: 4px; }
 }
-/* Live mode combines two header rows and two deck tool rows. */
-.overlay[data-glance] .deck-grid { --reclaimed: 52px; }
 .deck-grid {
   /* Try to leave one hand strip visible. Reclaim that space before hiding any deck rows. */
-  --budget: calc(100vh + var(--reclaimed, 0px));
-  --available: clamp(140px, var(--budget) - var(--reserved-height), 480px);
-  --deck-room: min(var(--available), max(var(--deck-rows) * var(--min-row), var(--budget) - var(--preferred-height)));
+  --available: clamp(140px, 100vh - var(--reserved-height), 480px);
+  --deck-room: min(var(--available), max(var(--deck-rows) * var(--min-row), 100vh - var(--preferred-height)));
   --ideal-row: calc(var(--tracker-size, 12px) + 11px);
   --row-height: var(--ideal-row);
   display: grid; grid-auto-flow: column; grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -175,8 +210,14 @@ main.overlay { padding-top: 0; }
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px;
   position: relative; background: var(--surface); margin-bottom: 1px;
 }
-.deck-grid li[data-multiple] { background: linear-gradient(100deg, var(--surface) 50%, var(--multiple)); }
+.opponent-plays header { display: flex; justify-content: space-between; align-items: baseline; padding: 6px 4px; }
+.opponent-plays .deck-grid {
+  grid-auto-flow: row; grid-template-rows: none; grid-auto-rows: var(--ideal-row); max-height: none;
+}
+.opponent-plays .deck-grid li { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+.opponent-plays .deck-grid small { font-size: inherit; min-width: 2em; text-align: right; }
 /* The printed name keeps the full row width. Only unused space gets a type mark. */
+.tracker-panel .deck-grid .card-label { align-self: stretch; font-weight: 500; }
 .deck-grid .card-label:has(.printed-type) { display: flex; align-items: center; }
 .printed-name { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .printed-type {
@@ -186,19 +227,27 @@ main.overlay { padding-top: 0; }
 .printed-type[data-kind=SPELL] { color: var(--spell); }
 .printed-type:is([data-kind=WEAPON], [data-kind=HERO], [data-kind=HERO_POWER]) { color: var(--opponent); }
 .printed-type[data-kind=LOCATION] { color: var(--self); }
-.printed-type > span { display: none; }
-@container (min-width: 23px) {
+.printed-type > * { display: none; }
+@container (min-width: 20px) {
   .printed-type > span { display: flex; gap: 4px; align-items: center; padding-right: 4px; }
 }
-@container (min-width: 108px) {
-  .deck-grid[data-single] .printed-type > span::after { content: attr(data-caption); font-size: 11px; }
-  .deck-grid[data-single] li:has(.single-copy) .printed-type > span { margin-right: calc(2em + 6px); }
+@container (min-width: 58px) {
+  .printed-type > .type-landscape {
+    display: block; width: min(100%, 96px); height: 100%; flex: none;
+    mask-image: linear-gradient(90deg, transparent, #000c 64%, #0009);
+  }
+  .type-landscape[data-tint] { filter: hue-rotate(135deg); }
+  .printed-type > .type-landscape + span { display: none; }
+}
+@container (min-width: 128px) {
+  .printed-type > .type-landscape + span { display: flex; order: -1; }
 }
 .deck-grid li.depleted .printed-type { visibility: hidden; }
 .deck-grid li[data-drawn] .printed-type { color: inherit; }
 .deck-grid .single-copy {
   position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
 }
+.deck-grid[data-single] .single-copy { position: static; width: 2em; }
 .deck-grid li:is(:hover, :focus-within), .deck-scroll tbody tr:is(:hover, :focus-within) { background: var(--hover); }
 .draw-tools {
   display: flex; align-items: center; gap: 6px; padding: 4px; min-height: 25px;
@@ -224,7 +273,11 @@ main.overlay { padding-top: 0; }
 }
 .deck-grid .mana-cost {
   display: grid; place-items: center; align-self: stretch; min-width: 1.95em; padding: 0 2px;
-  background: var(--mana); color: var(--mana-ink); font-weight: 700; line-height: 18px;
+  background-color: var(--mana); color: var(--mana-ink); font-weight: 700; line-height: 18px;
+  background-image: linear-gradient(135deg, #96dcff88, transparent 32%),
+    linear-gradient(-45deg, #0d203599, transparent 33%);
+  text-shadow: 0 1px 2px #0b1526;
+  clip-path: polygon(18% 0, 82% 0, 100% 26%, 100% 74%, 82% 100%, 18% 100%, 0 74%, 0 26%);
 }
 .deck-grid :where([data-cost-end]) .mana-cost, .deck-scroll :where([data-cost-end]) td:first-child {
   box-shadow: inset 0 -1px #7297b9;
@@ -234,8 +287,9 @@ main.overlay { padding-top: 0; }
   display: grid; align-self: stretch; place-items: center; min-width: 2em; padding: 0 3px; background: #10151c85;
 }
 .deck-grid [data-multiple] b, .deck-scroll [data-multiple] td:nth-child(3) {
-  color: var(--ink); font-weight: 700;
+  color: var(--copies); font-weight: 700;
 }
+.deck-grid li[data-multiple] b { background: var(--multiple); box-shadow: inset 0 0 0 1px #645034; }
 .tracker-panel .depleted, .tracker-panel .depleted :is(b, td, span:first-child) {
   color: var(--muted);
 }

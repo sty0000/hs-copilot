@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Activity, AlertTriangle, BookOpen, BrainCircuit, Check, Copy, EyeOff, Gauge, Library, Minus, PackageOpen, PanelsTopLeft, Plus, Radio, RefreshCw, Settings2, ShieldCheck, Trash2, Upload, X } from 'lucide-react'
+import { Activity, AlertTriangle, BookOpen, BrainCircuit, Check, Copy, EyeOff, Gauge, Layers, Library, Minus, PackageOpen, PanelsTopLeft, Plus, Radio, RefreshCw, Settings2, ShieldCheck, SquareArrowUp, Trash2, Upload, X } from 'lucide-react'
 import { motion } from 'framer-motion'
 import { TrackerPanel, TurnStrip, type PublicTracker } from './TrackerPanel'
 import { drawScope, useRecentDraws } from './recentDraws'
@@ -306,17 +306,29 @@ export function hasTrackerSnapshot(tracker?: OverlayTracker) {
     (tracker?.own_played_count ?? 0) > 0 || (tracker?.opponent_played_count ?? 0) > 0
 }
 
-export function TrackerRow({ tracker, live, ready }: { tracker: OverlayTracker; live: boolean; ready: boolean }) {
+export function TrackerRow({ tracker, live, ready, rival, selectRival, locked }: {
+  tracker: OverlayTracker; live: boolean; ready: boolean
+  rival?: boolean; selectRival?: (show: boolean) => void; locked?: boolean
+}) {
   const counts = tracker.zone_counts
   const snapshot = counts || tracker.own_played_count != null || tracker.opponent_played_count != null
   function side(name: string, hand?: number | null, deck?: number | null, played?: number | null) {
-    return <section aria-label={name}>
+    const opponent = name === '对手'
+    const action = opponent ? '查看对手公开出牌' : '查看己方剩余牌表'
+    const interactive = live && !!selectRival
+    return <section aria-label={name} data-active={interactive && !!rival === opponent || undefined}>
       <b>{name}</b>
       <dl>
-        <div><dt>手牌</dt><dd>{publicCount(hand)}</dd></div>
-        <div><dt>牌库</dt><dd>{publicCount(deck)}</dd></div>
-        <div><dt>已打出</dt><dd>{publicCount(played)}</dd></div>
+        <div><dt><span>手牌</span><Copy aria-hidden="true" /></dt><dd>{publicCount(hand)}</dd></div>
+        <div><dt><span>牌库</span><Layers aria-hidden="true" /></dt><dd>{publicCount(deck)}</dd></div>
+        <div><dt><span>已打出</span><SquareArrowUp aria-hidden="true" /></dt><dd>{publicCount(played)}</dd></div>
       </dl>
+      {interactive && <button type="button" disabled={locked} aria-pressed={!!rival === opponent}
+        aria-label={action} title={`${action} · 手牌 / 牌库 / 已打出`}
+        onClick={e => {
+          e.currentTarget.closest('main')?.scrollTo(0, 0)
+          selectRival(opponent)
+        }} />}
     </section>
   }
   return <section className="tracker-row" aria-label="对局追踪">
@@ -527,6 +539,10 @@ export function Overlay() {
   const showTracker = hasTrackerSnapshot(tracker)
   const glance = live && showTracker && state.tracker_only === true && !switching
   const scope = drawScope(live, state.service_id, state.match_id, tracker.draw_epoch)
+  const railScope = glance ? scope : undefined
+  const [rivalScope, setRivalScope] = useState<string>()
+  const rival = !!railScope && railScope === rivalScope
+  useEffect(() => { setRivalScope(undefined) }, [railScope])
   const draws = useRecentDraws(scope, tracker.recent_draws)
   const { reference, failed } = useReference(live && state.tracker_only && tracker.manual_reference, state)
   const packVisible = packOpen || state.game_mode === 'pack_opening', probabilities = pack?.golden_pack_policy === 'all_golden' ? pack?.probabilities?.golden : pack?.probabilities?.normal
@@ -577,7 +593,8 @@ export function Overlay() {
     </header>
     {switchError && <div role="alert" className="notice">切换失败，请确认服务状态</div>}
     {showTracker && <div className="tracker-pinned">
-      <TrackerRow tracker={tracker} live={live} ready={ready} />
+      <TrackerRow tracker={tracker} live={live} ready={ready} rival={rival} locked={preferences?.locked}
+        selectRival={railScope ? show => setRivalScope(show ? railScope : undefined) : undefined} />
       {pure && <TurnStrip turn={state.turn} live={live} tracker={tracker} />}
     </div>}
     {ready && <div className="notice">{message}</div>}
@@ -586,7 +603,8 @@ export function Overlay() {
     {ready && analysis !== fallback && <RouteRisk route={analysis.routes[0]} />}
     {!pure && modeSelector}
     {showTracker && <TrackerPanel tracker={tracker} turn={state.turn} live={live} reference={reference} referenceFailed={failed}
-      draws={draws} pinned={pure} playScope={JSON.stringify([state.service_id, state.match_id, tracker.draw_epoch])}
+      draws={draws} pinned={pure} glance={glance} rival={rival}
+      playScope={JSON.stringify([state.service_id, state.match_id, tracker.draw_epoch])}
       snapshot={JSON.stringify([state.service_id, state.state_revision, preferences?.locked])} />}
     {!pure && <section className="state-row"><div className="mana"><span className="eyebrow">法力</span><strong>{live ? publicCount(state.mana) : '—'}</strong></div><div><span className="eyebrow">翻盘估计分（0–1）</span><strong>{ready ? estimateScore(analysis.play_to_outs?.win_probability)?.toFixed(2) ?? '未知' : '—'}</strong></div></section>}
     {packVisible && <section className="pack-panel"><div className="card-title"><PackageOpen /> 开包保底 <select value={packType} onChange={event => setPackType(event.target.value)}><option value="standard">标准卡包</option><option value="golden">金色卡包</option></select><button onClick={() => void loadPack()}><RefreshCw size={13} /></button></div><PityLine title="下一包史诗" value={probabilities?.epic} /><PityLine title="下一包传说" value={probabilities?.legendary} /><input ref={fileInput} className="file-input" type="file" accept="image/png,image/jpeg,image/webp" onChange={event => void scanFile(event.target.files?.[0])} /><div className="button-row"><button onClick={() => fileInput.current?.click()}><Upload size={13} /> ROI 扫一包</button><button onClick={() => void recordPack([{ rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'common' }, { rarity: 'rare' }])}>4白1蓝</button><button onClick={() => void recordPack([{ rarity: 'epic' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1紫4白</button><button onClick={() => void recordPack([{ rarity: 'legendary' }, ...Array.from({ length: 4 }, () => ({ rarity: 'common' }))])}>1橙4白</button></div>{scanCandidates.length > 0 && <div className="scan-results">{scanCandidates.map((candidate, index) => <label key={index}>槽位 {index + 1}：<select value={candidate.rarity} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, rarity: event.target.value } : item))}><option value="common">普通</option><option value="rare">稀有</option><option value="epic">史诗</option><option value="legendary">传说</option></select><label><input type="checkbox" checked={!!candidate.golden} onChange={event => setScanCandidates(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, golden: event.target.checked } : item))} /> 金色</label></label>)}<button onClick={() => void recordScan()}>确认并记包</button></div>}</section>}

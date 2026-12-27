@@ -52,7 +52,7 @@ describe('public overlay', () => {
     const pure = totals(data)
     expect(pure).toContain('aria-label="己方"')
     expect(pure).toContain('aria-label="对手"')
-    expect([...pure.matchAll(/<dt>(.*?)<\/dt>/g)].map(m => m[1]))
+    expect([...pure.matchAll(/<dt><span>(.*?)<\/span>/g)].map(m => m[1]))
       .toEqual(['手牌', '牌库', '已打出', '手牌', '牌库', '已打出'])
     expect(cells(pure)).toEqual(['0', '36', '4', '5', '—', '0'])
     expect(pure).not.toMatch(/候选覆盖|Gate 3|已重排/)
@@ -74,6 +74,16 @@ describe('public overlay', () => {
     expect(cells(page)).toEqual(['—', '—', '2', '—', '—', '—'])
     const zone_counts = { own_hand: -1, own_deck: 2.5, opponent_hand: '3', opponent_deck: NaN }
     expect(cells(totals({ zone_counts }))).toEqual(Array(6).fill('—'))
+  })
+
+  it('offers side selection only for an interactive live tracker and respects the lock', () => {
+    const row = props => renderToStaticMarkup(React.createElement(TrackerRow,
+      { tracker, live: true, ready: false, selectRival: vi.fn(), ...props }))
+    expect(row({})).toMatch(/aria-pressed="true" aria-label="查看己方剩余牌表"/)
+    expect(row({ rival: true })).toMatch(/aria-pressed="true" aria-label="查看对手公开出牌"/)
+    expect(row({ locked: true }).match(/<button [^>]*disabled/g)).toHaveLength(2)
+    expect(row({ live: false })).not.toContain('<button')
+    expect(totals(tracker)).not.toContain('<button')
   })
 
   it('numbers anonymous slots only when the full ordered hand is confirmed', () => {
