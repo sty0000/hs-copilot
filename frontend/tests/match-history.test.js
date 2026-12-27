@@ -1,7 +1,7 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, expect, it, vi } from 'vitest'
-import { HistoryCard, matchupStats, watchHistory } from '../src/MatchHistory'
+import { HistoryCard, loadVersionHistory, matchupStats, watchHistory } from '../src/MatchHistory'
 
 const data = {
   enabled: false, write_error: false, win_rate: 0.75,
@@ -177,4 +177,124 @@ it.each([
   const views = setup(vi.fn().mockResolvedValue({ ...data, matchups: { ...matchups, ...change } }))
   await tick()
   expect(views.at(-1)).toBe('unavailable')
+})
+
+const versions = { enabled: false, recorded: 4 }
+const saved = { ...data, matchups, versions }
+const byVersion = { groups: [group], recent: [{ ...game, outcome: 'win' }] }
+
+it('gates version consent on basic history and keeps the other opt-in independent', async () => {
+  const basic = { ...saved, enabled: true }
+  const both = { ...basic, matchups: { ...matchups, enabled: true }, versions: { ...versions, enabled: true } }
+  const bridge = vi.fn().mockResolvedValueOnce(saved).mockResolvedValueOnce(basic)
+    .mockResolvedValueOnce({ ...basic, matchups: both.matchups }).mockResolvedValueOnce(both)
+    .mockResolvedValueOnce({ ...both, matchups }).mockResolvedValueOnce(saved)
+  const views = setup(bridge)
+  await tick()
+  expect(render(data)).not.toContain('version-switch')
+  const html = render(views.at(-1))
+  const settings = html.match(/<details class="history-settings">.*?<\/details>/)?.[0]
+  expect(settings).toContain('保存设置 · 未开启')
+  expect(settings).toMatch(/version-switch"><input[^>]*disabled=/)
+  expect(settings).toContain('已关联 4 局')
+  expect(settings.match(/type="checkbox"/g)).toHaveLength(3)
+  expect(html.replace(settings, '')).toContain('总胜率（胜负共 4 局）')
+  expect(html.replace(settings, '')).toContain('筛选胜率 75.0%')
+  await history.setVersions(true)
+  expect(bridge).toHaveBeenCalledTimes(1)
+  await history.setEnabled(true)
+  await history.setMatchups(true)
+  await history.setVersions(true)
+  expect(bridge).toHaveBeenLastCalledWith(true, undefined, true)
+  expect(views.at(-1)).toEqual(both)
+  expect(render(views.at(-1))).toContain('保存设置 · 已开启')
+  await history.setMatchups(false)
+  expect(bridge).toHaveBeenLastCalledWith(true, false)
+  expect(views.at(-1).versions.enabled).toBe(true)
+  await history.setEnabled(false)
+  expect(bridge).toHaveBeenLastCalledWith(false)
+  expect(views.at(-1)).toEqual(saved)
+})
+
+it.each([
+  { enabled: true, recorded: 1 }, { ...versions, recorded: -1 }, { ...versions, recorded: 8 },
+  { ...versions, recorded: 1.5 }, { enabled: 0, recorded: 0 }, null,
+])('rejects malformed version consent or counts %o', async invalid => {
+  const views = setup(vi.fn().mockResolvedValue({ ...saved, versions: invalid }))
+  await tick()
+  expect(views.at(-1)).toBe('unavailable')
+})
+
+it('sends only the requested opt-in and one selected code to local browser endpoints', async () => {
+  const basic = { ...saved, enabled: true }
+  const fetch = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => basic })
+    .mockResolvedValueOnce({ ok: true, json: async () => basic })
+    .mockResolvedValueOnce({ ok: true, json: async () => byVersion })
+  const views = setup(undefined, fetch)
+  await tick()
+  await history.setVersions(true)
+  expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ enabled: true, versions: true })
+  expect(views.at(-1)).toBe('unavailable') // server did not confirm the requested setting
+  const update = vi.fn()
+  loadVersionHistory('http://127.0.0.1:8765', 'AAECAQY=', data.counts, 4, update)
+  await tick()
+  expect(fetch).toHaveBeenLastCalledWith('http://127.0.0.1:8765/api/tracker/history/version', expect.objectContaining({
+    body: '{"deckstring":"AAECAQY="}', method: 'POST', redirect: 'error', cache: 'no-store',
+    headers: expect.objectContaining({ 'X-Local-History': 'local' }),
+  }))
+  expect(update).toHaveBeenLastCalledWith(byVersion)
+})
+
+it('drops the earlier selection even when desktop replies arrive in reverse order', async () => {
+  vi.useFakeTimers()
+  let late
+  const versionHistory = vi.fn().mockImplementationOnce(() => new Promise(resolve => { late = resolve }))
+    .mockResolvedValueOnce(byVersion).mockRejectedValueOnce(new Error('PRIVATE'))
+  vi.stubGlobal('window', { hsCopilot: { versionHistory } })
+  vi.stubGlobal('fetch', vi.fn())
+  const views = []
+  const show = code => loadVersionHistory('', code, data.counts, 4, v => views.push(v))
+  const cancel = show('AAECAQY=')
+  cancel()
+  show('AAECAQg=')
+  await tick()
+  late({ groups: [], recent: [] })
+  await tick()
+  expect(views).toEqual(['loading', 'loading', byVersion])
+  expect(versionHistory.mock.calls).toEqual([['AAECAQY='], ['AAECAQg=']])
+  expect(matchupStats(views.at(-1).groups, { own: 'MAGE', opponent: 'WARRIOR', first: 'first' }))
+    .toMatchObject({ decisions: 3, rate: 2 / 3 })
+  show('AAECAQY=')
+  await tick()
+  expect(views.slice(-2)).toEqual(['loading', 'unavailable'])
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+it('rejects unsafe codes and version data exceeding consent or containing invalid details', async () => {
+  vi.useFakeTimers()
+  const versionHistory = vi.fn().mockResolvedValueOnce(byVersion)
+    .mockResolvedValueOnce({ ...byVersion, recent: [{ ...game, outcome: 'spectator' }] })
+    .mockResolvedValueOnce({ ...byVersion, groups: [{ ...group, own: 'PRIVATE' }] })
+  vi.stubGlobal('window', { hsCopilot: { versionHistory } })
+  const update = vi.fn()
+  for (const [code, count] of [['# PRIVATE', 4], ['AAECAQY=', 3], ['AAECAQg=', 4], ['AAECAQY=', 4]]) {
+    loadVersionHistory('', code, data.counts, count, update)
+    await tick()
+    expect(update).toHaveBeenLastCalledWith('unavailable')
+  }
+  expect(versionHistory).toHaveBeenCalledTimes(3)
+})
+
+it.each([
+  { ...byVersion, groups: [] },
+  { ...byVersion, recent: [{ ...game, first: false, outcome: 'win' }] },
+  { ...byVersion, recent: [{ ...game, outcome: 'unknown' }] },
+  { ...byVersion, recent: Array(2).fill({ ...game, outcome: 'loss' }) },
+])('requires recent version outcomes to be accounted for by the matching group, case %#', async invalid => {
+  vi.useFakeTimers()
+  vi.stubGlobal('window', { hsCopilot: { versionHistory: vi.fn().mockResolvedValue(invalid) } })
+  const update = vi.fn()
+  loadVersionHistory('', 'AAECAQY=', data.counts, 4, update)
+  await tick()
+  expect(update).toHaveBeenLastCalledWith('unavailable')
 })

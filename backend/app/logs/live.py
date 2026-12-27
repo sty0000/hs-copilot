@@ -42,7 +42,7 @@ class LiveLogs:
         self._started_at: str | None = None
         # A Decks cursor can run ahead by several selections. Retain parsed
         # records only, never raw lines or player-supplied deck names.
-        self._early: deque[tuple[str, DecksLogParser]] = deque(maxlen=16)
+        self._early: deque[tuple[str, DecksLogParser]] = deque()
         self._incoming: DecksLogParser | None = None
         self._last_queue_at: str | None = None
         self._clock_conflict = False
@@ -91,49 +91,60 @@ class LiveLogs:
         self.adapter.state.ranked_deck_id = None
         self.adapter.state.game_mode = self.modes.state.mode
 
-    def _defer_queue(self, line: str) -> bool:
-        """Keep a future queue out of both the public snapshot and the active parser."""
+    def finished_version(self) -> str | None:
+        """Read the bound native selection at the instant the result is recorded."""
+        if (self._clock_conflict or not self._started_at or not self._ended_at or not self._selected_at
+                or not self._selected_at < self._started_at <= self._ended_at or not self._selection_matches()):
+            return None
+        return self.modes.decks.version
+
+    def _stage_queue(self, line: str) -> str | None:
+        """Read timed native blocks before processing any finishes in this poll."""
         if DecksLogParser.body(line) == DecksLogParser.QUEUE_HEADER:
             self._incoming = None
             at = _clock(line)
-            if at:
-                # The clocks have no date. Once the Decks cursor goes backwards
-                # we cannot align it to Power again until a fresh Decks cursor.
-                if self._last_queue_at and at < self._last_queue_at:
-                    self._clock_conflict = True
-                    self._early.clear()
-                self._last_queue_at = at
-                if self._clock_conflict or at == self._started_at:
-                    self._forget_deck()
-                    self._incoming = DecksLogParser()  # consume and discard this block
-                elif self.last_event_at is None or (self._started_at and at > self._started_at):
-                    self._incoming = DecksLogParser()
-                    self._early.append((at, self._incoming))
-        if self._incoming is None:
-            return False
-        self._incoming.parse(line)
-        if not self._incoming.reading_queue:
+            if not at:
+                # Untimed replays still use the normal parser, but cannot
+                # certify the preceding (possibly cancelled) timed selection.
+                self._early.clear()
+                self._forget_deck()
+                return None
+            # The clocks have no date. Once the Decks cursor goes backwards
+            # we cannot align it to Power again until a fresh Decks cursor.
+            if self._last_queue_at and at < self._last_queue_at:
+                self._clock_conflict = True
+                self._early.clear()
+            self._last_queue_at = at
+            self._incoming = DecksLogParser()
+            if self._clock_conflict:
+                self._forget_deck()
+            else:
+                self._early.append((at, self._incoming))
+        parser = self._incoming
+        if parser is None:
+            return None
+        parser.parse(line)
+        if not parser.reading_queue:
             self._incoming = None
-        return True
+        return self._last_queue_at
 
     def _adopt_queue(self) -> None:
         # Use the last eligible selection in file order. Retain later headers
         # for later starts, and expire old records even when the end is missing.
         chosen = None
-        for _ in range(len(self._early)):
+        while self._early:
+            if self._started_at and self._early[0][0] > self._started_at:
+                break
             at, parser = self._early.popleft()
             if at == self._started_at:
                 # The last selection may supersede a cancelled queue.
                 chosen = None
                 self._forget_deck()
-            elif self._started_at and at > self._started_at:
-                self._early.append((at, parser))
-            elif self._queue_window is None or (self._started_at and self._ended_at and self._ended_at < at):
+            elif self._queue_window is None or (self._started_at and self._queue_window[0]
+                                                and self._queue_window[0] < at):
                 chosen = at, parser
         if chosen:
             self._selected_at, parser = chosen
-            if parser is self._incoming:
-                self._incoming = None
             self.modes.adopt_queue(parser)
             self.adapter.state.game_mode = self.modes.state.mode
 
@@ -197,16 +208,26 @@ class LiveLogs:
                 ))
                 if not pending:
                     self._forget_deck()
-            # Power.log is consumed before Decks.log. A selection arriving in
-            # the same poll as GAME_OVER must not replace the finished game's
-            # known deck. On first attach, both logs can contain old history.
+            # The watcher returns Power first. Stage only native selections so
+            # each end sees its own queue even on a cold read of multiple games.
             had_game = self._deck_in_play is not None
             previous_parser = self.modes.decks
+            staged: set[int] = set()
+            last_row: dict[str, int] = {}
+            rejected_through = -1
+            for i, (name, line, _) in enumerate(events):
+                if name == "Decks.log" and (stamp := self._stage_queue(line)):
+                    staged.add(i)
+                    last_row[stamp] = i
+                    if self._clock_conflict:
+                        rejected_through = i
+            if staged and self.last_event_at is not None and not self.adapter.state.game_over:
+                self._adopt_queue()
             mtime = self.watcher.power_mtime
             self._connected = mtime is not None
             self._error = False
             event_time = min(time.time(), mtime) if mtime is not None else None
-            for name, line, _ in events:
+            for i, (name, line, _) in enumerate(events):
                 try:
                     if name == "Power.log":
                         previous = self.adapter.state
@@ -229,20 +250,36 @@ class LiveLogs:
                                     # A storage failure must not drop the remainder of this poll.
                                     logging.warning("Match recording failed (%s)", type(exc).__name__)
                     else:
-                        if name == "Decks.log" and self._defer_queue(line):
-                            continue
+                        if name == "Decks.log":
+                            # Never feed older editor/replay lines into a newer
+                            # (possibly partial) native selection. Apply its mode
+                            # at the original cursor position, after LoadingScreen.
+                            # A tied or rolled-back header invalidates the prefix
+                            # even though it has no active parser to adopt.
+                            if i <= max(rejected_through, last_row.get(self._started_at or "", -1)):
+                                continue
+                            active = last_row.get(self._selected_at or "", -1)
+                            if i == active:
+                                self.modes.adopt_queue(self.modes.decks)
+                                self.adapter.state.game_mode = self.modes.state.mode
+                            if i <= active or i in staged:
+                                continue
                         before = self.modes.state.decks
                         cards = before.card_ids
                         mode = self.modes.apply(name, line)
                         if name == "Decks.log" and (mode.decks is not before or mode.decks.card_ids is not cards):
                             # Use the selection header, never the last card or a later editor line.
                             self._selected_at = _clock(line)
+                            self.modes.decks.version = None
                         self.adapter.state.game_mode = mode.mode
                         self.adapter.state.ranked_deck_id = mode.decks.ranked_deck_id
                 except (ValueError, TypeError, LookupError, AttributeError):
                     if name == "Power.log":
                         self.adapter.parse_error = True
                     self._error = True
+            # Limit cross-poll retention only after matching this batch.
+            while len(self._early) > 16:
+                self._early.popleft()
             deck_updated = any(name == "Decks.log" for name, _, _ in events)
             if deck_updated and not self.adapter.state.game_over and not self._selection_matches():
                 self._forget_deck()
