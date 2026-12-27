@@ -23,7 +23,8 @@ from .tracker import TrackerCounters
 from .powerlog import KEYWORDS as POWER_KEYWORDS, LOG_RECORD, PARSE_ERRORS, initial_tags
 from .powerlog import SPECTATOR_EXITS, spectator_marker
 
-_REQUIRE_ENTITY = {"FIRST_PLAYER", "CONTROLLER", str(int(T.FIRST_PLAYER)), str(int(T.CONTROLLER))}
+_STARTER_TAGS = {"FIRST_PLAYER", str(int(T.FIRST_PLAYER))}
+_REQUIRE_ENTITY = _STARTER_TAGS | {"CONTROLLER", str(int(T.CONTROLLER))}
 
 try:
     from app.core.contracts import CandidateLine, CardCoverage
@@ -534,6 +535,7 @@ class StreamingStateAdapter:
         self._compact_snapshot_ready = False
         self._mulligan_offers: dict[int, packets.Choices | None] = {}
         self._mulligan_bound = False
+        self._unverified_starter = False
         self._opening_pass_confirmed = False
         self.waiting_first_options = False
         self._player_entities: dict[int, int] = {}
@@ -950,6 +952,12 @@ class StreamingStateAdapter:
             return False
         if method == "DebugPrintPower" and body.startswith("TAG_CHANGE "):
             change = tokens.TAG_CHANGE_RE.match(body)
+            if change and change[2] in _STARTER_TAGS and (
+                    not tokens.TAG_CHANGE_RE.fullmatch(body.strip())
+                    or self._players.explicit(change[1]) is None):
+                # A display name may become ambiguous before SendChoices.
+                # Never use such a starter to authorize the five-card shortcut.
+                self._unverified_starter = True
             if (change and change[2] in _REQUIRE_ENTITY
                     and parser.parse_entity_id(change[1]) is None and self._players.resolve(change[1]) is None):
                 # hslog coerces these two tags to numeric IDs before returning
@@ -1188,7 +1196,7 @@ class StreamingStateAdapter:
         """A local SendChoices plus a unique complete offer can identify our hand."""
         if (self._zone_snapshot_ready or self.state.game_over or self.state.turn != 1
                 or len(self._player_entities) != 2 or len(set(self._player_entities.values())) != 2
-                or offer.min != 0 or offer.max not in (3, 4) or len(offer.choices) != offer.max
+                or offer.min != 0 or offer.max not in (3, 4, 5) or len(offer.choices) != offer.max
                 or not all(isinstance(eid, int) for eid in offer.choices)
                 or len(set(offer.choices)) != offer.max):
             return False
@@ -1197,6 +1205,16 @@ class StreamingStateAdapter:
                 or self._entity_tags.get(player, {}).get(T.MULLIGAN_STATE) != Mulligan.INPUT):
             return False
         controller = self._player_entities[player]
+        if offer.max == 5:
+            # Some second-player offers include the coin. Verify the complete
+            # hand and starting order without inspecting any card identities.
+            other = next(eid for eid in self._player_entities if eid != player)
+            if self._unverified_starter or not self.matchup.confirms_opening_starter(other):
+                return False
+            hand = {eid for eid, tags in self._entity_tags.items()
+                    if tags.get(T.CONTROLLER) == controller and tags.get(T.ZONE) == Zone.HAND}
+            if hand != set(offer.choices):
+                return False
         for eid in offer.choices:
             tags = self._entity_tags.get(eid, {})
             if tags.get(T.CONTROLLER) != controller or tags.get(T.ZONE) != Zone.HAND:
