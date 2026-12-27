@@ -1077,9 +1077,11 @@ class StreamingStateAdapter:
             return False
         elif isinstance(packet, packets.SendChoices) and packet.type == ChoiceType.MULLIGAN:
             offer = self._mulligan_offers.get(packet.id)
-            self._mulligan_offers.clear()
             if offer is None or not self._bind_mulligan(offer):
+                # Discard packet contents but keep invalidated IDs ambiguous.
+                self._mulligan_offers = dict.fromkeys(self._mulligan_offers)
                 return False
+            self._mulligan_offers.clear()
             self._mulligan_bound = True
         elif isinstance(packet, packets.Option) and packet.type == OptionType.END_TURN:
             if not self._confirmed_opening_pass(packet, previous_block):
@@ -1257,7 +1259,10 @@ class StreamingStateAdapter:
             self._turn_entity = eid
         if (tag == T.MULLIGAN_STATE and eid in self._player_entities
                 and tags.get(tag) == Mulligan.DONE and value != Mulligan.DONE):
-            # Re-entering the mulligan invalidates the previous acknowledgement.
+            # A delayed acknowledgement for an earlier round must not bind
+            # a player, even if the new round reuses its choice ID.
+            self._mulligan_offers = dict.fromkeys(self._mulligan_offers)
+            self.matchup.reenter_mulligan()
             self._mulligan_bound = self._opening_pass_confirmed = False
             self._pending_draws.clear()
             self._recent_draws.clear()
@@ -1275,6 +1280,7 @@ class StreamingStateAdapter:
             else:
                 self._hand_arrivals.pop(eid, None)
         if tag == T.TURN and eid == self._game_entity:
+            self.matchup.turn(value, mulligan_bound=self._mulligan_bound)
             # TURN and the two CURRENT_PLAYER updates may cross poll boundaries.
             # A completed switch can precede TURN. Otherwise wait for fresh proof.
             if value != self.state.turn:
