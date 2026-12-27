@@ -9,6 +9,94 @@ from app.game import tracker
 from app.llm import LLMRequest, LLMRouter
 from app.logs import LogModeAdapter
 from app.routes_phase3a import state_snapshot
+from test_live_logs import local_action, opening, record
+
+
+def test_tracker_snapshot_needs_player_evidence_and_survives_settlement():
+    adapter, modes = StreamingStateAdapter(), LogModeAdapter()
+
+    def visible():
+        return state_snapshot(adapter, modes)["live_tracker"]["has_snapshot"]
+
+    assert not visible()
+    for line in opening():
+        adapter.apply(line)
+    assert not visible()
+    for line in local_action():
+        adapter.apply(line)
+    assert visible()
+    adapter.apply(record("TAG_CHANGE Entity=1 tag=STATE value=COMPLETE"))
+    assert adapter.state.game_over and visible()
+    adapter.apply("D 01:02:03.0000000 ================== Start Spectator Game")
+    assert not visible()
+    adapter.apply("D 01:02:04.0000000 ================== End Spectator Game")
+    assert not visible()
+    adapter.apply("GAME_START match_id=next")
+    assert not visible()
+    adapter.apply("TURN_START turn=2")
+    assert visible()
+    adapter.reset()
+    assert not visible()
+
+
+def test_solo_player_identity_precedes_a_usable_zone_snapshot():
+    adapter = StreamingStateAdapter()
+    for line in opening()[:5]:
+        adapter.apply(line.replace("lo=11", "lo=0"))
+    assert not adapter.awaiting_player
+    assert not adapter.counters.snapshot(adapter)["has_snapshot"]
+    for line in opening()[5:] + local_action():
+        adapter.apply(line)
+    assert adapter.counters.snapshot(adapter)["has_snapshot"]
+
+
+@pytest.mark.parametrize("start", [None, "GAME_START match_id=one", "CREATE_GAME"])
+def test_compact_boundaries_alone_do_not_create_a_snapshot(start):
+    adapter = StreamingStateAdapter()
+    if start:
+        adapter.apply(start)
+    adapter.apply("GAME_OVER")
+    adapter.apply("MATCH_END")
+    data = adapter.counters.snapshot(adapter)
+    assert not data["has_snapshot"]
+    assert data["zone_counts"]["own_hand"] is None
+    adapter.apply("MATCH_START")
+    adapter.apply("TURN_START turn=1")
+    adapter.apply("GAME_END")
+    final = adapter.counters.snapshot(adapter)
+    assert final["has_snapshot"] and final["turn_number"] == 1
+    assert final["elapsed_seconds"] is None and final["zone_counts"]["own_hand"] == 0
+
+
+def test_turn_zero_does_not_time_the_mulligan_as_turn_one(monkeypatch):
+    adapter, modes = StreamingStateAdapter(), LogModeAdapter()
+    now = 10
+    monkeypatch.setattr(tracker.time, "monotonic", lambda: now)
+    for line in opening() + local_action():
+        adapter.consume_power_line(line.replace("tag=TURN value=3", "tag=TURN value=0"))
+
+    def clock():
+        data = state_snapshot(adapter, modes)["live_tracker"]
+        return data["elapsed_seconds"], data["turn_number"]
+
+    now = 50
+    assert clock() == (None, None)
+    before = adapter.state_revision
+    first = record("TAG_CHANGE Entity=1 tag=TURN value=1")
+    adapter.consume_power_line(first)
+    assert clock() == (0, 1)
+    revision = adapter.state_revision
+    assert revision > before
+    now = 56
+    assert clock() == (6, 1)
+    assert adapter.state_revision == revision
+    adapter.consume_power_line(first)
+    assert clock() == (6, 1)
+    adapter.consume_power_line(record("TAG_CHANGE Entity=1 tag=TURN value=2"))
+    assert clock() == (0, 2)
+    adapter.apply("GAME_START")
+    adapter.apply("TURN_START")
+    assert clock() == (None, None)
 
 
 def test_tracker_only_is_independent_of_algorithm_mode_and_resets_on_service_start(monkeypatch):

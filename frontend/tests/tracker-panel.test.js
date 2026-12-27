@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { publicPlays, TrackerPanel } from '../src/TrackerPanel'
 import { canAnalyze } from '../src/logHealth'
-import { requestOverlayAnalysis, TrackerRow } from '../src/main'
+import { hasTrackerSnapshot, requestOverlayAnalysis, TrackerRow } from '../src/main'
 
 const tracker = {
   elapsed_seconds: 79, board_attack: [2, 5], fatigue: [0, 1],
@@ -24,6 +24,25 @@ const cells = page => [...page.matchAll(/<td>(.*?)<\/td>/g)].map(match => match[
 afterEach(() => vi.unstubAllGlobals())
 
 describe('public overlay', () => {
+  it('keeps the panel out of the waiting overlay without discarding confirmed zero counts', () => {
+    const empty = { zone_counts: { own_hand: null, opponent_hand: null, own_deck: null, opponent_deck: null },
+      own_played_count: 0, opponent_played_count: 0, board_attack: [0, 0], fatigue: [0, 0] }
+    expect(hasTrackerSnapshot()).toBe(false)
+    expect(hasTrackerSnapshot(empty)).toBe(false)
+    expect(hasTrackerSnapshot({ ...tracker, has_snapshot: false })).toBe(false)
+    expect(hasTrackerSnapshot({ ...empty, has_snapshot: true })).toBe(true)
+    expect(hasTrackerSnapshot({ ...empty, zone_counts: { own_hand: 0 } })).toBe(true)
+  })
+
+  it('shows the confirmed turn and never substitutes the engine default for an unknown turn', () => {
+    const waiting = html(true, { ...tracker, turn_number: null })
+    expect(waiting).toContain('回合待确认')
+    expect(waiting).not.toMatch(/第 5 回合|01:19/)
+    const first = { ...tracker, turn_number: 1, elapsed_seconds: 0 }
+    expect(html(true, first)).toContain('第 1 回合 · 00:00')
+    expect(html(false, first)).toContain('第 1 回合 · —')
+  })
+
   it('shows both sets of public counts in tracker-only mode and labels stale snapshots', () => {
     const data = {
       zone_counts: { own_hand: 0, own_deck: 36, opponent_hand: 5, opponent_deck: null },
