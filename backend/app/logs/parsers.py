@@ -57,6 +57,8 @@ class DecksLogParser:
     def __init__(self) -> None:
         self.state = DeckLogState()
         self._deck_line = 0
+        self._bare_queue = False
+        self._bare_id: str | None = None
         self.version: str | None = None
         self.queue_clock: str | None = None
 
@@ -64,12 +66,21 @@ class DecksLogParser:
     def reading_queue(self) -> bool:
         return self._deck_line != 0
 
-    @staticmethod
-    def body(line: str) -> str:
-        return _PREFIX.sub("", line.lstrip("\ufeff").strip())
+    @property
+    def pending_compact_queue(self) -> bool:
+        return self.reading_queue and self._bare_queue
+
+    @classmethod
+    def body(cls, line: str) -> str:
+        text = line.lstrip("\ufeff").strip()
+        # A damaged native header still supersedes the previous selection.
+        # Recognize it in both passes without treating the bad token as a clock.
+        if text.endswith(cls.QUEUE_HEADER) and re.fullmatch(r"[DIEW]\s+(?:\S+\s+)?", text[:-len(cls.QUEUE_HEADER)]):
+            return cls.QUEUE_HEADER
+        return _PREFIX.sub("", text)
 
     def parse(self, line: str) -> DeckLogState:
-        text = line.strip()
+        text = line.lstrip("\ufeff").strip()
         if not text:
             return self.state
         # Only the queue-selection block belongs to the active player. Ignore
@@ -79,19 +90,34 @@ class DecksLogParser:
             self.state = DeckLogState(complete=False)
             self.version = None
             self.queue_clock = log_clock(line)
+            self._bare_queue = text == self.QUEUE_HEADER
+            self._bare_id = None
             self._deck_line = 1
             return self.state
         if self._deck_line:
             step, self._deck_line = self._deck_line, 0
             # A version needs timed endpoints and no conflicting intermediate
             # stamps. Once invalid, only a new header can start a fresh clock.
-            if step == 3 or _PREFIX.match(line.lstrip("\ufeff").strip()):
+            if re.match(r"[DIEW]\s+", text):
+                self._bare_queue = False
                 stamp = log_clock(line)
                 self.queue_clock = stamp if stamp and self.queue_clock and stamp >= self.queue_clock else None
+            elif step == 3:
+                self.queue_clock = None
+            if not self.queue_clock and not self._bare_queue:
+                # Consume the rejected block without interpreting its title
+                # or remaining lines as a separate compact selection.
+                self._deck_line = step + 1 if step < 3 else 0
+                self.state.ranked_deck_id = None
+                return self.state
             if step == 1:
                 self._deck_line = 2  # skip the user-supplied deck name
             elif step == 2 and (deck_id := re.fullmatch(r"(?:#\s*)?Deck ID:\s*(\d+)", body)):
-                self.state.ranked_deck_id = deck_id[1]
+                # A bare header is only a compact replay if the code is bare too.
+                if self._bare_queue:
+                    self._bare_id = deck_id[1]
+                else:
+                    self.state.ranked_deck_id = deck_id[1]
                 self._deck_line = 3
             elif step == 3 and re.fullmatch(r"AA[A-Za-z0-9+/]{4,1024}={0,2}", body):
                 try:
@@ -100,6 +126,8 @@ class DecksLogParser:
                     return self.state
                 if (len(heroes) == 1 and sum(n for _, n in cards) in {30, 40}
                         and all(0 < dbf < 2**31 and n > 0 for dbf, n in cards)):
+                    if self._bare_queue:
+                        self.state.ranked_deck_id = self._bare_id
                     self.state.dbf_ids = [dbf for dbf, n in cards for _ in range(n)]
                     self.state.expected_size = len(self.state.dbf_ids)
                     try:

@@ -759,6 +759,104 @@ async def test_native_queue_clock_guards_live_odds_and_recovers(power, delivery,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("split, prior", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("case", [
+    "missing", "invalid", "garbled", "invalid_alone", "name_only", "id_only", "code_only", "compact", "timed",
+])
+async def test_native_queue_header_clock_cannot_backdate_a_future_deck(power, split, prior, case):
+    decks = power.with_name("Decks.log")
+    game = "".join(opening() + [line for i in range(7, 36) for line in entity(i, "", CONTROLLER=2, ZONE="DECK")]
+                   + local_action())
+    append_log(power, game)
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter(),
+                    lambda ids: ["OWN" if i == 1 else f"C{i}" for i in ids])
+    if prior:
+        append_log(decks, *queued_deck("01:00:00", 30))
+        if split:
+            await logs.poll()
+            assert logs.adapter.state.ranked_deck_id == "30"
+
+    timed = queued_deck("01:05:00", 31)
+    bare = [row.split(" ", 2)[-1] for row in timed]
+    if case == "timed":
+        selection = timed
+    elif case in {"missing", "invalid", "garbled", "invalid_alone"}:
+        prefix = {"missing": "", "garbled": "D INVALID "}.get(case, "D 25:01:00 ")
+        selection = [prefix + bare[0], *(bare if case == "invalid_alone" else timed)[1:]]
+    else:
+        selection = bare
+        if case != "compact":
+            index = {"name_only": 1, "id_only": 2, "code_only": 3}[case]
+            selection[index] = timed[index]
+    for index, line in enumerate(selection):
+        append_log(decks, line)
+        if split:
+            await logs.poll()
+            if case != "timed" and index < 3:
+                assert logs.adapter.state.ranked_deck_id is None
+                assert not logs.modes.state.decks.dbf_ids
+    await logs.poll()
+    snapshot = state_snapshot(logs.adapter, logs.modes)
+    tracker = snapshot["live_tracker"]
+    assert tracker["zone_counts"]["own_deck"] == 29
+    deck = tracker["remaining_deck"]
+    # A timed future header can be staged. A broken header has no safe
+    # boundary and must invalidate even an older, otherwise matching list.
+    expected = "31" if case == "compact" else "30" if case == "timed" and prior else None
+    assert snapshot["ranked_deck_id"] == expected
+    if expected:
+        assert deck["exact"] and tracker["draw_odds"]
+        assert any(row["card_id"] == f"C{expected}" for row in deck["cards"])
+    else:
+        assert not logs.modes.state.decks.dbf_ids and logs.modes.decks.version is None
+        assert not deck["cards"] and not tracker["draw_odds"]
+        assert_no_odds(deck)
+
+    end = record("TAG_CHANGE Entity=1 tag=STATE value=COMPLETE")
+    append_log(power, end.replace("01:02:03", "01:07:00"), game.replace("01:02:03", "01:09:00"))
+    append_log(decks, *queued_deck("01:08:00", 33))
+    await logs.poll()
+    restored = state_snapshot(logs.adapter, logs.modes)
+    assert restored["ranked_deck_id"] == "33"
+    assert restored["live_tracker"]["remaining_deck"]["exact"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut", [1, 2, 3])
+@pytest.mark.parametrize("timed_code", [False, True])
+async def test_compact_second_game_can_finish_a_split_queue_without_publishing_a_partial_id(power, cut, timed_code):
+    decks = power.with_name("Decks.log")
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter(),
+                    lambda ids: [f"C{i}" for i in ids])
+    append_log(power, "GAME_START match_id=one\nGAME_OVER\n")
+    append_log(decks, "selectedDeckId=old DeckSize=30\n", "CardID=C1\n" * 30)
+    await logs.poll()
+
+    append_log(power, "GAME_START match_id=two\nDRAW entity_id=8 card_id=C1\n")
+    timed = queued_deck("01:05:00", 31)
+    block = [line.split(" ", 2)[-1] for line in timed]
+    if timed_code:
+        block[-1] = timed[-1]
+    append_log(decks, *block[:cut])
+    await logs.poll()
+    pending = state_snapshot(logs.adapter, logs.modes)
+    assert pending["ranked_deck_id"] is None
+    assert not pending["live_tracker"]["remaining_deck"]["cards"]
+    assert not pending["live_tracker"]["draw_odds"]
+
+    append_log(decks, *block[cut:])
+    await logs.poll()
+    state = state_snapshot(logs.adapter, logs.modes)
+    deck = state["live_tracker"]["remaining_deck"]
+    if timed_code:
+        assert state["ranked_deck_id"] is None and not deck["cards"]
+        assert_no_odds(deck)
+    else:
+        assert state["ranked_deck_id"] == "31" and deck["exact"]
+        assert {row["card_id"] for row in deck["cards"]} == {f"C{i}" for i in [*range(2, 30), 31]}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("split", [False, True])
 async def test_bad_queue_clock_cannot_restore_an_older_untimed_deck(power, split):
     logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter(),

@@ -119,7 +119,9 @@ class LiveLogs:
             return True
         end, start = self._queue_window
         if self._allow_append and self._selected_at is None:
-            return self.modes.state.decks.ranked_deck_id is not None
+            # Preserve a split compact block in the proven append window.
+            # Its ID and cards stay private until the code passes validation.
+            return self.modes.decks.pending_compact_queue or self.modes.state.decks.ranked_deck_id is not None
         return bool(end and self._selected_at and start and end < self._selected_at < start)
 
     def _forget_deck(self, *, rejected_header: str | None = None) -> None:
