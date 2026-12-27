@@ -10,7 +10,7 @@ from enum import Enum
 from typing import Any, Iterable
 
 from hearthstone.enums import BlockType, CardType, ChoiceType, GameTag as T, Mulligan, OptionType, PlayState, State, Zone
-from hslog import packets
+from hslog import packets, tokens
 from hslog.parser import LogParser
 from hslog.player import PlayerReference, coerce_to_entity_id
 
@@ -18,14 +18,12 @@ from .graveyard import GraveyardHistory
 from .instances import CardInstance, CardInstances
 from .live_projection import LiveEvidence
 from .matchup import MatchupEvidence
+from .players import LivePlayers
 from .tracker import TrackerCounters
 from .powerlog import KEYWORDS as POWER_KEYWORDS, LOG_RECORD, PARSE_ERRORS, initial_tags
 from .powerlog import SPECTATOR_EXITS, spectator_marker
 
-
-_PLAYER_NAME_RECORD = re.compile(r"^PlayerID=(\d+),\s*PlayerName=(.*?)\s*$")
-_PLAYSTATE_ENTITY = re.compile(r"^(TAG_CHANGE Entity=)(.+?)( tag=PLAYSTATE value=[A-Z_]+)$")
-_UNKNOWN_PLAYER_NAMES = {"", "unknown human player", "unknown", "player"}
+_REQUIRE_ENTITY = {"FIRST_PLAYER", "CONTROLLER", str(int(T.FIRST_PLAYER)), str(int(T.CONTROLLER))}
 
 try:
     from app.core.contracts import CandidateLine, CardCoverage
@@ -541,10 +539,7 @@ class StreamingStateAdapter:
         self._player_entities: dict[int, int] = {}
         self._my_player_id: int | None = None
         self._terminal_states: dict[int, set[int]] = {}
-        # Names are transient log evidence. Keep only their relation to numeric
-        # player IDs, and refuse ambiguous aliases when interpreting outcomes.
-        self._player_id_names: dict[int, set[str]] = {}
-        self._player_name_ids: dict[str, set[int]] = {}
+        self._players = LivePlayers(self._player_entities)
 
     @property
     def recent_draws(self) -> list[dict[str, int | str]]:
@@ -578,56 +573,6 @@ class StreamingStateAdapter:
         if self._terminal_states.get(other, set()) - {expected[result]}:
             return "unknown"
         return {PlayState.WON: "win", PlayState.LOST: "loss", PlayState.TIED: "tie"}[result]
-
-    def _remember_player_name(self, body: str) -> bool:
-        match = _PLAYER_NAME_RECORD.fullmatch(body.strip())
-        if not match:
-            return False
-        player_id, name = int(match[1]), match[2].strip()
-        normalized = name.casefold()
-        if normalized in _UNKNOWN_PLAYER_NAMES:
-            return True
-        self._player_id_names.setdefault(player_id, set()).add(normalized)
-        self._player_name_ids.setdefault(normalized, set()).add(player_id)
-        return True
-
-    def _resolve_named_player_entity(self, reference: str) -> int | None:
-        """Resolve only a unique explicit PlayerID/PlayerName mapping."""
-        reference = reference.strip()
-        if reference.isdecimal():
-            entity_id = int(reference)
-            return entity_id if entity_id in self._player_entities else None
-
-        normalized = reference.casefold()
-        candidates = set(self._player_name_ids.get(normalized, ()))
-        # Hearthstone logs sometimes use the untagged short name after
-        # recording a unique name#tag in DebugPrintGame.
-        candidates.update(
-            player_id for name, player_ids in self._player_name_ids.items()
-            if "#" in name and name.split("#", 1)[0] == normalized
-            for player_id in player_ids
-        )
-        if len(candidates) != 1:
-            return None
-        player_id = next(iter(candidates))
-        if len(self._player_id_names.get(player_id, ())) != 1:
-            return None
-        entities = [entity_id for entity_id, known_id in self._player_entities.items()
-                    if known_id == player_id]
-        return entities[0] if len(entities) == 1 else None
-
-    def _canonicalize_playstate(self, line: str, body: str) -> tuple[str, str] | None:
-        """Replace a named terminal reference only when its public mapping is unique."""
-        match = _PLAYSTATE_ENTITY.fullmatch(body)
-        if not match:
-            return None
-        entity_id = self._resolve_named_player_entity(match[2])
-        if entity_id is None:
-            # hslog can guess a player's entity from name order. An unresolved
-            # terminal tag is not safe evidence, so leave it out of its parser.
-            return None
-        canonical_body = f"{match[1]}{entity_id}{match[3]}"
-        return line[:-len(body)] + canonical_body, canonical_body
 
     def sync_revision(self) -> int:
         """Observe a batch atomically. Wall time and analysis output are not game changes."""
@@ -710,6 +655,7 @@ class StreamingStateAdapter:
             self._game_number += 1
             self.reset(str(self._game_number))
             self._hslog_parser = LogParser()
+            self._hslog_parser._parsing_state.manager = self._players
         if self._hslog_parser is None or self.parse_error:
             return False
         try:
@@ -991,24 +937,36 @@ class StreamingStateAdapter:
     def _apply_power_line(self, line: str, body: str, method: str) -> bool:
         parser = self._hslog_parser
         assert parser is not None
-        if method == "DebugPrintGame" and self._remember_player_name(body):
-            # These lines only contain display-name metadata. Letting hslog's
-            # name resolver consume them can guess a player entity by order,
-            # before the numeric Player Entity records have arrived.
+        ps = parser._parsing_state
+        if (ps.choice_packet and ps.choice_packet.type == ChoiceType.MULLIGAN
+                and method != "DebugPrintGame" and not (
+                    method in ("DebugPrintEntityChoices", "DebugPrintChoices")
+                    and body.startswith(("Source=", "Entities[")))):
+            # Finish exactly once. hslog.flush otherwise mutates the offer
+            # from a single card, then assumes every later receipt is named.
+            self._players.finish_offer(self._entity_tags)
+            ps.choice_packet = None
+        if method == "DebugPrintGame" and self._players.metadata(body):
             return False
-        if method == "DebugPrintPower" and body.startswith("TAG_CHANGE Entity=") and " tag=PLAYSTATE " in body:
-            canonical = self._canonicalize_playstate(line, body)
-            if canonical is None:
+        if method == "DebugPrintPower" and body.startswith("TAG_CHANGE "):
+            change = tokens.TAG_CHANGE_RE.match(body)
+            if (change and change[2] in _REQUIRE_ENTITY
+                    and parser.parse_entity_id(change[1]) is None and self._players.resolve(change[1]) is None):
+                # hslog coerces these two tags to numeric IDs before returning
+                # a packet. Missing player data must not abort the whole game.
+                self.live_evidence.invalidate()
                 return False
-            line, body = canonical
         # hslog 1.20 mutates the current packet for each tag= line. Consume the
         # delta, never mark a whole packet done or walk the growing tree again.
-        ps = parser._parsing_state
         previous_block = ps.current_block
         # hslog requires a nonempty ID for CHANGE_ENTITY. Preserve the
         # notification for an anonymous replacement without logging its line.
         unnamed = method == "DebugPrintPower" and body.startswith("CHANGE_ENTITY ") and body.endswith(" CardID=")
         packet = parser.read_line(line + "UNKNOWN" if unnamed else line)
+        if isinstance(packet, packets.Choices):
+            self._players.begin_offer(packet)
+        elif isinstance(packet, packets.ChosenEntities):
+            self._players.receipt(packet)
         if unnamed and isinstance(packet, packets.ChangeEntity):
             packet.card_id = None
         # Only a direct move is evidence of a return. Entity snapshots can
@@ -1114,6 +1072,16 @@ class StreamingStateAdapter:
             self._project_entity(eid)
         elif isinstance(packet, packets.TagChange):
             ref = packet.entity
+            if packet.tag == T.PLAYSTATE:
+                match = tokens.TAG_CHANGE_RE.fullmatch(body.strip())
+                if not match:
+                    return False
+                if isinstance(ref, PlayerReference):
+                    if packet.value in (PlayState.WON, PlayState.LOST, PlayState.TIED):
+                        self._players.finals.add((match[1], packet.value))
+                        return True
+                elif self._players.explicit(match[1]) != ref:
+                    return False
             if isinstance(ref, PlayerReference):
                 # Named player tags carry a lazy reference. Never guess whose
                 # resources or turn an unresolved name represents.
@@ -1224,7 +1192,7 @@ class StreamingStateAdapter:
                 or not all(isinstance(eid, int) for eid in offer.choices)
                 or len(set(offer.choices)) != offer.max):
             return False
-        player = offer.entity.entity_id if isinstance(offer.entity, PlayerReference) else offer.entity
+        player = self._players.offer_player(offer)
         if (not isinstance(player, int) or player not in self._player_entities
                 or self._entity_tags.get(player, {}).get(T.MULLIGAN_STATE) != Mulligan.INPUT):
             return False
@@ -1360,6 +1328,13 @@ class StreamingStateAdapter:
             self.state.turn = max(1, int(value))
             self.counters.start_turn(self.state.turn, numbered=int(value) > 0)
         elif tag == T.STATE and eid == self._game_entity and value == State.COMPLETE:
+            # Recheck names at COMPLETE: a late mapping may resolve or invalidate
+            # a short name. Keep numeric evidence independent of display names.
+            if not self.state.game_over:
+                for name, result in self._players.finals:
+                    player = self._players.resolve(name)
+                    if player is not None:
+                        self._terminal_states.setdefault(player, set()).add(result)
             self._apply_event({"type": "GAME_OVER"})
         if (tag == T.ZONE and previous_zone == Zone.DECK and value == Zone.HAND
                 and self._my_player_id is not None and tags.get(T.CONTROLLER) == self._my_player_id
