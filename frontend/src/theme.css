@@ -1,0 +1,87 @@
+/* Keep chrome and content on the same neutral scale in both windows. */
+:root {
+  --canvas: #191a1a;
+  --surface: #212322;
+  --raised: #292b2a;
+  --line: #3c3f3e;
+  --ink: #f2f1ed;
+  --secondary: #cacbc6;
+  --muted: #bfc1bc;
+  --subtle: #aeb2ac;
+  --link: #abd9ca;
+  --selected: #abd9ca;
+  --on-selected: #152721;
+  --focus: #b6e9d9;
+  --self: #f2f1ed;
+  --opponent: #cdceca;
+  --draw: #f8d99a;
+  --problem: #ffc2ab;
+  --positive: #aad8b9;
+  --negative: #efafa9;
+  --attention: #edcc95;
+  --hover: #2a2e2b;
+  --accent-dark: #364843;
+  --alert-bg: #382923;
+  --draw-bg: #383023;
+  --panel: var(--surface);
+  --primary: var(--ink);
+  color-scheme: dark;
+  color: var(--ink);
+  background: var(--canvas);
+  accent-color: var(--link);
+  scrollbar-color: #565956 transparent;
+}
+
+main.dashboard, main.overlay {
+  color: var(--ink);
+  background: var(--canvas);
+  font-family: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
+}
+main :is(input, button, textarea, select) { font-family: inherit; }
+main :is(input, button, textarea, select, a, summary):focus-visible { outline-color: var(--focus); }
+main.dashboard .primary-btn { color: var(--on-selected); background: var(--selected); }
+main.dashboard .primary-btn:not(:disabled):hover { background: var(--focus); }
+main.dashboard .ghost-btn { color: var(--link); background: var(--raised); }
+main.dashboard .ghost-btn:not(:disabled):hover { background: var(--accent-dark); }
+main.dashboard .statusline { background: var(--surface); border-color: var(--line); color: var(--secondary); }
+.overlay .pack-panel, .overlay .tracker-row > div {
+  background: var(--surface); border-color: var(--line);
+}
+.overlay .pack-panel .button-row button {
+  background: var(--raised); border-color: var(--line); color: var(--link);
+}
+
+/* Keep the drag region clear of all window actions. */
+.overlay .overlay-titlebar { user-select: none; }
+.overlay .header-icons { gap: 2px; }
+.overlay .header-icons button {
+  display: grid; place-items: center; padding: 0; width: 26px; height: 26px; border-radius: 5px;
+}
+.overlay .header-icons button:hover { background: var(--raised); }
+.overlay .bug-hint { color: var(--subtle); font-size: 11px; }
+.overlay .window-controls { gap: 2px; margin-left: 6px; }
+.overlay .window-controls .close-overlay:hover { background: #993c32; color: white; }
+.overlay[data-locked] .brand { color: var(--attention); }
+
+.session-strip {
+  display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px;
+  margin-bottom: 6px; font-variant-numeric: tabular-nums;
+}
+.overlay .session-strip .notice,
+.overlay:has(.tracker-switch input:checked) .session-strip :is(.notice, .tracker-switch) { margin: 0; }
+.session-strip .notice { font-size: 12px; line-height: 1.5; }
+.session-strip .notice:is([data-log=live], [data-log=waiting]) {
+  color: var(--subtle); background: transparent; border: 0; padding: 0;
+}
+.session-strip .notice:is([data-log=error], [data-log=stale], [data-log=disconnected]) {
+  flex-basis: 100%; color: var(--problem); background: var(--alert-bg); border: 0;
+}
+.session-strip .tracker-switch {
+  min-height: 24px; font-size: 12px; color: var(--secondary); margin: 0 0 0 auto;
+}
+.session-strip input { margin: 0; }
+@media (max-width: 370px) {
+  .session-strip .notice, .session-strip .tracker-switch { font-size: 11px; }
+  .overlay .header-icons button { width: 24px; }
+  .overlay .window-controls { margin-left: 2px; }
+}

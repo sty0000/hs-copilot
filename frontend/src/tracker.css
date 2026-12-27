@@ -1,35 +1,13 @@
-/* The overlay uses the same type and interaction colors as the desktop controls.
-   Side colors are paired with labels. Gold marks the most recent draw only. */
-.overlay {
-  --ink: #f3f5fa;
-  --secondary: #c6cedb;
-  --muted: #b3bfd1;
-  --canvas: #111317;
-  --surface: #191c22;
-  --raised: #252b35;
-  --line: #353b46;
-  --link: #99ceff;
-  --selected: #a1d4ff;
-  --on-selected: #102137;
-  --focus: #b8dcff;
-  --self: #86daff;
-  --opponent: #d5bbff;
-  --draw: #ffda8b;
-  --problem: #ffb4a9;
-}
-main.overlay {
-  font-family: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
-  background: var(--canvas); color: var(--ink); border-color: var(--line);
-  scrollbar-color: #4c5462 transparent;
+main.overlay { border-color: var(--line); }
+main.overlay, .tracker-panel :is(.deck-grid, .deck-scroll, [data-history-list], .card-face) {
+  scrollbar-width: thin; scrollbar-color: var(--line) transparent;
 }
 .overlay .brand { color: var(--ink); font: 650 14px 'Segoe UI', system-ui, sans-serif; letter-spacing: normal; gap: 6px; }
 .overlay .header-icons { color: var(--muted); }
 .overlay .header-icons button:hover { color: var(--ink); }
-.overlay .live-dot { box-shadow: none; }
-.overlay .live-dot.offline { background: var(--problem); }
 .overlay .notice { background: var(--surface); color: var(--secondary); border-color: var(--line); }
 .overlay .notice:is([role=alert], [data-log=disconnected], [data-log=error], [data-log=stale]) {
-  color: var(--problem); background: #341f21; border-color: #824b48;
+  color: var(--problem); background: var(--alert-bg); border-color: var(--problem);
 }
 .overlay :is(button, summary, select, input):focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .tracker-switch, .turn-strip, .held-row {
@@ -39,20 +17,20 @@ main.overlay {
 .tracker-switch input { accent-color: var(--link); }
 .tracker-switch small { margin-left: auto; color: var(--muted); }
 .tracker-panel {
-  background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
   font-size: var(--tracker-size, 12px); font-variant-numeric: tabular-nums; margin: 10px 0;
 }
 .overlay[data-locked] .tracker-panel { pointer-events: none; }
-.turn-strip { color: var(--secondary); justify-content: space-between; padding: 10px; }
+.turn-strip { color: var(--secondary); justify-content: space-between; padding: 8px 4px; }
 .turn-strip b { color: var(--ink); }
-.tracker-panel summary, .held-row { border-top: 1px solid var(--line); padding: 8px 10px; }
-.tracker-panel summary { cursor: pointer; }
+.tracker-panel summary, .held-row { border-top: 1px solid var(--line); padding: 8px 4px; }
+.tracker-panel summary { cursor: pointer; font-weight: 600; }
+.tracker-panel summary::marker { color: var(--muted); }
 .tracker-panel small { color: var(--muted); font-size: 11px; }
-.tracker-panel summary small { float: right; }
-.tracker-panel p { margin: 6px 10px 9px; color: var(--secondary); overflow-wrap: anywhere; }
+.tracker-panel summary small { float: right; font-weight: 400; }
+.tracker-panel p { margin: 6px 4px 9px; color: var(--secondary); overflow-wrap: anywhere; }
 [data-history-filter] {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px;
-  background: var(--canvas); padding: 3px; margin: 0 9px 8px; border-radius: 9px;
+  margin: 0 4px 8px;
 }
 [data-history-filter] label { position: relative; min-width: 0; cursor: pointer; }
 [data-history-filter] input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
@@ -61,7 +39,7 @@ main.overlay {
   color: var(--secondary); overflow-wrap: anywhere;
 }
 [data-history-filter] label:hover span { background: var(--raised); }
-[data-history-filter] input:checked + span { color: var(--on-selected); background: var(--selected); font-weight: 650; }
+[data-history-filter] input:checked + span { color: var(--selected); background: var(--raised); font-weight: 650; }
 [data-history-filter] input:focus-visible + span { outline: 2px solid var(--focus); }
 .tracker-panel .play-totals summary { color: var(--secondary); }
 [data-history-list] {
@@ -73,17 +51,17 @@ main.overlay {
 [data-history-list]:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 [data-history-list] li {
   display: grid; align-items: baseline; grid-template-columns: 5em 2.25em minmax(0, 1fr);
-  gap: 8px; padding: 0 10px; overflow-wrap: anywhere;
+  gap: 8px; padding: 0 4px; overflow-wrap: anywhere;
 }
-[data-history-list] li:nth-child(odd) { background: #20242b; }
+[data-history-list] li:is(:hover, :focus-within) { background: var(--hover); }
 [data-history-list] li > span { color: var(--muted); }
 [data-history-list] [data-side=me] { color: var(--self); }
-[data-history-list] [data-side=opponent] { color: var(--opponent); }
+[data-history-list] [data-side=opponent] { color: var(--opponent); font-weight: 500; }
 .tracker-panel [data-history-list] .card-label { white-space: normal; overflow-wrap: anywhere; }
 .return-history li { grid-template-columns: 5em 2.25em 3.25em minmax(0, 1fr); gap: 4px; }
 .graveyard-history li { grid-template-columns: 5em 2.25em 2.25em minmax(0, 1fr); gap: 4px; }
-.held-row span { border-radius: 4px; color: var(--secondary); background: var(--raised); padding: 3px 5px; }
-.held-row b { color: #fff; margin-right: 5px; }
+.held-row span { color: var(--secondary); padding: 2px 4px; }
+.held-row b { color: var(--ink); margin-right: 5px; }
 .overlay .state-row, .overlay .tracker-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 /* Keep the title's initial inset out of the scrollport. Otherwise card names
    scroll through the gap above the pinned counters. */
@@ -91,36 +69,32 @@ main.overlay { padding-top: 0; }
 .overlay .overlay-titlebar { margin-top: 18px; }
 .overlay .tracker-pinned {
   position: sticky; top: 0; z-index: 2; background: var(--canvas);
-  box-shadow: 0 1px var(--line), 0 4px 8px #06091140;
+  box-shadow: 0 1px var(--line);
 }
-.tracker-pinned .turn-strip { font-size: var(--tracker-size, 12px); padding: 0 9px 8px; font-variant-numeric: tabular-nums; }
+.tracker-pinned .turn-strip { font-size: var(--tracker-size, 12px); padding: 2px 4px 8px; font-variant-numeric: tabular-nums; }
 .overlay:has(.tracker-switch input:checked) { padding: 0 12px 10px; }
 .overlay:has(.tracker-switch input:checked) .overlay-titlebar { margin-top: 10px; }
 .overlay:has(.tracker-switch input:checked) :is(header, .notice) { margin-bottom: 5px; }
 .overlay:has(.tracker-switch input:checked) :is(.tracker-row, .tracker-switch, .tracker-panel) { margin: 5px 0; }
 .zone-counts {
   grid-column: 1 / -1; width: 100%; table-layout: fixed; border-spacing: 0;
-  overflow: hidden; border: 1px solid var(--line); border-radius: 9px; font-variant-numeric: tabular-nums;
+  font-variant-numeric: tabular-nums;
 }
-.zone-counts th { font-size: var(--tracker-size, 12px); font-weight: 500; padding: 4px 0; color: var(--secondary); }
-.zone-counts td { font-size: calc(var(--tracker-size, 12px) + 3px); font-weight: 650; text-align: center; }
-.zone-counts tbody tr:first-child { background: #182630; color: var(--ink); }
-.zone-counts tbody tr:last-child { background: #251f32; }
-.zone-counts tbody th { font-weight: 650; box-shadow: inset 3px 0 currentColor; }
-.zone-counts tbody tr:first-child th { color: var(--self); }
-.zone-counts tbody tr:last-child th { color: var(--opponent); }
+.zone-counts th { font-size: var(--tracker-size, 12px); font-weight: inherit; padding: 3px 0; }
+.zone-counts tr > :first-child { text-align: left; padding-left: 4px; }
+.zone-counts td { font-size: calc(var(--tracker-size, 12px) + 3px); text-align: center; }
+.zone-counts thead { color: var(--subtle); }
+.zone-counts tbody tr:first-child { color: var(--self); font-weight: 650; }
+.zone-counts tbody tr:last-child { color: var(--opponent); font-weight: 500; }
 .deck-scroll { max-height: 182px; overflow: auto; }
 .overlay:has(.tracker-switch input:checked) .deck-scroll { max-height: min(40vh, 286px); }
 @media (max-width: 360px) {
-  .overlay .header-icons { gap: 4px; }
-  .overlay .brand { gap: 4px; letter-spacing: .5px; }
+  .overlay .brand { gap: 4px; }
   .overlay .tracker-row .eyebrow { letter-spacing: 0; }
-  .overlay .header-icons > svg { display: none; }
 }
 .deck-scroll table { width: 100%; table-layout: fixed; border-collapse: collapse; }
 .deck-scroll th, .deck-scroll td { padding: 5px 3px; text-align: right; white-space: nowrap; }
-.deck-scroll th { position: sticky; top: 0; background: #2b313b; color: var(--secondary); font-size: 11px; }
-.deck-scroll tr:nth-child(even) { background: #1e2128; }
+.deck-scroll th { position: sticky; top: 0; background: var(--surface); color: var(--secondary); font-size: 11px; }
 .deck-scroll tr > :first-child { width: 12%; text-align: center; color: var(--secondary); }
 .deck-scroll tr > :nth-child(2) { width: 39%; text-align: left; overflow: hidden; text-overflow: ellipsis; }
 .deck-scroll tr > :nth-child(3) { width: 11%; color: var(--muted); }
@@ -128,11 +102,12 @@ main.overlay { padding-top: 0; }
 .deck-list { position: relative; }
 .deck-list summary { padding-right: 78px; }
 .deck-list[open]:has(.odds-help) summary { padding-right: 214px; }
-.deck-controls { position: absolute; top: 4px; right: 6px; display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.deck-controls { position: absolute; top: 4px; right: 4px; display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .deck-controls select {
-  padding: 2px 6px; border: 1px solid #545e6e; border-radius: 5px;
-  font: inherit; background: var(--raised); color: var(--ink); cursor: pointer;
+  padding: 3px 6px; border: 0; border-radius: 5px;
+  font: inherit; background: var(--surface); color: var(--ink); cursor: pointer;
 }
+.deck-controls select:hover { background: var(--hover); }
 .deck-controls .odds-help {
   font: inherit; color: var(--link); padding: 2px 0; background: none; border: 0; cursor: help;
 }
@@ -147,16 +122,16 @@ main.overlay { padding-top: 0; }
 }
 .deck-grid {
   /* Reserve space for the controls, pinned counters and draw probabilities. */
-  --deck-room: clamp(140px, 100vh - 304px, 480px);
+  --deck-room: clamp(140px, 100vh - 276px, 480px);
   --row-height: calc(var(--tracker-size, 12px) + 8px);
   display: grid; grid-auto-flow: column; grid-template-columns: repeat(2, minmax(0, 1fr));
   grid-template-rows: repeat(var(--deck-rows), var(--row-height));
-  list-style: none; margin: 0; padding: 0 5px; column-gap: 6px;
+  list-style: none; margin: 0; padding: 0; column-gap: clamp(12px, 10vw - 20px, 22px);
   overflow-y: auto; max-height: var(--deck-room);
 }
 @supports (height: round(down, 10px, 1px)) {
   /* Trim padding before resorting to scrolling. Keep the selected font size.
-     Each row needs an 18px cost label and a 1px separator. */
+     Each row needs an 18px cost label and 1px clearance. */
   .deck-grid {
     --row-height: clamp(19px, round(down, var(--deck-room) / var(--deck-rows), 1px), var(--tracker-size, 12px) + 8px);
     max-height: round(down, var(--deck-room), var(--row-height));
@@ -166,13 +141,11 @@ main.overlay { padding-top: 0; }
 .tracker-panel .deck-grid .card-label, .deck-grid b { line-height: 18px; }
 .deck-grid li {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px;
-  padding: 0 5px 0 0; border-bottom: 1px solid transparent;
+  padding: 0 4px 0 0;
 }
-.deck-grid li[data-cost-end] { border-bottom-color: #404754; }
-.deck-scroll [data-cost-end] td { box-shadow: inset 0 -1px #404754; }
-.deck-grid li:is(:hover, :focus-within), .deck-scroll tbody tr:is(:hover, :focus-within) { background: #1e2c3d; }
+.deck-grid li:is(:hover, :focus-within), .deck-scroll tbody tr:is(:hover, :focus-within) { background: var(--hover); }
 .draw-tools {
-  display: flex; align-items: center; gap: 8px; padding: 4px 9px; min-height: 25px;
+  display: flex; align-items: center; gap: 8px; padding: 4px; min-height: 25px;
   font-size: 11px; color: var(--secondary);
 }
 .draw-tools span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -180,21 +153,24 @@ main.overlay { padding-top: 0; }
 .draw-tools label { display: flex; align-items: center; gap: 5px; margin-left: auto; white-space: nowrap; cursor: pointer; }
 .draw-tools input { margin: 0; accent-color: var(--link); }
 .deck-grid li span:first-child {
-  color: #dde4ef; font-weight: 600; min-width: 22px; text-align: center;
-  background: var(--raised); line-height: 18px; border-radius: 4px;
+  color: var(--secondary); font-weight: 600; min-width: 22px; text-align: center; line-height: 18px;
 }
-.deck-grid b, .copy-odds b { color: var(--muted); font-weight: 500; }
+/* Keep cost group boundaries in the number column, clear of the names. */
+.deck-grid :where([data-cost-end]) span:first-child, .deck-scroll :where([data-cost-end]) td:first-child {
+  box-shadow: inset 0 -1px var(--line);
+}
+.deck-grid b, .copy-odds b { color: var(--subtle); font-weight: 400; }
+.deck-grid li:is(:hover, :focus-within) b { color: var(--muted); }
 .deck-grid [data-multiple] b, .deck-scroll [data-multiple] td:nth-child(3) {
   color: var(--ink); font-weight: 700;
 }
 .tracker-panel .depleted, .tracker-panel .depleted :is(b, td, span:first-child) {
-  color: var(--muted); background: var(--canvas);
+  color: var(--muted);
 }
-.tracker-panel .depleted span:first-child { background: transparent; }
 .tracker-panel .deck-grid li[data-drawn], .tracker-panel .deck-scroll tr[data-drawn] {
-  color: var(--draw); background: #392d1b;
+  color: var(--draw); background: var(--draw-bg);
 }
 .tracker-panel [data-drawn] :is(b, td, span:first-child) { background: transparent; color: inherit; }
 .tracker-panel [data-drawn] :is(td, span):first-child { box-shadow: inset 3px 0 var(--draw); }
-.copy-odds { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 6px 9px; color: var(--secondary); font-size: calc(var(--tracker-size, 12px) - 1px); }
+.copy-odds { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 6px 4px; color: var(--secondary); font-size: calc(var(--tracker-size, 12px) - 1px); }
 .copy-odds span { white-space: nowrap; color: var(--ink); }

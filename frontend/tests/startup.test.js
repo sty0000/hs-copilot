@@ -59,6 +59,22 @@ it('distinguishes live exact data from a stale or disconnected log', () => {
   expect(render({ ...complete, logs: { ...data.logs, connected: false } })).toContain('日志目录')
 })
 
+it('keeps routine diagnostics compact without hiding event time or probability limits', () => {
+  const ready = { ...data, deck: { ...data.deck, expected: 30, mapped: 30, missing: 0, ambiguous: 0, complete: true, exact: true } }
+  const html = render(ready)
+  expect(html).toMatch(/最近事件 \d+:\d+:\d+/)
+  expect(html).toContain('50 张 · demo')
+  expect(html).toContain('牌表 30/30')
+  expect(html).toContain('<summary>概率说明</summary><p>有余牌时显示下一抽和未来 2 至 10 抽的均匀抽取概率。</p>')
+  expect(html).toContain('本机服务版本 · v' + data.version)
+  expect(html).not.toMatch(/正在读取对局事件|按副本映射|缺失 0|冲突 0|已载入/)
+  const manual = render({ ...ready, deck: { ...ready.deck, manual_reference: true } })
+  expect(manual).toContain('已手选 · 余牌仅供参考')
+  expect(manual).toContain('精确概率暂停')
+  expect(manual).toContain('恢复自动识别')
+  expect(manual).not.toContain('精确概率可用')
+})
+
 it.each([
   ['auto', null, false, '正在检查日志目录'],
   ['auto', 0, false, '未找到日志目录'],

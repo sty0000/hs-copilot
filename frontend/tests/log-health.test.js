@@ -21,6 +21,16 @@ describe('Power.log freshness', () => {
     expect(render(true, { ...logs, last_event_at: null })).toContain('最近事件 —')
   })
 
+  it('keeps a labeled live clock and spells out the last event when stale', () => {
+    expect(render(true, logs)).toMatch(/<time aria-label="最近事件 [\d:]+" title="最近事件 [\d:]+">[\d:]+<\/time>/)
+    const stale = renderToStaticMarkup(React.createElement(LogHealth, {
+      online: true, pure: true, logs: { ...logs, status: 'stale' },
+    }))
+    expect(stale).toContain('data-log="stale"')
+    expect(stale).toMatch(/日志已停滞 · 最近事件 [\d:]+/)
+    expect(stale).not.toContain('战术建议')
+  })
+
   it('disables analysis at the deadline even when snapshots keep arriving', () => {
     expect(canAnalyze(live)).toBe(true)
     vi.advanceTimersByTime(30_000)
