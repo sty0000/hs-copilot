@@ -255,6 +255,60 @@ describe('public overlay', () => {
     }
   })
 
+  it('lists confirmed causes separately from hand and deck sources and keeps hidden names anonymous', () => {
+    const graveyard_history = Object.freeze([
+      { turn: null, side: 'me', card_id: 'A', source: 'HAND', cause: 'discard' },
+      { turn: 2, side: 'opponent', card_id: null, source: 'DECK', cause: 'burned', name: 'PRIVATE' },
+      { turn: 3, side: 'opponent', card_id: null, source: 'HAND', cause: null, entity_id: 'HIDDEN' },
+      { turn: 3, side: 'me', card_id: 'B', source: 'DECK', cause: null },
+    ])
+    const data = { faces: tracker.faces, graveyard_history }
+    const page = html(true, data)
+    expect(page).toContain('<details class="graveyard-records"><summary>手牌与牌库入墓 · 4')
+    expect(page).toContain('按入墓时控制方筛选')
+    expect(page).toContain('其余只标来源')
+    expect(page).toContain('爆牌不代表手牌已满')
+    expect(page).toContain('不等于复活池')
+    expect(page).not.toMatch(/PRIVATE|HIDDEN|death-history|play-history|return-history/)
+    expect(page.replace(/<[^>]+>|\s/g, '')).toContain('全部4己方2对方2')
+    const list = page.match(/<ol class="graveyard-history".*?<\/ol>/)[0]
+    expect(list).toContain('tabindex="0"')
+    expect(list.replace(/<[^>]+>/g, '')).toBe('第 3 回合己方牌库随从第 3 回合对方手牌牌名未知第 2 回合对方爆牌牌名未知回合未知己方弃牌免费牌')
+    expect(list.match(/class="card-label"/g)).toHaveLength(2)
+    expect(list.match(/<span>牌名未知<\/span>/g)).toHaveLength(2)
+    expect(html(false, data)).toContain('上次快照 · 新 → 旧')
+    expect(html(true, data)).toEqual(page)
+  })
+
+  it('keeps the graveyard filter and causes independent of the three other histories', () => {
+    const event = { turn: 3, side: 'me', card_id: 'A', destination: 'HAND', source: 'DECK', cause: 'burned' }
+    const page = html(true, { ...tracker, play_history: [event], death_history: [event],
+      return_history: [event], graveyard_history: [event] })
+    const radios = [...page.matchAll(/<input [^>]*type="radio"[^>]*name="([^"]+)"[^>]*>/g)]
+    expect(radios).toHaveLength(12)
+    expect(new Set(radios.filter(m => m[0].includes('checked')).map(m => m[1])).size).toBe(4)
+    expect(page).toContain('class="graveyard-filter"')
+    expect(page.match(/<span>爆牌<\/span>/g)).toHaveLength(1)
+    expect(page.match(/<span>回手<\/span>/g)).toHaveLength(1)
+  })
+
+  it('hides absent and empty graveyard records and rejects missing or conflicting evidence as a whole', () => {
+    expect(html(true)).not.toContain('graveyard-records')
+    expect(html(true, { graveyard_history: [] })).not.toContain('graveyard-records')
+    const good = { turn: 3, side: 'me', card_id: 'DONT_RENDER', source: 'HAND', cause: 'discard' }
+    for (const graveyard_history of [
+      null, {}, [null], [good, { ...good, turn: 0 }], [good, { ...good, side: 'other' }],
+      [good, { ...good, card_id: ' ' }], [good, { ...good, source: 'DECK' }],
+      ...[undefined, null, 'hand', 'SECRET', 'PLAY', 1].map(source => [good, { ...good, source, cause: null }]),
+      ...[undefined, 'burned', 'unknown', 0, false].map(cause => [good, { ...good, cause }]),
+    ]) {
+      const page = html(true, { ...tracker, graveyard_history })
+      expect(page).toContain('手牌与牌库入墓记录无法核对')
+      expect(page).not.toMatch(/graveyard-filter|graveyard-history|DONT_RENDER/)
+      expect(page).toContain('免费牌 ×2')
+    }
+  })
+
   it('blocks every analysis mode in tracker-only mode before fetch', async () => {
     const state = { tracker_only: true, log_status: { status: 'live', connected: true, last_event_at: Date.now()/1000, stale_after_seconds: 30 } }
     const fetch = vi.fn()

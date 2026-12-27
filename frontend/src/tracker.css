@@ -47,6 +47,7 @@
 [data-history-list] [data-side=opponent] { color: #f2c481; }
 .tracker-panel [data-history-list] .card-label { white-space: normal; overflow-wrap: anywhere; }
 .return-history li { grid-template-columns: 5em 2.25em 3.25em minmax(0, 1fr); gap: 4px; }
+.graveyard-history li { grid-template-columns: 5em 2.25em 2.25em minmax(0, 1fr); gap: 4px; }
 .held-row span { border-radius: 4px; color: #b8cdf5; background: #1e2c42; padding: 3px 5px; }
 .held-row b { color: #fff; margin-right: 5px; }
 .overlay .state-row, .overlay .tracker-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
