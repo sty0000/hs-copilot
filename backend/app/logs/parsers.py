@@ -7,6 +7,8 @@ from typing import Any
 
 from hearthstone.deckstrings import parse_deckstring
 
+from app.deck.preview import version_key
+
 
 MODE_RANKED = "ranked"
 MODE_ARENA = "arena"
@@ -45,6 +47,7 @@ class DecksLogParser:
     def __init__(self) -> None:
         self.state = DeckLogState()
         self._deck_line = 0
+        self.version: str | None = None
 
     @property
     def reading_queue(self) -> bool:
@@ -63,6 +66,7 @@ class DecksLogParser:
         body = self.body(line)
         if body == self.QUEUE_HEADER:
             self.state = DeckLogState(complete=False)
+            self.version = None
             self._deck_line = 1
             return self.state
         if self._deck_line:
@@ -81,6 +85,11 @@ class DecksLogParser:
                         and all(0 < dbf < 2**31 and n > 0 for dbf, n in cards)):
                     self.state.dbf_ids = [dbf for dbf, n in cards for _ in range(n)]
                     self.state.expected_size = len(self.state.dbf_ids)
+                    try:
+                        self.version = version_key(body)
+                    except ValueError:
+                        # Live counts also support codes outside the saved library's formats.
+                        self.version = None
             return self.state
         try:
             data = json.loads(text)

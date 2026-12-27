@@ -85,50 +85,49 @@
 .dashboard .tracker-tools article {
   padding: 0; border: none; border-radius: 0; background: transparent; overflow: visible; min-width: 0; min-height: 0;
 }
-.tracker-tools h2, .history-heading { display: flex; align-items: center; gap: 10px; margin: 0 0 16px; }
-.tracker-tools h2 { font-size: 18px; font-weight: 600; }
+.tracker-tools h2 { display: flex; align-items: center; gap: 10px; margin: 0 0 16px; font-size: 18px; font-weight: 600; }
 .tracker-tools h2 svg { color: var(--link); width: 19px; height: 19px; }
-.history-heading { flex-wrap: wrap; justify-content: space-between; }
-.history-heading h2, .history-heading .tracker-switch { margin: 0; }
+.history-heading { display: flow-root; margin-bottom: 16px; }
+.history-heading h2 { float: left; line-height: 26px; margin: 0 10px 0 0; }
+.history-settings summary {
+  width: fit-content; max-width: 100%; margin-left: auto; list-style-position: inside; cursor: pointer;
+  font-size: 13px; line-height: 26px; color: var(--secondary);
+}
 .history-overview { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 12px 28px; }
 .history-overview > div { font-size: 14px; color: var(--secondary); overflow-wrap: anywhere; }
-.history-overview strong { margin-top: 4px; display: block; font-size: 29px; font-weight: 600; color: #f3f7ff; }
+.history-overview strong { margin-top: 4px; display: block; font-size: 29px; font-weight: 600; color: var(--primary, #f3f7ff); }
 .recent-games { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 10px; }
-.recent-games [data-outcome] {
-  font-size: 12px; border-radius: 6px; padding: 4px 7px; color: #d5deed; background: #30394a;
-}
-.recent-games [data-outcome=win] { color: #8debc9; background: #173b34; }
-.recent-games [data-outcome=loss] { color: #ffb3af; background: #43262f; }
+.recent-games [data-outcome] { font-size: 13px; padding: 1px 3px; }
+.recent-games [data-outcome=win], .matchup-recent [data-outcome=win] strong { color: var(--positive); }
+.recent-games [data-outcome=loss], .matchup-recent [data-outcome=loss] strong { color: var(--negative, #ffb3af); }
 .history-card .notice { font-size: 13px; color: var(--secondary); }
 .history-card .notice[role=alert] { color: var(--attention); }
 .history-card p { margin-block: 10px 0; }
-.history-card .muted { font-size: 13px; line-height: 1.65; color: #a9b6ca; }
-.history-card .matchup-switch { margin: 14px 0 0; }
-.matchup-switch:has(input:disabled), .matchup-switch input:disabled { color: var(--secondary); cursor: default; }
-.history-card .matchup-switch + p { margin-top: 4px; }
+.history-card .muted { font-size: 13px; line-height: 1.65; color: var(--secondary); }
+.history-options { clear: both; display: grid; gap: 10px; margin-top: 12px; }
+.history-options .tracker-switch { margin: 0; }
+.history-options :is(label:has(input:disabled), input:disabled) { color: var(--secondary); cursor: default; }
+.history-card .history-settings p { margin-top: 6px; }
 .matchup-details { font-size: 14px; margin-top: 5px; }
 .matchup-details summary { color: var(--link); padding-block: 7px; cursor: pointer; }
 .matchup-filters {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 98px), 1fr)); gap: 10px;
   margin-block: 6px 12px; color: var(--secondary); font-size: 13px;
 }
-.matchup-filters label { display: grid; gap: 5px; min-width: 0; }
-.matchup-filters select {
-  border-radius: 7px; border: 1px solid #425066; padding: 6px; min-width: 0; width: 100%;
-  color-scheme: dark; background: var(--panel); color: #f3f7ff; font-size: 14px;
+.version-filter { font-size: 13px; color: var(--secondary); margin-block: 6px 10px; }
+.matchup-details label { display: grid; gap: 5px; min-width: 0; }
+.matchup-details select {
+  border-radius: 7px; border: 1px solid var(--line); padding: 6px; min-width: 0; width: 100%;
+  color-scheme: dark; background: var(--panel); color: var(--primary, #f3f7ff); font-size: 14px;
 }
 .matchup-stats { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 14px; color: var(--secondary); }
-.matchup-stats strong { font-size: 17px; color: #f3f7ff; }
+.matchup-stats strong { font-size: 17px; color: var(--primary, #f3f7ff); }
 .matchup-recent { margin: 4px 0 0; list-style: none; padding: 0; color: var(--secondary); }
 .matchup-recent li {
   display: grid; grid-template-columns: 2.1em 1fr auto 1fr 4.1em; gap: 8px; align-items: center;
   padding-block: 7px; border-bottom: 1px solid var(--line);
 }
 .matchup-recent li span:last-child { text-align: right; }
-.matchup-recent li span:first-of-type { color: #86daff; }
-.matchup-recent li span:nth-of-type(2) { color: #d5bbff; }
-.matchup-recent [data-outcome=win] strong { color: #8debc9; }
-.matchup-recent [data-outcome=loss] strong { color: #ffb3af; }
 .quick-notes { margin-top: 14px; }
 .quick-notes summary { color: var(--link); cursor: pointer; padding-block: 6px; font-size: 14px; }
 .quick-notes .note-form :is(input, textarea) { font: inherit; font-size: 14px; min-width: 0; }

@@ -339,18 +339,33 @@ ipcMain.handle('deck-reference', async (event, change) => {
   }
 })
 
-ipcMain.handle('local-history', async (event, enabled, matchups) => {
-  if (!fromDashboard(event) || (enabled !== undefined && typeof enabled !== 'boolean') ||
-      (matchups !== undefined && (enabled !== true || typeof matchups !== 'boolean'))) {
-    throw new Error('Invalid history request')
-  }
-  const response = await fetch('http://127.0.0.1:8765/api/tracker/history', {
-    redirect: 'error', signal: AbortSignal.timeout(3500),
+async function dashboardHistory(event, path, body) {
+  if (!fromDashboard(event)) throw new Error('Invalid history request')
+  const response = await fetch('http://127.0.0.1:8765/api/tracker/history' + path, {
+    redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(3500),
     headers: { 'Content-Type': 'application/json', 'X-Local-History': 'local' },
-    ...(enabled === undefined ? {} : { method: 'POST', body: JSON.stringify({ enabled, matchups }) }),
+    ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }),
   })
   if (!response.ok) throw new Error('History unavailable')
-  return response.json()
+  const result = await response.json()
+  if (!fromDashboard(event)) throw new Error('Invalid history request')
+  return result
+}
+
+ipcMain.handle('local-history', (event, enabled, matchups, versions) => {
+  if ((enabled !== undefined && typeof enabled !== 'boolean') ||
+      [matchups, versions].some(v => v !== undefined && (enabled !== true || typeof v !== 'boolean')) ||
+      (matchups !== undefined && versions !== undefined)) {
+    throw new Error('Invalid history request')
+  }
+  return dashboardHistory(event, '', enabled === undefined ? undefined : { enabled, matchups, versions })
+})
+
+ipcMain.handle('version-history', (event, deckstring) => {
+  if (typeof deckstring !== 'string' || deckstring.length > 1024 || !/^AA[A-Za-z0-9+/]+={0,2}$/.test(deckstring)) {
+    throw new Error('Invalid deck code')
+  }
+  return dashboardHistory(event, '/version', { deckstring })
 })
 
 ipcMain.handle('import-cards', async (event, body) => {

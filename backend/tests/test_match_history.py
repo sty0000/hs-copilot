@@ -191,3 +191,21 @@ def test_matchup_write_failure_rolls_back_result_for_retry(db):
     assert stats["write_error"] and not stats["recent"] and not stats["matchups"]["recent"]
     h.record("a" * 64, "win")
     assert h.summary()["recent"] == ["win"]
+
+
+def test_version_failure_is_atomic_and_invalid_or_spectator_keys_are_not_saved(db):
+    history = MatchHistory(db)
+    history.configure(True)
+    history.configure(True, matchups=True, versions=True)
+    perspective = OpeningMatchup("MAGE", None, True)
+    version = "c" * 64
+    db.execute("""CREATE TRIGGER reject_version BEFORE INSERT ON tracker_versions
+                  BEGIN SELECT RAISE(ABORT, 'test failure'); END""")
+    history.record("1" * 64, "win", perspective, version)
+    stats = history.summary()
+    assert stats["write_error"] and not stats["recent"] and not stats["matchups"]["recent"]
+    history.record("2" * 64, "win", perspective, "private")
+    history.record("3" * 64, "spectator", perspective, version)
+    history.record("4" * 64, "unknown", None, version)
+    assert history.summary()["recent"] == ["unknown", "spectator", "win"]
+    assert not history.summary()["versions"]["recorded"]

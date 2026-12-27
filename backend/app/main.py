@@ -11,6 +11,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, WebSocket, W
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from app.deck.preview import version_key
 from app.game import StreamingStateAdapter, anti_lethal, monte_carlo_outs, plan_routes
 from app.knowledge import DATABASE_PATH, KnowledgeStore, ensure_data_dir, get_database_path
 from app.knowledge.secrets import SecretEncryptionError
@@ -53,7 +54,7 @@ async def lifespan(app: FastAPI):
 
     def record_result(key: str, outcome: str) -> None:
         # Capture now. A single poll can also contain the next game's start.
-        app.state.history.record(key, outcome, adapter.matchup.result(adapter))
+        app.state.history.record(key, outcome, adapter.matchup.result(adapter), app.state.logs.finished_version())
 
     app.state.logs = LiveLogs(HearthstoneLogWatcher(), adapter, mode_adapter, store.resolve_deck_ids,
                               on_finish=record_result)
@@ -176,14 +177,29 @@ async def tracker_history(history: MatchHistory = Depends(local_history)) -> dic
 @app.post("/api/tracker/history")
 async def save_history(enabled: bool = Body(embed=True, strict=True),
                        matchups: bool | None = Body(default=None, strict=True),
+                       versions: bool | None = Body(default=None, strict=True),
                        history: MatchHistory = Depends(local_history)) -> dict:
     try:
-        if matchups is not None and not (enabled and history.enabled()):
+        if (matchups is not None or versions is not None) and not (enabled and history.enabled()):
             raise HTTPException(409, "请先开启基础战绩")
-        history.configure(enabled, matchups=matchups is True)
+        history.configure(enabled, matchups=matchups, versions=versions)
     except sqlite3.Error:
         raise HTTPException(503, "无法更新战绩设置") from None
     return await tracker_history(history)
+
+
+@app.post("/api/tracker/history/version")
+async def version_history(payload: Any = Body(...), history: MatchHistory = Depends(local_history)) -> dict:
+    # Only a selected code travels to the local service. Keep it out of URLs,
+    # validation responses and persisted history.
+    if not isinstance(payload, dict) or set(payload) != {"deckstring"}:
+        raise HTTPException(422, "请提供一个套牌码")
+    try:
+        return history.breakdown(version_key(payload["deckstring"]))
+    except ValueError:
+        raise HTTPException(422, "无法确认套牌版本") from None
+    except sqlite3.Error:
+        raise HTTPException(503, "本地战绩暂不可用") from None
 
 
 @app.get("/api/logs/status")

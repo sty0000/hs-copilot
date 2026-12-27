@@ -6,7 +6,7 @@ from hearthstone import deckstrings
 from hearthstone.enums import FormatType
 
 from app.deck import DeckCodec
-from app.deck.preview import preview_deck
+from app.deck.preview import preview_deck, version_key
 from app.knowledge import KnowledgeStore
 
 
@@ -53,8 +53,16 @@ def test_flat_duplicate_encoding_and_legacy_wild_without_sideboard_flag(catalog)
     old = base64.b64encode(base64.b64decode(code)[:-1]).decode("ascii")
     result = preview_deck(old, catalog)
     assert result == preview_deck(code, catalog)
+    assert version_key(old) == version_key(make_code([(dbf, 2) for dbf in range(1, 21)], fmt=FormatType.FT_WILD))
     assert result["format"] == "wild" and result["size"] == 40 and not result["sideboard"]
     assert len(result["cards"]) == 20 and all(row["count"] == 2 for row in result["cards"])
+
+
+def test_version_key_distinguishes_format_hero_card_copies_and_sideboard_owner():
+    codes = [make_code(), make_code(fmt=FormatType.FT_WILD), make_code(hero=43),
+             make_code([*PAIRS[:-1], (15, 1), (16, 1)]), make_code(sideboard=[(99, 1, 1)]),
+             make_code(sideboard=[(99, 1, 2)]), make_code(sideboard=[(99, 2, 1)])]
+    assert len({version_key(code) for code in codes}) == len(codes)
 
 
 def test_existing_wild_example_without_generating_the_input(catalog):

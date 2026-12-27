@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { LIBRARY_KEY, readVersions, removeVersion, saveVersion } from '../src/deckVersions'
+import { LIBRARY_KEY, readVersions, removeVersion, saveVersion, watchVersions } from '../src/deckVersions'
 
 const code = 'AAECAQY='
 const first = { id: 1, name: '冰法', code }
@@ -15,6 +15,36 @@ beforeEach(() => {
 })
 
 afterEach(() => vi.unstubAllGlobals())
+
+it('refreshes version choices on local edits, cross-window storage changes, corruption and clearing', async () => {
+  vi.stubGlobal('window', new EventTarget())
+  const receive = vi.fn()
+  const stop = watchVersions(receive)
+  const storage = key => window.dispatchEvent(Object.assign(new Event('storage'), { key }))
+  try {
+    expect(receive).toHaveBeenLastCalledWith([])
+    await saveVersion(first.name, code)
+    expect(receive).toHaveBeenLastCalledWith([first])
+    await removeVersion(first)
+    expect(receive).toHaveBeenLastCalledWith([])
+    raw = JSON.stringify({ nextId: 2, versions: [first] })
+    storage('another-key')
+    expect(receive).toHaveBeenCalledTimes(3)
+    storage(LIBRARY_KEY)
+    expect(receive).toHaveBeenLastCalledWith([first])
+    raw = '{'
+    storage(LIBRARY_KEY)
+    expect(receive).toHaveBeenLastCalledWith(null)
+    raw = null
+    storage(null)
+    expect(receive).toHaveBeenLastCalledWith([])
+  } finally {
+    stop()
+  }
+  storage(LIBRARY_KEY)
+  await saveVersion(first.name, code)
+  expect(receive).toHaveBeenCalledTimes(6)
+})
 
 it('saves only the name, code and stable version ID, including same-name revisions', async () => {
   expect(readVersions()).toEqual([])

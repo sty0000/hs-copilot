@@ -3,6 +3,7 @@ type Library = { nextId: number; versions: SavedDeck[] }
 
 export const LIBRARY_KEY = 'hs-copilot.deck-versions.v1'
 const capacity = 60
+const localEdits = new EventTarget()
 class LibraryError extends Error {}
 
 export function isDeckCode(value: unknown): value is string {
@@ -50,6 +51,25 @@ export function readVersions(): SavedDeck[] {
   return load().versions
 }
 
+export function watchVersions(receive: (versions: SavedDeck[] | null) => void) {
+  function refresh() {
+    let versions
+    try { versions = readVersions() } catch { versions = null }
+    receive(versions)
+  }
+  function changed(event: StorageEvent) {
+    if (event.key === null || event.key === LIBRARY_KEY) refresh()
+  }
+  // The writing window does not receive its own storage event.
+  localEdits.addEventListener('change', refresh)
+  window.addEventListener('storage', changed)
+  refresh()
+  return () => {
+    localEdits.removeEventListener('change', refresh)
+    window.removeEventListener('storage', changed)
+  }
+}
+
 async function update(change: (library: Library) => void): Promise<SavedDeck[]> {
   try {
     return await navigator.locks.request(LIBRARY_KEY, { signal: AbortSignal.timeout(3000) }, () => {
@@ -60,6 +80,7 @@ async function update(change: (library: Library) => void): Promise<SavedDeck[]> 
       } catch {
         throw new LibraryError('写入失败，请检查本地存储权限和剩余空间。')
       }
+      localEdits.dispatchEvent(new Event('change'))
       return library.versions
     })
   } catch (error) {

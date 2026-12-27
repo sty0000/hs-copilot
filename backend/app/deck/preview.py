@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 from collections import Counter
 
 from hearthstone import deckstrings
@@ -47,6 +49,13 @@ def _parse(code: str):
     if code != encoded and (sideboards or raw + b"\0" != base64.b64decode(encoded)):
         raise ValueError("套牌码包含多余数据或编码不规范")
     return _FORMATS[fmt], heroes[0], main, reserve
+
+
+def version_key(code: str) -> str:
+    """Match equivalent encodings without persisting the deckstring or its name."""
+    fmt, hero, main, reserve = _parse(code)
+    parts = [fmt, hero, sorted(main.items()), sorted(reserve.items())]
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def preview_deck(code: str, store) -> dict:
