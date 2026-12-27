@@ -27,7 +27,8 @@ def play(eid, *reveal):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size", [30, 40])
 @pytest.mark.parametrize("delivery", ["batch", "line", "partial", "repeat"])
-async def test_tracker_from_opening_exchange_to_next_game(power, size, delivery):
+@pytest.mark.parametrize("include_coin", [False, True])
+async def test_tracker_from_opening_exchange_to_next_game(power, size, delivery, include_coin):
     logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter())
     logs.adapter.tracker_only = True
     power.with_name("Decks.log").write_text(
@@ -65,11 +66,13 @@ async def test_tracker_from_opening_exchange_to_next_game(power, size, delivery)
         opening.extend(entity(6 + i, "", CONTROLLER=2, ZONE="DECK"))
         opening.extend(entity(60 + i, "PRIVATE" if i < 4 else "", CONTROLLER=1, ZONE="DECK"))
     # Going second, return C3, keep C0-C2 and draw C4. The coin costs no deck slot.
+    choices = (6, 7, 8, 9, 110) if include_coin else (6, 7, 8, 9)
     state = await feed([
         *opening, *draw(6), *draw(7), *draw(8), *draw(9),
         move(60, "HAND"), move(61, "HAND"), move(62, "HAND"),
         *entity(110, "GAME_005", CONTROLLER=2, ZONE="HAND"),
-        *offer(5, 3, (6, 7, 8, 9), 4), *offer(7, 2, (60, 61, 62)), send(5),
+        *([record("TAG_CHANGE Entity=2 tag=FIRST_PLAYER value=1")] if include_coin else []),
+        *offer(5, 3, choices, len(choices)), *offer(7, 2, (60, 61, 62)), send(5),
     ])
     assert state["live_tracker"]["zone_counts"] == {
         "own_hand": 5, "own_deck": size - 4, "opponent_hand": 3, "opponent_deck": size - 3,

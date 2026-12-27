@@ -74,6 +74,10 @@ class MatchupEvidence:
         elif value != 0 or entity in self._first:
             self._conflict = True
 
+    def confirms_opening_starter(self, entity: int) -> bool:
+        """Require an explicit first turn and an unrevoked first-player tag."""
+        return self._turn_one and not self._closed and not self._conflict and self._first == {entity}
+
     def mulligan(self, adapter: StreamingStateAdapter) -> None:
         # Freeze before local perspective is necessarily known. Hero swaps,
         # transformations and deaths after the offer must not rewrite history.

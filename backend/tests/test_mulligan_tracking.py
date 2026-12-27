@@ -46,6 +46,87 @@ def send(number):
     return record(f"id={number} ChoiceType=MULLIGAN", "SendChoices")
 
 
+def five_card_opening(*, turn=True, ready=True):
+    return [
+        record("CREATE_GAME"), record("GameEntity EntityID=1"),
+        *([record("    tag=TURN value=1")] if turn else []),
+        record("Player EntityID=2 PlayerID=1 GameAccountId=[hi=1 lo=11]"),
+        record("Player EntityID=3 PlayerID=2 GameAccountId=[hi=2 lo=22]"),
+        *([record("    tag=MULLIGAN_STATE value=INPUT")] if ready else []),
+        *(line for i in range(6, 11) for line in entity(i, "", CONTROLLER=2, ZONE="HAND")),
+        *entity(11, "PRIVATE_TEST", CONTROLLER=1, ZONE="HAND"),
+    ]
+
+
+def test_five_card_offer_needs_no_card_names_or_opponent_offer():
+    adapter, modes = StreamingStateAdapter(), LogModeAdapter()
+    adapter.tracker_only = True
+    for line in [*five_card_opening(), record("TAG_CHANGE Entity=2 tag=FIRST_PLAYER value=1"),
+                 *offer(2, 3, (6, 7, 8, 9, 10), 5)]:
+        adapter.consume_power_line(line)
+        assert adapter.awaiting_player and not adapter.state.hand
+    adapter.consume_power_line(send(2))
+    snapshot = state_snapshot(adapter, modes)
+    assert not adapter.parse_error and not adapter.awaiting_player
+    assert adapter.action_player == "unknown" and "PRIVATE_TEST" not in json.dumps(snapshot)
+    assert snapshot["live_tracker"]["zone_counts"]["own_hand"] == 5
+    assert_no_odds(snapshot["live_tracker"]["remaining_deck"])
+
+
+@pytest.mark.parametrize("case", [
+    "no_first", "own_first", "both_first", "revoked", "no_turn", "rollback", "no_input",
+    "reentry", "mixed", "extra", "duplicate", "wrong_ack", "next_game",
+])
+def test_uncertain_five_card_opening_keeps_both_hands_private(case):
+    adapter, modes = StreamingStateAdapter(), LogModeAdapter()
+    adapter.tracker_only = True
+    lines = five_card_opening(turn=case != "no_turn", ready=case != "no_input")
+    if case not in ("no_first", "own_first"):
+        lines.append(record("TAG_CHANGE Entity=2 tag=FIRST_PLAYER value=1"))
+    if case in ("own_first", "both_first"):
+        lines.append(record("TAG_CHANGE Entity=3 tag=FIRST_PLAYER value=1"))
+    if case == "revoked":
+        lines.append(record("TAG_CHANGE Entity=2 tag=FIRST_PLAYER value=0"))
+    if case == "rollback":
+        lines.extend(record(f"TAG_CHANGE Entity=1 tag=TURN value={n}") for n in (2, 1))
+    if case == "reentry":
+        lines.extend(record(f"TAG_CHANGE Entity=3 tag=MULLIGAN_STATE value={s}") for s in ("DONE", "INPUT"))
+    cards = (6, 7, 8, 9, 11 if case == "mixed" else 10)
+    lines.extend(offer(2, 3, cards, 5))
+    if case == "duplicate":
+        lines.extend(offer(2, 3, cards, 5))
+    if case == "extra":
+        lines.extend(entity(12, "", CONTROLLER=2, ZONE="HAND"))
+    if case == "next_game":
+        lines.extend(five_card_opening())
+    for line in [*lines, send(1 if case == "wrong_ack" else 2)]:
+        adapter.consume_power_line(line)
+        snapshot = state_snapshot(adapter, modes)
+        assert not adapter.parse_error and adapter.awaiting_player
+        assert not snapshot["hand"] and "PRIVATE_TEST" not in json.dumps(snapshot)
+        assert all(n is None for n in snapshot["live_tracker"]["zone_counts"].values())
+
+
+@pytest.mark.parametrize("starter", [
+    [record("PlayerID=1, PlayerName=Twin#1111", "DebugPrintGame"),
+     record("TAG_CHANGE Entity=Twin tag=FIRST_PLAYER value=1"),
+     record("PlayerID=2, PlayerName=Twin#2222", "DebugPrintGame")],
+    [record("TAG_CHANGE Entity=2 tag=FIRST_PLAYER value=1"),
+     record("TAG_CHANGE Entity=Bravo tag=FIRST_PLAYER value=1"),
+     record("PlayerID=2, PlayerName=Bravo", "DebugPrintGame")],
+    [record("TAG_CHANGE Entity=[entityName=Alpha id=2 zone=PLAY zonePos=0 cardId= player=2] tag=FIRST_PLAYER value=1")],
+])
+def test_unverified_starter_never_authorizes_early_five_card_counts(starter):
+    adapter, modes = StreamingStateAdapter(), LogModeAdapter()
+    adapter.tracker_only = True
+    for line in [*five_card_opening(), *starter, *offer(2, 3, (6, 7, 8, 9, 10), 5), send(2)]:
+        adapter.consume_power_line(line)
+        snapshot = state_snapshot(adapter, modes)
+        assert not adapter.parse_error and adapter.awaiting_player
+        assert not snapshot["hand"] and "PRIVATE_TEST" not in json.dumps(snapshot)
+        assert all(n is None for n in snapshot["live_tracker"]["zone_counts"].values())
+
+
 def test_send_choices_matches_only_our_offer_before_the_first_action():
     adapter, modes = ready_game()
     for line in offer(2, 3, (6, 7, 8)):

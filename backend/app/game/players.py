@@ -72,8 +72,7 @@ class LivePlayers(PlayerManager):
 
     def finish_offer(self, tags: dict[int, dict]) -> None:
         offer, self.pending = self.pending, None
-        # Five entries (including the coin in some builds) can attest a
-        # name. This does not relax the separate local SendChoices gate.
+        # Name evidence alone cannot establish the local perspective.
         if (offer is None or offer.min != 0 or offer.max not in (3, 4, 5) or len(offer.choices) != offer.max
                 or not all(isinstance(e, int) for e in offer.choices)
                 or len(set(offer.choices)) != offer.max):
