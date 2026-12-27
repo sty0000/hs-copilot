@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from hearthstone.enums import CardClass, CardType, GameTag as T, Zone
+from hearthstone.enums import CardClass, CardType, GameTag as T, Mulligan, Zone
 from hearthstone.utils import CARDCLASS_HERO_MAP
 
 if TYPE_CHECKING:
@@ -45,8 +45,28 @@ def _hero_class(adapter: StreamingStateAdapter, hero: int, owner: int) -> str | 
 class MatchupEvidence:
     def __init__(self) -> None:
         self._classes: dict[int, str | None] | None = None
+        self._turn_one = False
+        self._closed = False
+        self._early_offer = False
         self._first: set[int] = set()
         self._conflict = False
+
+    def turn(self, value: int, *, mulligan_bound: bool) -> None:
+        # The adapter's playable turn defaults to 1, even during setup.
+        # A skipped first turn or a rollback cannot reopen the capture window.
+        if self._closed:
+            return
+        if value == 1:
+            self._turn_one = True
+        elif value != 0 or self._turn_one:
+            self._closed = True
+            if self._early_offer and not mulligan_bound:
+                self._classes = {}
+
+    def reenter_mulligan(self) -> None:
+        self._closed = True
+        if self._early_offer:
+            self._classes = {}
 
     def first_player(self, entity: int, value: int) -> None:
         if value == 1:
@@ -61,8 +81,11 @@ class MatchupEvidence:
             return
         self._classes = {}
         players = adapter._player_entities
-        if len(players) != 2 or adapter._entity_tags.get(adapter._game_entity, {}).get(T.TURN) != 1:
+        if (len(players) != 2 or self._closed or adapter._zone_snapshot_ready
+                or all(adapter._entity_tags.get(eid, {}).get(T.MULLIGAN_STATE) == Mulligan.DONE
+                       for eid in players)):
             return
+        self._early_offer = not self._turn_one
         heroes = {eid: adapter._entity_tags.get(eid, {}).get(T.HERO_ENTITY) for eid in players}
         for eid, hero in heroes.items():
             if hero and list(heroes.values()).count(hero) == 1:
@@ -79,5 +102,9 @@ class MatchupEvidence:
         first = None
         if not self._conflict and len(self._first) == 1 and self._first <= players.keys():
             first = me in self._first
+        # An early offer needs both a real first turn and the adapter's
+        # validated local SendChoices. A later action alone cannot confirm it.
         classes = self._classes or {}
+        if not self._turn_one or (self._early_offer and not adapter._mulligan_bound):
+            classes = {}
         return OpeningMatchup(classes.get(me), classes.get(other), first)

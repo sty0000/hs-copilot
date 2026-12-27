@@ -90,6 +90,18 @@ def test_incomplete_stale_or_ambiguous_choice_cannot_select_a_side(choice):
     assert not snapshot["live_tracker"]["remaining_deck"]["exact"]
 
 
+@pytest.mark.parametrize("intervening", [[], [send(99)], [send(2), send(99)]])
+def test_old_ack_cannot_bind_an_opponent_reusing_the_same_choice_id(intervening):
+    adapter, modes = ready_game()
+    for line in [*offer(2, 3, (6, 7, 8)),
+                 record("TAG_CHANGE Entity=3 tag=MULLIGAN_STATE value=DONE"),
+                 record("TAG_CHANGE Entity=3 tag=MULLIGAN_STATE value=INPUT"),
+                 *intervening, *offer(2, 2, (11, 12, 13, 14), 4), send(2)]:
+        adapter.consume_power_line(line)
+        assert "PRIVATE_TEST" not in json.dumps(state_snapshot(adapter, modes))
+    assert adapter.awaiting_player and not adapter.parse_error and not adapter.state.hand
+
+
 def test_mulligan_perspective_cannot_override_a_conflicting_local_action():
     adapter, modes = ready_game()
     for line in [*offer(2, 3, (6, 7, 8)), send(2), record("id=1", "DebugPrintOptions"),
