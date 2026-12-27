@@ -190,6 +190,55 @@ def test_queue_completed_after_settlement_cannot_relabel_either_game(logs):
         assert version(c, 30) == EMPTY
 
 
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("stamp,expected", [
+    ("01:01:00", 1),            # same instant as the selection header
+    ("01:02:59.999999999", 1),  # after start, still before settlement
+    ("01:03:00", 0),
+    ("01:03:00.000000001", 0),
+    ("01:04:00", 0),
+    ("01:00:59", 0),            # earlier than the header
+    (None, 0),
+])
+def test_version_requires_a_confirmed_code_before_settlement(logs, split, stamp, expected):
+    power, decks = logs
+    rows = queue(1, 30)
+    rows[-1] = (f"D {stamp} " if stamp else "") + rows[-1].split(" ", 2)[-1]
+    with tracker() as c:
+        configure(c)
+        configure(c, versions=True)
+        start, end = play(2)
+        append_log(decks, *rows[:-1])
+        append_log(power, start)
+        if split:
+            poll(c)
+        append_log(decks, rows[-1])
+        append_log(power, end)
+        stats = poll(c)
+        assert stats["recent"] == ["win"] and stats["versions"]["recorded"] == expected
+        assert [row["outcome"] for row in version(c, 30)["recent"]] == ["win"] * expected
+        assert poll(c) == stats
+
+
+@pytest.mark.parametrize("late_index,prefix", [
+    (1, "D 01:03:10 "), (2, "D 01:03:10 "), (3, "D 01:03:10 "),
+    (1, "  D 01:03:10 "), (2, "D 01:03:10\t"), (2, "D 01:79:00 "),
+])
+def test_one_conflicting_queue_does_not_taint_the_next_finished_game(logs, late_index, prefix):
+    power, decks = logs
+    rows = queue(1, 30)
+    rows[late_index] = prefix + rows[late_index].split(" ", 2)[-1]
+    with tracker() as c:
+        configure(c)
+        configure(c, versions=True)
+        append_log(decks, *rows, *queue(4, 31))
+        append_log(power, *play(2), *play(5, result="LOST"))
+        stats = poll(c)
+        assert stats["recent"] == ["loss", "win"] and stats["versions"]["recorded"] == 1
+        assert version(c, 30) == EMPTY
+        assert [row["outcome"] for row in version(c, 31)["recent"]] == ["loss"]
+
+
 @pytest.mark.parametrize("prefix", ["editor", "untimed", "compact", "gameplay"])
 def test_preceding_lines_cannot_confuse_a_new_split_queue(logs, prefix):
     power, decks = logs

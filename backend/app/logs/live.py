@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
 from collections import deque
 from collections.abc import Callable
@@ -11,17 +10,10 @@ from pathlib import Path
 
 from app.game import StreamingStateAdapter
 from .outcomes import OutcomeCursor
-from .parsers import DecksLogParser, LogModeAdapter
+from .parsers import DecksLogParser, LogModeAdapter, log_clock
 from .watcher import HearthstoneLogWatcher
 
 STALE_AFTER_SECONDS = 30
-_CLOCK = re.compile(r"^[DIEW] ((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,9}))? ")
-
-
-def _clock(line: str) -> str | None:
-    """Compare same-day log clocks without rounding fractional seconds."""
-    stamp = _CLOCK.match(line.lstrip("\ufeff"))
-    return stamp[1] + (stamp[2] or "").ljust(9, "0") if stamp else None
 
 
 class LiveLogs:
@@ -93,7 +85,11 @@ class LiveLogs:
 
     def finished_version(self) -> str | None:
         """Read the bound native selection at the instant the result is recorded."""
+        # A cold poll pre-reads the whole selection, including code lines
+        # written after the current game ended. Never backdate those lines.
+        completed = self.modes.decks.queue_clock
         if (self._clock_conflict or not self._started_at or not self._ended_at or not self._selected_at
+                or not completed or not self._selected_at <= completed < self._ended_at
                 or not self._selected_at < self._started_at <= self._ended_at or not self._selection_matches()):
             return None
         return self.modes.decks.version
@@ -102,7 +98,7 @@ class LiveLogs:
         """Read timed native blocks before processing any finishes in this poll."""
         if DecksLogParser.body(line) == DecksLogParser.QUEUE_HEADER:
             self._incoming = None
-            at = _clock(line)
+            at = log_clock(line)
             if not at:
                 # Untimed replays still use the normal parser, but cannot
                 # certify the preceding (possibly cancelled) timed selection.
@@ -149,7 +145,7 @@ class LiveLogs:
             self.adapter.state.game_mode = self.modes.state.mode
 
     def _begin_game(self, line: str) -> None:
-        self._started_at = _clock(line)
+        self._started_at = log_clock(line)
         if self._deck_in_play is not None:
             self._queue_window = self._ended_at, self._started_at
             # Compact replays can prove a new selection by an append to the
@@ -239,7 +235,7 @@ class LiveLogs:
                             self._begin_game(line)
                         elif not was_over and self.adapter.state.game_over:
                             # Empty marks an observed untimed end, None means no end.
-                            self._ended_at = _clock(line) or ""
+                            self._ended_at = log_clock(line) or ""
                         if self._on_finish and self._session and (
                                 previous is not self.adapter.state or (not was_over and self.adapter.state.game_over)):
                             finished = self._outcomes.boundary(self.adapter, self._session, line)
@@ -269,7 +265,7 @@ class LiveLogs:
                         mode = self.modes.apply(name, line)
                         if name == "Decks.log" and (mode.decks is not before or mode.decks.card_ids is not cards):
                             # Use the selection header, never the last card or a later editor line.
-                            self._selected_at = _clock(line)
+                            self._selected_at = log_clock(line)
                             self.modes.decks.version = None
                         self.adapter.state.game_mode = mode.mode
                         self.adapter.state.ranked_deck_id = mode.decks.ranked_deck_id
