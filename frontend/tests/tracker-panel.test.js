@@ -82,6 +82,14 @@ describe('public overlay', () => {
     expect(html(true, {})).toContain('等待可识别')
   })
 
+  it('explains missing original identities without suggesting an empty deck', () => {
+    const data = { zone_counts: { own_deck: 26 },
+      remaining_deck: { exact: false, unknown_original: true, draws: 3, cards: [] } }
+    expect(cells(totals(data))[1]).toBe('26')
+    expect(html(true, data)).toContain('变形前的牌名未知')
+    expect(html(true, data)).not.toMatch(/牌库已空|显示耗尽牌|%|等待可识别/)
+  })
+
   it('shows anonymous slots, public plays, counter pairs and trigger families', () => {
     const page = html(true)
     for (const label of ['01:19', '场攻 2 / 5', '疲劳 0 / 1', '3 回合 · 回手', '免费牌 ×2', '对方 · 随从', '已排除 施法必触发']) {

@@ -42,11 +42,11 @@ from app.logs import LogModeAdapter
 
 
 def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter, draws: int = 3) -> dict[str, Any]:
-    if adapter.manual_reference:
-        # Suppress the automatic list and odds, but keep the measured zone size.
-        # Only the local reference route can read the temporary projection.
+    if adapter.manual_reference or adapter.instances.unknown_original:
+        # A measured zone size is still useful when we cannot attribute copies.
         return {"deck_size": adapter.public_deck_size, "draws": draws, "exact": False,
-                "known_remaining": None, "cards": [], "depleted": []}
+                "known_remaining": None, "cards": [], "depleted": [],
+                "unknown_original": adapter.instances.unknown_original}
     deck = mode_adapter.state.decks
     counts, exact = adapter.instances.remaining(deck.card_ids)
     size = adapter.public_deck_size

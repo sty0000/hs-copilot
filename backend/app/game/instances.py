@@ -17,6 +17,7 @@ class CardInstance:
     original_owner: str
     original_id: str | None = None
     source: str = "unknown"
+    transformed: bool = False
 
 
 class CardInstances:
@@ -49,7 +50,7 @@ class CardInstances:
         return self._synthetic_id
 
     def move(self, eid: int, card_id: str | None, owner: str, zone: str, turn: int,
-             *, origin: str = "deck") -> CardInstance:
+             *, origin: str = "deck", transformed: bool = False) -> CardInstance:
         item = self.cards.get(eid)
         visible = owner == "me" or zone in {"PLAY", "GRAVEYARD"}
         known = card_id if visible and card_id and card_id.upper() not in {"?", "UNKNOWN", "UNKNOWN_CARD"} else None
@@ -63,14 +64,22 @@ class CardInstances:
         # CREATOR may arrive after ZONE in the same FULL_ENTITY packet.
         if origin == "generated" and item.origin != "generated":
             item.origin = item.source = "generated"
-        if not visible:
+        if not visible or (transformed and not known):
             item.card_id = None
         elif known:
             item.card_id = known
         item.visible = bool(item.card_id)
-        if item.original_owner == "me" and item.original_id is None:
+        item.transformed |= transformed
+        if item.original_owner == "me" and item.original_id is None and not item.transformed:
             item.original_id = item.card_id
         return item
+
+    @property
+    def unknown_original(self) -> bool:
+        # Even while still in DECK, the replacement may be a second copy
+        # of a different starting card. No per-name subtraction is justified.
+        return any(c.transformed and not c.original_id and c.original_owner == "me" and c.origin == "deck"
+                   for c in self.cards.values())
 
     def deck_delta(self, owner: str) -> int:
         # Each original copy occupies a slot in the starting list. Each copy in
@@ -80,6 +89,8 @@ class CardInstances:
                    for c in self.cards.values())
 
     def remaining(self, initial: list[str]) -> tuple[Counter[str], bool]:
+        if self.unknown_original:
+            return Counter(), False
         counts = Counter(initial)
         reliable = not self.ambiguous and bool(initial) and all(
             cid and cid.upper() not in {"UNKNOWN", "?", "UNKNOWN_CARD"} for cid in initial
