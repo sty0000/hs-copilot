@@ -16,6 +16,16 @@ MODE_UNDERGROUND = "underground"
 MODE_PACK_OPENING = "pack_opening"
 MODE_UNKNOWN = "unknown"
 
+_PREFIX = re.compile(r"^[DIEW]\s+([\d:.]+)\s+")
+_CLOCK = re.compile(r"((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,9}))?")
+
+
+def log_clock(line: str) -> str | None:
+    """Compare same-day log clocks without rounding fractional seconds."""
+    prefix = _PREFIX.match(line.lstrip("\ufeff").strip())
+    stamp = _CLOCK.fullmatch(prefix[1]) if prefix else None
+    return stamp[1] + (stamp[2] or "").ljust(9, "0") if stamp else None
+
 
 @dataclass(slots=True)
 class DeckLogState:
@@ -48,6 +58,7 @@ class DecksLogParser:
         self.state = DeckLogState()
         self._deck_line = 0
         self.version: str | None = None
+        self.queue_clock: str | None = None
 
     @property
     def reading_queue(self) -> bool:
@@ -55,7 +66,7 @@ class DecksLogParser:
 
     @staticmethod
     def body(line: str) -> str:
-        return re.sub(r"^[DIEW] [\d:.]+\s+", "", line.lstrip("\ufeff").strip())
+        return _PREFIX.sub("", line.lstrip("\ufeff").strip())
 
     def parse(self, line: str) -> DeckLogState:
         text = line.strip()
@@ -67,10 +78,16 @@ class DecksLogParser:
         if body == self.QUEUE_HEADER:
             self.state = DeckLogState(complete=False)
             self.version = None
+            self.queue_clock = log_clock(line)
             self._deck_line = 1
             return self.state
         if self._deck_line:
             step, self._deck_line = self._deck_line, 0
+            # A version needs timed endpoints and no conflicting intermediate
+            # stamps. Once invalid, only a new header can start a fresh clock.
+            if step == 3 or _PREFIX.match(line.lstrip("\ufeff").strip()):
+                stamp = log_clock(line)
+                self.queue_clock = stamp if stamp and self.queue_clock and stamp >= self.queue_clock else None
             if step == 1:
                 self._deck_line = 2  # skip the user-supplied deck name
             elif step == 2 and (deck_id := re.fullmatch(r"(?:#\s*)?Deck ID:\s*(\d+)", body)):
