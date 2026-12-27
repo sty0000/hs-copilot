@@ -45,10 +45,20 @@ export function canAnalyze(state: LiveState) {
   return !state.tracker_only && logState(state.log_status) === 'live' && !turnPause(state)
 }
 
-export function LogHealth({ online, logs, pure }: { online: boolean; logs?: LogStatus; pure?: boolean }) {
-  const status = online ? logState(logs) : 'disconnected'
-  const time = logs?.last_event_at ? new Date(logs.last_event_at * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—'
+export function LogHealth({ online, logs, pure, compact, now }: {
+  online: boolean; logs?: LogStatus; pure?: boolean; compact?: boolean; now?: number
+}) {
+  const status = online ? logState(logs, now) : 'disconnected'
+  const time = logs?.last_event_at ? new Date(logs.last_event_at * 1000).toLocaleTimeString('zh-CN', {
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }) : '—'
   const lastEvent = '最近事件 ' + time
+  if (compact && pure && status === 'live') {
+    const detail = '服务已连接 · 日志同步中 · ' + lastEvent
+    return <div className="notice" role="status" data-log={status} title={detail} aria-label={detail}>
+      {logLabels[status]} <time>{time}</time>
+    </div>
+  }
   return <div className="notice" role="status" data-log={status}>
     服务{online ? '已连接' : '离线'} · 日志{logLabels[status]} ·{' '}
     {status === 'live' ? <time aria-label={lastEvent} title={lastEvent}>{time}</time> : lastEvent}

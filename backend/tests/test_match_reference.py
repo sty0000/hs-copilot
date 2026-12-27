@@ -78,6 +78,8 @@ def match(power, tmp_path, monkeypatch, request):
         client.post("/api/logs/poll").raise_for_status()
         client.post("/api/tracker/mode", json={"enabled": True}).raise_for_status()
         cards = [{"dbfId": i + 1, "id": f"C{i}", "name": f"Face{i}", "cost": i % 10} for i in range(41)]
+        cards[10].update(type="LOCATION", text="PRIVATE")
+        cards[11].update(type="PRIVATE_RAW")
         client.post("/api/knowledge/cards/import", headers={"X-Card-Import": "local"},
                     json={"cards": cards}).raise_for_status()
         yield client
@@ -98,7 +100,10 @@ def test_match_reference_counts_only_main_cards_and_restores_auto(match, power):
         f"C{i}": 1 for i in range(3, size)
     }
     assert all("next_draw" not in row and "within_draws" not in row for row in selected["cards"])
-    assert any(row["name"] == "Face10" and row["cost"] == 0 for row in selected["cards"])
+    rows = {row["card_id"]: row for row in selected["cards"]}
+    assert rows["C10"] == {"card_id": "C10", "name": "Face10", "cost": 0, "remaining": 1, "card_type": "LOCATION"}
+    assert "card_type" not in rows["C11"] and "card_type" not in rows["C12"]
+    assert read(match)["cards"] == selected["cards"]
     state = match.get("/api/state").json()
     assert state["live_tracker"]["manual_reference"] is True
     assert state["tracker_only"] and state["analysis_request_id"] is None

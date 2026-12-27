@@ -7,7 +7,7 @@ export type ReferenceState = ReferenceStamp & {
   eligible: boolean
   reason: string | null
   turn: number
-  cards: { card_id: string; remaining: number; name: string; cost: number | null }[]
+  cards: { card_id: string; remaining: number; name: string; cost: number | null; card_type?: string }[]
 }
 
 const validStamp = (stamp: ReferenceStamp) => typeof stamp?.service_id === 'string' &&

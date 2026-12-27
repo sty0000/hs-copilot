@@ -50,6 +50,42 @@ it('counts depleted rows when the user chooses to show them', () => {
   expect(render(tracker)).toContain('--deck-rows:20')
 })
 
+it('shows only recognized printed types and keeps the real name accessible when space is short', () => {
+  const tracker = fixture()
+  const known = ['SPELL', 'MINION', 'HERO', 'LOCATION', 'WEAPON', 'HERO_POWER']
+  const values = [...known, 'PRIVATE', 'constructor', '__proto__', null, { type: 'PRIVATE' }]
+  values.forEach((type, index) => { tracker.faces['C' + (index + 1)].card_type = type })
+  const page = render(tracker)
+  expect(page.match(/class="printed-name"/g)).toHaveLength(known.length)
+  for (const kind of known) expect(page).toContain(`data-kind="${kind}"`)
+  expect(page).toContain('aria-label="卡牌1 · 法术"')
+  expect(page).not.toMatch(/PRIVATE|constructor|__proto__/)
+  expect(page.match(/class="card-label"/g)).toHaveLength(15)
+})
+
+it('keeps settings folded and gives fresh draws priority over verified opponent plays', () => {
+  const tracker = adjustable()
+  tracker.opponent_played_counts = { C1: 1, C2: 1 }
+  tracker.own_played_counts = { C3: 1 }
+  tracker.play_history = [
+    { turn: 1, side: 'opponent', card_id: 'C1' },
+    { turn: 2, side: 'opponent', card_id: 'C2', name: 'PRIVATE' },
+    { turn: 3, side: 'me', card_id: 'C3' },
+  ]
+  const html = render(tracker)
+  expect(html).toMatch(/<details class="deck-controls"><summary [^>]*aria-label="牌表设置"/)
+  expect(html).toMatch(/对手已出 · T2<\/span><button [^>]*>卡牌2<\/button>/)
+  expect(html).not.toContain('PRIVATE')
+  const draw = render(tracker, { draws: [{ seq: 1, card_id: 'C1' }] })
+  expect(draw).toContain('刚抽到 · 卡牌1')
+  expect(draw).not.toContain('对手已出')
+  expect(render(tracker, { live: false })).not.toContain('对手已出')
+  tracker.play_history[1].turn = null
+  expect(render(tracker)).toContain('对手已出</span>')
+  tracker.play_history.push({ turn: 4, side: 'me', card_id: 'PRIVATE' })
+  expect(render(tracker)).not.toMatch(/对手已出|PRIVATE/)
+})
+
 it('uses full-width rows for short pinned decks and keeps large decks in two columns', () => {
   const page = render(fixture(), { pinned: true })
   expect(page).toContain('data-single="true"')
@@ -247,8 +283,10 @@ it('only shows manual rows with matching evidence and never attaches odds', () =
   const tracker = { ...fixture(), manual_reference: true }
   const cards = Array.from({ length: 11 }, (_, i) => ({ card_id: 'M' + i, remaining: 2, name: '手选牌' + i, cost: i }))
   const reference = { active: true, eligible: true, cards }
+  cards[0].card_type = 'LOCATION'
   const page = render(tracker, { reference })
   expect(page).toContain(grid)
+  expect(page).toContain('aria-label="手选牌0 · 地标"')
   expect(page).toContain('手选牌0')
   expect(page).not.toMatch(/卡牌14|PRIVATE|%/)
   for (const patch of [{ active: false }, { eligible: false }, { cards: cards.slice(1) }]) {

@@ -55,11 +55,34 @@ def test_live_labels_and_inspection_agree_on_zero_and_unknown(client):
     main.adapter.sync_deck_size(ids)
     labels = client.get("/api/state").json()["live_tracker"]["faces"]
     assert labels == {
-        "CARD_A": {"name": "同名", "cost": 0}, "CARD_B": {"name": "同名", "cost": None},
-        "CARD_C": {"name": "武器", "cost": 1},
+        "CARD_A": {"name": "同名", "cost": 0, "card_type": "MINION"},
+        "CARD_B": {"name": "同名", "cost": None, "card_type": "SPELL"},
+        "CARD_C": {"name": "武器", "cost": 1, "card_type": "WEAPON"},
     }
     for key in ids:
-        assert labels[key]["cost"] == client.post(URL, json={"card_id": key}).json()["cost"]
+        face = client.post(URL, json={"card_id": key}).json()
+        assert labels[key] == {k: face[k] for k in ("name", "cost", "card_type")}
+
+
+def test_tracker_labels_only_include_supported_public_types(client, monkeypatch):
+    types = ["HERO", "LOCATION", "HERO_POWER", "PRIVATE_RAW", "ENCHANTMENT", ""]
+    cards = [{"id": f"F{i}", "name": "示例", "type": kind, "cost": 0, "text": "PRIVATE"}
+             for i, kind in enumerate(types)]
+    main.store.import_cards(cards)
+    ids = [card["id"] for card in cards]
+    main.mode_adapter.state.decks.card_ids = ids
+    main.adapter.sync_deck_size(ids)
+    expected = {cid: {"name": "示例", "cost": 0} for cid in ids}
+    for cid, kind in zip(ids, types[:3]):
+        expected[cid]["card_type"] = kind
+    assert main.store.get_card_labels(ids) == expected
+    assert client.get("/api/state").json()["live_tracker"]["faces"] == expected
+    # The snapshot must still project its own fields if a lookup returns extra data.
+    monkeypatch.setattr(main.store, "get_card_labels", lambda _: {
+        "F0": {"name": "示例", "cost": 0, "card_type": "PRIVATE", "notes": "PRIVATE"},
+        "EXTRA": {"name": "PRIVATE", "cost": 0, "card_type": "SPELL"},
+    })
+    assert client.get("/api/state").json()["live_tracker"]["faces"] == {"F0": {"name": "示例", "cost": 0}}
 
 
 def test_legacy_face_never_treats_placeholder_zero_as_verified(client):

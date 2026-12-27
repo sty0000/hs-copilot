@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react'
+import { Castle, ChessKnight, Crown, Sparkles, Sword, Zap } from 'lucide-react'
 import './cardInspector.css'
 
 type CardFace = {
@@ -8,6 +9,10 @@ type CardFace = {
 const types: Record<string, string> = {
   MINION: '随从', SPELL: '法术', WEAPON: '武器', HERO: '英雄', HERO_POWER: '英雄技能', LOCATION: '地标',
 }
+const symbols = new Map([
+  ['MINION', ChessKnight], ['SPELL', Sparkles], ['WEAPON', Sword],
+  ['HERO', Crown], ['HERO_POWER', Zap], ['LOCATION', Castle],
+])
 
 export async function cardFace(id: string, signal: AbortSignal): Promise<CardFace | null> {
   const response = await fetch('http://127.0.0.1:8765/api/knowledge/card-face', {
@@ -111,7 +116,8 @@ export function useCardInspector(scope: string) {
   const dismiss = React.useCallback(() => setTarget(undefined), [])
   useEffect(() => { setTarget(t => t?.scope === scope ? t : undefined) }, [scope])
 
-  function label(card: string, name: string, source = 'deck', copies = 1) {
+  function label(card: string, name: string, source = 'deck', copies = 1, kind?: string) {
+    const KindIcon = kind ? symbols.get(kind) : undefined
     const active = target?.scope === scope && target.card === card && target.source === source
     const show = (event: React.SyntheticEvent<HTMLButtonElement>) => {
       const pinned = event.type === 'click'
@@ -124,9 +130,15 @@ export function useCardInspector(scope: string) {
       setTarget(t => !t?.pinned && t?.anchor === anchor ? undefined : t)
     }
     return <button type="button" className="card-label" title={!active && source === 'deck' ? name : undefined}
+      aria-label={KindIcon && kind ? `${name} · ${types[kind]}` : undefined}
       aria-describedby={active ? id : undefined}
       onMouseEnter={show} onMouseLeave={hide} onFocus={show} onBlur={hide} onClick={show}>
-      {name + (copies > 1 ? ' ×' + copies : '')}
+      {KindIcon && kind ? <>
+        <span className="printed-name">{name}</span>
+        <span className="printed-type" data-kind={kind} aria-hidden="true">
+          <span data-caption={types[kind]}><KindIcon size={14} /></span>
+        </span>
+      </> : name + (copies > 1 ? ' ×' + copies : '')}
     </button>
   }
   const popup = target?.scope === scope && <Popup key={JSON.stringify([target.source, target.card])}
