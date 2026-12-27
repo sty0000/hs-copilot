@@ -6,12 +6,13 @@ import logging
 import time
 from collections import deque
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 from app.game import StreamingStateAdapter
 from .outcomes import OutcomeCursor
 from .parsers import DecksLogParser, LogModeAdapter, log_clock
-from .watcher import HearthstoneLogWatcher
+from .watcher import SESSION_PATTERN, HearthstoneLogWatcher
 
 STALE_AFTER_SECONDS = 30
 
@@ -82,6 +83,17 @@ class LiveLogs:
         self.modes.reset_deck()
         self.adapter.state.ranked_deck_id = None
         self.adapter.state.game_mode = self.modes.state.mode
+
+    def finished_time(self) -> tuple[str, int] | None:
+        """The folder dates the session. The end line supplies only a clock, even across midnight."""
+        session = SESSION_PATTERN.fullmatch(self._session.name) if self._session else None
+        if not session or not self._ended_at:
+            return None
+        try:
+            day = datetime.strptime(session[1], "%Y_%m_%d_%H_%M_%S").date()
+        except ValueError:
+            return None
+        return day.isoformat(), int(self._ended_at[:2]) // 6
 
     def finished_version(self) -> str | None:
         """Read the bound native selection at the instant the result is recorded."""

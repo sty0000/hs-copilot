@@ -209,3 +209,39 @@ def test_version_failure_is_atomic_and_invalid_or_spectator_keys_are_not_saved(d
     history.record("4" * 64, "unknown", None, version)
     assert history.summary()["recent"] == ["unknown", "spectator", "win"]
     assert not history.summary()["versions"]["recorded"]
+
+
+def test_time_is_independent_and_only_valid_immutable_rows_are_dated(db):
+    history = MatchHistory(db)
+    perspective = OpeningMatchup("MAGE", None, True)
+    timing = ("2024-02-29", 1)
+    history.configure(True)
+    history.record("a" * 64, "win", perspective, timing=timing)
+    history.configure(True, times=True)
+    history.record("a" * 64, "win", perspective, timing=timing)
+    for i, invalid in enumerate([("2023-02-29", 1), ("private", 1), (timing[0], False),
+                                 (timing[0], 4), timing[0], None]):
+        history.record(f"{i:064x}", "loss", perspective, timing=invalid)
+    history.record("b" * 64, "tie", perspective, timing=timing)
+    history.record("b" * 64, "loss", perspective, timing=("2024-03-01", 2))
+    history.record("c" * 64, "spectator", perspective, timing=timing)
+    history.record("d" * 64, "unknown", None, timing=timing)
+    assert history.summary()["times"] == {"enabled": True, "recorded": 1}
+    assert history.filtered({"period": "morning"})["recent"] == [
+        dict(own=None, opponent=None, first=None, outcome="tie", session_day=timing[0], period="morning")
+    ]
+    assert len(history.filtered({"period": "unknown"})["recent"]) == 8
+    assert history.filtered({"since": "2024-03-01"})["groups"] == []
+    assert history.filtered({"until": "2024-02-28"})["groups"] == []
+
+
+def test_time_write_failure_rolls_back_all_consent_fields_and_result(db):
+    history = MatchHistory(db)
+    history.configure(True)
+    history.configure(True, matchups=True, versions=True, times=True)
+    db.execute("""CREATE TRIGGER reject_time BEFORE INSERT ON tracker_times
+                  BEGIN SELECT RAISE(ABORT, 'test failure'); END""")
+    history.record("a" * 64, "win", OpeningMatchup("MAGE", None, True), "b" * 64, ("2026-01-01", 0))
+    stats = history.summary()
+    assert stats["write_error"] and not stats["recent"] and not stats["matchups"]["recent"]
+    assert not stats["times"]["recorded"] and not stats["versions"]["recorded"]

@@ -54,7 +54,9 @@ async def lifespan(app: FastAPI):
 
     def record_result(key: str, outcome: str) -> None:
         # Capture now. A single poll can also contain the next game's start.
-        app.state.history.record(key, outcome, adapter.matchup.result(adapter), app.state.logs.finished_version())
+        logs = app.state.logs
+        app.state.history.record(key, outcome, adapter.matchup.result(adapter),
+                                 logs.finished_version(), logs.finished_time())
 
     app.state.logs = LiveLogs(HearthstoneLogWatcher(), adapter, mode_adapter, store.resolve_deck_ids,
                               on_finish=record_result)
@@ -178,14 +180,25 @@ async def tracker_history(history: MatchHistory = Depends(local_history)) -> dic
 async def save_history(enabled: bool = Body(embed=True, strict=True),
                        matchups: bool | None = Body(default=None, strict=True),
                        versions: bool | None = Body(default=None, strict=True),
+                       times: bool | None = Body(default=None, strict=True),
                        history: MatchHistory = Depends(local_history)) -> dict:
     try:
-        if (matchups is not None or versions is not None) and not (enabled and history.enabled()):
+        if any(v is not None for v in (matchups, versions, times)) and not (enabled and history.enabled()):
             raise HTTPException(409, "请先开启基础战绩")
-        history.configure(enabled, matchups=matchups, versions=versions)
+        history.configure(enabled, matchups=matchups, versions=versions, times=times)
     except sqlite3.Error:
         raise HTTPException(503, "无法更新战绩设置") from None
     return await tracker_history(history)
+
+
+@app.post("/api/tracker/history/filter")
+async def filtered_history(payload: Any = Body(...), history: MatchHistory = Depends(local_history)) -> dict:
+    try:
+        return history.filtered(payload)
+    except ValueError:
+        raise HTTPException(422, "请检查战绩筛选条件") from None
+    except sqlite3.Error:
+        raise HTTPException(503, "本地战绩暂不可用") from None
 
 
 @app.post("/api/tracker/history/version")

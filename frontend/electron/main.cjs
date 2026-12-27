@@ -352,20 +352,53 @@ async function dashboardHistory(event, path, body) {
   return result
 }
 
-ipcMain.handle('local-history', (event, enabled, matchups, versions) => {
+ipcMain.handle('local-history', (event, enabled, matchups, versions, times) => {
+  const details = [matchups, versions, times].filter(value => value !== undefined)
   if ((enabled !== undefined && typeof enabled !== 'boolean') ||
-      [matchups, versions].some(v => v !== undefined && (enabled !== true || typeof v !== 'boolean')) ||
-      (matchups !== undefined && versions !== undefined)) {
+      details.length > 1 || details.some(value => enabled !== true || typeof value !== 'boolean')) {
     throw new Error('Invalid history request')
   }
-  return dashboardHistory(event, '', enabled === undefined ? undefined : { enabled, matchups, versions })
+  return dashboardHistory(event, '', enabled === undefined ? undefined : { enabled, matchups, versions, times })
 })
 
+function validHistoryDeck(code) {
+  return typeof code === 'string' && code.length <= 1024 && /^AA[A-Za-z0-9+/]+={0,2}$/.test(code)
+}
+
 ipcMain.handle('version-history', (event, deckstring) => {
-  if (typeof deckstring !== 'string' || deckstring.length > 1024 || !/^AA[A-Za-z0-9+/]+={0,2}$/.test(deckstring)) {
-    throw new Error('Invalid deck code')
-  }
+  if (!validHistoryDeck(deckstring)) throw new Error('Invalid deck code')
   return dashboardHistory(event, '/version', { deckstring })
+})
+
+function validHistoryFilter(key, value) {
+  if (typeof value !== 'string') return false
+  switch (key) {
+    case 'deckstring': return validHistoryDeck(value)
+    case 'since':
+    case 'until': {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return false
+      const day = new Date(value)
+      return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === value
+    }
+    case 'period': return ['night', 'morning', 'afternoon', 'evening', 'unknown'].includes(value)
+    case 'own':
+    case 'opponent':
+      return ['DEATHKNIGHT', 'DEMONHUNTER', 'DRUID', 'HUNTER', 'MAGE', 'PALADIN', 'PRIEST',
+        'ROGUE', 'SHAMAN', 'WARLOCK', 'WARRIOR', 'unknown'].includes(value)
+    case 'first': return ['first', 'second', 'unknown'].includes(value)
+    default: return false
+  }
+}
+
+ipcMain.handle('filtered-history', (event, filters) => {
+  if (!filters || typeof filters !== 'object' || Array.isArray(filters) ||
+      Object.prototype.toString.call(filters) !== '[object Object]' ||
+      !Object.entries(filters).every(([key, value]) => validHistoryFilter(key, value)) ||
+      (filters.since && filters.until && filters.since > filters.until) ||
+      (filters.period === 'unknown' && (filters.since || filters.until))) {
+    throw new Error('Invalid history filters')
+  }
+  return dashboardHistory(event, '/filter', filters)
 })
 
 ipcMain.handle('import-cards', async (event, body) => {
