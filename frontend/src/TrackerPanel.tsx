@@ -8,6 +8,9 @@ type Odds = { card_id: string; remaining: number; next_draw: number | null; with
 type HistoryEntry = { turn: number | null; side: 'me' | 'opponent'; card_id: string | null }
 type PublicPlay = HistoryEntry & { card_id: string }
 type BoardReturn = HistoryEntry & { destination: 'HAND' | 'DECK' }
+type GraveyardMove = HistoryEntry & (
+  { source: 'HAND'; cause: 'discard' | null } | { source: 'DECK'; cause: 'burned' | null }
+)
 const sources = { deck: '抽取', returned: '回手', generated: '生成', unknown: '来源未知' }
 const triggers = { spell: '施法必触发', minion: '下怪必触发', attack: '攻击相关', other: '其他' }
 type Trigger = keyof typeof triggers
@@ -34,6 +37,7 @@ export type PublicTracker = {
   play_history?: PublicPlay[]
   death_history?: HistoryEntry[]
   return_history?: BoardReturn[]
+  graveyard_history?: GraveyardMove[]
   secret_slots?: { candidates: Trigger[]; excluded: Trigger[] }[]
 }
 
@@ -135,7 +139,7 @@ export function publicPlays(tracker: PublicTracker) {
 }
 
 function boardHistory<T extends HistoryEntry>(history: T[] | undefined, extraCheck?: (row: T) => boolean) {
-  // A summon can leave play without ever having been played from hand.
+  // Zone movements are independent of played-card totals.
   if (!Array.isArray(history)) return null
   for (const row of history) if (!validEntry(row) || (extraCheck && !extraCheck(row))) return null
   return bySide(history.slice().reverse())
@@ -147,11 +151,18 @@ const historyLabels = {
   play: { title: '已确认出牌', filter: '按打出方筛选', empty: '出牌明细，可查看下方汇总。' },
   death: { title: '随从死亡记录', filter: '按死亡时控制方筛选', empty: '随从死亡记录。' },
   return: { title: '回手与回牌库', filter: '按离场时控制方筛选', empty: '回手或回牌库记录。' },
+  graveyard: { title: '手牌与牌库入墓', filter: '按入墓时控制方筛选', empty: '手牌或牌库入墓记录。' },
+}
+
+function graveyardLabel(row: GraveyardMove) {
+  if (row.cause === 'discard') return '弃牌'
+  if (row.cause === 'burned') return '爆牌'
+  return row.source === 'HAND' ? '手牌' : '牌库'
 }
 
 function HistoryList({ kind, entries, name, inspector, totals }: {
   kind: keyof typeof historyLabels
-  entries: Record<PlaySide, (HistoryEntry | BoardReturn)[]>
+  entries: Record<PlaySide, (HistoryEntry | BoardReturn | GraveyardMove)[]>
   name: (id: string) => string
   inspector: ReturnType<typeof useCardInspector>
   totals?: (side: PublicPlay['side']) => React.ReactNode
@@ -180,6 +191,7 @@ function HistoryList({ kind, entries, name, inspector, totals }: {
             <b data-side={player}>{playSides[player]}</b>
             {kind === 'return' && 'destination' in row &&
               <span>{row.destination === 'HAND' ? '回手' : '回牌库'}</span>}
+            {kind === 'graveyard' && 'cause' in row && <span>{graveyardLabel(row)}</span>}
             {card_id === null ? <span>牌名未知</span> : inspector.label(card_id, name(card_id), `${kind}-${side}-${index}`)}
           </li>
         })}
@@ -251,6 +263,9 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   const deaths = boardHistory(tracker.death_history)
   const returns = boardHistory(tracker.return_history, row =>
     row.destination === 'HAND' || row.destination === 'DECK')
+  const graveyard = boardHistory(tracker.graveyard_history, row =>
+    (row.source === 'HAND' && (row.cause === null || row.cause === 'discard')) ||
+    (row.source === 'DECK' && (row.cause === null || row.cause === 'burned')))
   const drawText = recent.map(e => name(e.card_id)).join('、')
   const rowStyle = (row: Odds) => ({
     className: row.remaining === 0 ? 'depleted' : undefined,
@@ -368,6 +383,16 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
         <p><small>仅列随从离场时的控制方、公开牌名和去向，不表示当前位置。</small></p>
         <HistoryList kind="return" key={playScope} entries={returns} name={name} inspector={inspector} />
       </> : <p role="status">回手与回牌库记录无法核对。</p>}
+    </details>}
+    {tracker.graveyard_history !== undefined && graveyard?.all.length !== 0 && <details className="graveyard-records"
+      onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
+      <summary>手牌与牌库入墓{graveyard && ` · ${graveyard.all.length}`}
+        <small>{!live && '上次快照'}{graveyard && (live ? '新 → 旧' : ' · 新 → 旧')}</small>
+      </summary>
+      {graveyard ? <>
+        <p><small>有依据时标注弃牌或爆牌，其余只标来源。爆牌不代表手牌已满。此记录不等于复活池。</small></p>
+        <HistoryList kind="graveyard" key={playScope} entries={graveyard} name={name} inspector={inspector} />
+      </> : <p role="status">手牌与牌库入墓记录无法核对。</p>}
     </details>}
     {inspector.popup}
   </section>

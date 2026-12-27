@@ -66,6 +66,7 @@ class TrackerCounters:
                 {"turn": turn, "side": side, "card_id": card_id, "destination": destination}
                 for turn, side, card_id, destination in self.returns
             ],
+            "graveyard_history": [row.copy() for row in adapter.graveyard.rows],
             "board_attack": [sum(max(0, card.attack) for card in side)
                              for side in (state.board, state.opponent_board)],
             "fatigue": [state.fatigue, self.enemy_fatigue],

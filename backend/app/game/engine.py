@@ -14,6 +14,7 @@ from hslog import packets, tokens
 from hslog.parser import LogParser
 from hslog.player import PlayerReference, coerce_to_entity_id
 
+from .graveyard import GraveyardHistory
 from .instances import CardInstance, CardInstances
 from .live_projection import LiveEvidence
 from .tracker import TrackerCounters
@@ -499,8 +500,10 @@ class StreamingStateAdapter:
         self._opponent_plays: dict[int, str] = {}
         self._hand_play: _HandPlay | None = None
         self._death_waves: list[_DeathWave] = []
+        self.graveyard = GraveyardHistory()
         self._untyped_changes: set[int] = set()
         self._pending_identity: tuple[int, packets.Packet] | None = None
+        self._invalid_show: packets.ShowEntity | None = None
         self.counters = TrackerCounters()
         self._probe: tuple[packets.Block, set[str]] | None = None
         self._starting_size = 30
@@ -564,7 +567,7 @@ class StreamingStateAdapter:
             self.deck_unavailable, self.live_evidence.epoch,
             self._zone_snapshot_ready, self._has_starting_size, self.waiting_first_options,
             self.counters.enemy_fatigue, len(self.counters.plays), len(self.counters.deaths),
-            len(self.counters.returns),
+            len(self.counters.returns), len(self.graveyard.rows),
             tuple(self.completed_steps[-20:]), self.opponent_evidence(),
             tuple((slot, tuple(sorted(excluded))) for slot, excluded in self.counters.secrets.items()),
             tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn,
@@ -930,6 +933,11 @@ class StreamingStateAdapter:
         if ps.current_block is not previous_block:
             explicit_end = method == "DebugPrintPower" and body in {"BLOCK_END", "ACTION_END"}
             self._death_boundary(previous_block, ps.current_block, explicit_end)
+            closed = (method == "DebugPrintPower" and body == "SUB_SPELL_END"
+                      if isinstance(previous_block, packets.SubSpell) else explicit_end)
+            self.graveyard.boundary(previous_block, closed)
+        if method == "DebugPrintPower" and body.startswith("Info["):
+            self.graveyard.info(previous_block, ps.metadata_node, body)
         self.live_evidence.observe(method, body, packet, isinstance(previous_block, packets.Block))
         if isinstance(packet, packets.ResetGame) or body.strip() == "RESET_GAME":
             # RESET_GAME can replace all entity IDs. Wait for a fresh CREATE_GAME
@@ -950,13 +958,26 @@ class StreamingStateAdapter:
             entity = ps.entity_packet
             eid = coerce_to_entity_id(entity.entity)
             tag, value = entity.tags[-1]
+            if isinstance(entity, packets.ShowEntity):
+                old = self._entity_tags[eid]
+                # Conflicting zone evidence or a hidden controller transfer
+                # invalidates this reveal, even if another tag follows it.
+                if ((tag == T.ZONE and any(t == T.ZONE for t, _ in entity.tags[:-1]))
+                        or (tag == T.CONTROLLER and old.get(T.CONTROLLER) not in (None, 0, value)
+                            and old.get(T.ZONE) in (Zone.HAND, Zone.DECK, Zone.SECRET, Zone.GRAVEYARD))):
+                    self._invalid_show = entity
+                    self._conceal_identity(eid)
+                    self.graveyard.suppress(eid)
+                if tag == T.ZONE and value == Zone.GRAVEYARD:
+                    self.graveyard.observe(self, previous_block, eid,
+                                           entity.card_id if entity is not self._invalid_show else None)
             if tag == T.ZONE and self._pending_identity and self._pending_identity[0] == eid:
                 _, pending = self._pending_identity
                 self._pending_identity = None
                 if value in (Zone.PLAY, Zone.GRAVEYARD):
                     self._apply_identity(eid, pending, previous_block)
             if (tag == T.ZONE and value in (Zone.PLAY, Zone.GRAVEYARD)
-                    and isinstance(entity, packets.ShowEntity) and entity.card_id):
+                    and isinstance(entity, packets.ShowEntity) and entity.card_id and entity is not self._invalid_show):
                 # A recruit can be revealed inside another card's POWER.
                 # Only its own SHOW_ENTITY tags may authorize this transition.
                 self._concealed_ids.discard(eid)
@@ -994,10 +1015,11 @@ class StreamingStateAdapter:
             if not isinstance(ref, int):
                 self.live_evidence.invalidate()
                 return False
-            if (packet.tag == T.ZONE and packet.value == Zone.GRAVEYARD and self._death_waves
-                    and previous_block is self._death_waves[-1].block):
-                if row := self._board_departure(ref):
-                    self._death_waves[-1].rows.append(row)
+            if packet.tag == T.ZONE and packet.value == Zone.GRAVEYARD:
+                self.graveyard.observe(self, previous_block, ref)
+                if self._death_waves and previous_block is self._death_waves[-1].block:
+                    if row := self._board_departure(ref):
+                        self._death_waves[-1].rows.append(row)
             self._update_tag(ref, packet.tag, packet.value)
         elif isinstance(packet, packets.HideEntity):
             self.live_evidence.stale_instances.add(packet.entity)
@@ -1042,10 +1064,10 @@ class StreamingStateAdapter:
         elif isinstance(previous_block, packets.Block) and body in {"BLOCK_END", "ACTION_END"}:
             self._finish_block(previous_block)
         elif (ps.current_block is not previous_block and isinstance(ps.current_block, packets.Block)
-              and ps.current_block.type == BlockType.PLAY):
+              and ps.current_block.parent is previous_block and ps.current_block.type == BlockType.PLAY):
             # hslog 1.20.0 updates current_block and returns None for BLOCK_START.
             packet = ps.current_block
-            if not isinstance(previous_block, packets.Block):
+            if isinstance(previous_block, packets.PacketTree):
                 tags = self._entity_tags.get(packet.entity, {}) if isinstance(packet.entity, int) else {}
                 self._hand_play = None
                 if (tags.get(T.ZONE) == Zone.HAND and tags.get(T.CONTROLLER) in self._player_entities.values()
@@ -1103,6 +1125,8 @@ class StreamingStateAdapter:
         tags = self._entity_tags.setdefault(eid, {})
         if tag == T.CARDTYPE:
             self._untyped_changes.discard(eid)
+        if tag == T.SUPPRESS_MILL_ANIMATION and value:
+            self.graveyard.suppress(eid)
         if tag == T.PLAYSTATE and eid in self._player_entities and value in (PlayState.WON, PlayState.LOST, PlayState.TIED):
             self._terminal_states.setdefault(eid, set()).add(value)
         previous_zone = tags.get(T.ZONE)
@@ -1204,8 +1228,12 @@ class StreamingStateAdapter:
                                       - tags.get(T.RESOURCES_USED, 0) - tags.get(T.OVERLOAD_LOCKED, 0))
             return
         controller, zone, kind = tags.get(T.CONTROLLER), tags.get(T.ZONE), tags.get(T.CARDTYPE)
-        card_id = self._entity_cards.get(eid)
         own = controller == self._my_player_id
+        if zone == Zone.GRAVEYARD and tags.get(T.SUPPRESS_MILL_ANIMATION):
+            # SHOW_ENTITY may carry a name that the local player never saw.
+            # A later bare zone change must not make that name public.
+            self._conceal_identity(eid)
+        card_id = self._entity_cards.get(eid)
         if own and card_id and zone in (Zone.PLAY, Zone.GRAVEYARD):
             # A friendly play is already visible without SHOW_ENTITY. It stays
             # public through a control change until it enters a hidden zone.
@@ -1264,7 +1292,22 @@ class StreamingStateAdapter:
         card.coverage = (CardCoverage.PARTIAL_PROXY if known_body and (zone == Zone.PLAY or T.COST in tags)
                          else CardCoverage.OPAQUE)
 
+    def _conceal_identity(self, eid: int) -> None:
+        self._concealed_ids.add(eid)
+        invalid = self._entity_cards.pop(eid, None)
+        if item := self.instances.cards.get(eid):
+            item.card_id = None
+            item.visible = False
+        if self._hand_play and self._hand_play.block.entity == eid:
+            self._hand_play.revealed = None
+            if (self._hand_play.controller != self._my_player_id and self._hand_play.confirmed == invalid
+                    and self._entity_tags[eid].get(T.ZONE) == Zone.GRAVEYARD):
+                self._hand_play.confirmed = None
+
     def _apply_identity(self, eid: int, packet: packets.Packet, block) -> None:
+        # A pending reveal can finish on a zone tag or on the next opcode.
+        if packet is self._invalid_show:
+            return
         self._entity_cards[eid] = packet.card_id or ""
         reveal = isinstance(packet, packets.ShowEntity) and packet.card_id
         play = self._hand_play
