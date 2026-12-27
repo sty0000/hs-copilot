@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useState, useSyncExternalStore } from 'react'
 import type { ReferenceState } from './deckReference'
 import { useCardInspector } from './CardInspector'
 import type { DrawEvent } from './recentDraws'
@@ -66,6 +66,19 @@ function recentDrawCount(deck: PublicTracker['remaining_deck'], draws: DrawEvent
 }
 
 const horizons = Array.from({ length: 9 }, (_, i) => String(i + 2))
+
+// Share the same height budget between automatic layout and the scrollport.
+// A shrinking deck must not suddenly hide its most expensive cards when locked.
+const minRow = 19
+const reservedHeight = 276
+const withHand = reservedHeight + 82
+function onResize(update: () => void) {
+  window.addEventListener('resize', update)
+  return () => window.removeEventListener('resize', update)
+}
+export function fitsSingleColumn(kinds: number, height: number) {
+  return kinds <= 16 && kinds * minRow <= height - withHand
+}
 
 function useDeckSetting(key: string, options: string[], fallback = options[0]) {
   const [value, setValue] = useState(() => {
@@ -249,7 +262,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   tracker: PublicTracker; turn: number; live: boolean; reference?: ReferenceState; referenceFailed?: boolean
   pinned?: boolean; snapshot?: string; draws?: DrawEvent[]; playScope?: string
 }) {
-  const [layout, chooseLayout, temporary] = useDeckSetting('hs-copilot.deck-layout.v1', ['auto', 'compact', 'table'])
+  const [layout, chooseLayout, temporary] = useDeckSetting('hs-copilot.deck-layout.v1', ['auto', 'single', 'compact', 'table'])
   const [include, chooseDepleted, unsaved] = useDeckSetting('hs-copilot.depleted.v1', ['hide', 'show'])
   const [horizon, chooseHorizon, sessionOnly] = useDeckSetting('hs-copilot.draws.v1', horizons, '3')
   const [explain, setExplain] = useState(false)
@@ -269,8 +282,11 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   })) : []
   const rows = [...cards, ...empty].sort((a, b) =>
     cost(a.card_id) - cost(b.card_id) || name(a.card_id).localeCompare(name(b.card_id), 'zh-CN'))
-  const compact = layout === 'compact' || (layout === 'auto' && rows.length > 10)
-  const inspector = useCardInspector(JSON.stringify([snapshot, playScope, live, manual, compact, estimate, include]))
+  const fits = useSyncExternalStore(onResize, () => fitsSingleColumn(rows.length, window.innerHeight),
+    () => fitsSingleColumn(rows.length, 720))
+  const single = layout === 'single' || (pinned && layout === 'auto' && fits)
+  const compact = single || layout === 'compact' || (layout === 'auto' && rows.length > 10)
+  const inspector = useCardInspector(JSON.stringify([snapshot, playScope, live, manual, single, compact, estimate, include]))
   const recent = live && draws ? draws : []
   const plays = publicPlays(tracker)
   const history = plays.all
@@ -312,7 +328,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
     {live && <div className="draw-tools">
       <span role="status" title={drawText || undefined}>{drawText
         ? <><strong>刚抽到 · {drawText}</strong>{drawCount && <small> {drawCount}</small>}</>
-        : '悬停查牌 · 点击展开'}</span>
+        : compact && rows.length ? '悬停查牌 · 未标数量为 1 张' : '悬停查牌 · 点击展开'}</span>
       {deck?.exact && <label title="按初始牌表显示已无剩余副本的牌">
         <input type="checkbox" checked={include === 'show'}
           onChange={e => chooseDepleted(e.target.checked ? 'show' : 'hide')} />
@@ -330,7 +346,8 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
         </select>}
         <select className="deck-layout" aria-label="余牌布局" value={layout}
           onChange={e => chooseLayout(e.target.value)}>
-          <option value="auto">自动</option><option value="compact">双栏</option><option value="table">明细</option>
+          <option value="auto">自动</option><option value="single">单栏</option>
+          <option value="compact">双栏</option><option value="table">明细</option>
         </select>
       </div>
       {visibleOdds && explain && <p>从剩余 {cards.reduce((n, row) => n + row.remaining, 0)} 张中均匀抽取且不放回。
@@ -338,12 +355,15 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
         抽空为止，不计检索、置顶或洗入等效果。</p>}
       {(temporary || unsaved || sessionOnly) && <p role="status">牌表设置仅本次生效。</p>}
       {rows.length > 0 && compact ? <>
-        <ol className="deck-grid" aria-label="按费用从低到高，先左栏后右栏" tabIndex={0}
-          style={{ '--deck-rows': Math.ceil(rows.length / 2) } as React.CSSProperties}>
+        <ol className="deck-grid" data-single={single || undefined} tabIndex={0}
+          aria-label={single ? '按费用从低到高' : '按费用从低到高，先左栏后右栏'}
+          style={{ '--deck-rows': single ? rows.length : Math.ceil(rows.length / 2),
+            '--reserved-height': `${reservedHeight}px`, '--min-row': `${minRow}px`,
+            '--preferred-height': `${pinned && layout === 'auto' ? withHand : reservedHeight}px` } as React.CSSProperties}>
           {rows.map((row, index) => <li key={row.card_id} {...rowStyle(row, index)}>
-            <span>{faces[row.card_id]?.cost ?? '—'}</span>
+            <span className="mana-cost">{faces[row.card_id]?.cost ?? '—'}</span>
             {inspector.label(row.card_id, name(row.card_id))}
-            <b>×{row.remaining}</b>
+            <b className={row.remaining === 1 ? 'single-copy' : undefined}>×{row.remaining}</b>
           </li>)}
         </ol>
         {visibleOdds && <div className="copy-odds" title="按每种牌的剩余张数，显示均匀不放回抽取时至少抽中一张的概率">
@@ -365,9 +385,10 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
     </details>
     {slots.length > 0 && <div className="held-row">
       <small>对方手牌 · {ordered ? '按槽位' : '位置未知，按停留时长'}</small>
-      {slots.map((slot, index) => <span key={index}>
-        {ordered && <b>#{index + 1}</b>}{slot.turns} 回合 · {sources[slot.source] || sources.unknown}
-      </span>)}
+      <ol>{slots.map((slot, index) => <li key={index}>
+        {ordered && <b>#{index + 1}</b>}<span>{slot.turns} 回合</span>
+        <small>{sources[slot.source] || sources.unknown}</small>
+      </li>)}</ol>
     </div>}
     {secret_slots.map((slot, index) => <p key={index}>奥秘候选 {index + 1} · {slot.candidates.map(t => triggers[t]).join(' / ')}
       {!!slot.excluded.length && <small> 已排除 {slot.excluded.map(t => triggers[t]).join('、')}</small>}

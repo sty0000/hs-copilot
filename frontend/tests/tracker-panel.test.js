@@ -20,7 +20,7 @@ const tracker = {
 const html = (live, data = tracker) => renderToStaticMarkup(React.createElement(TrackerPanel, { tracker: data, live, turn: 5 }))
 const totals = (data, live = true, ready = false) =>
   renderToStaticMarkup(React.createElement(TrackerRow, { tracker: data, live, ready }))
-const cells = page => [...page.matchAll(/<td>(.*?)<\/td>/g)].map(match => match[1])
+const cells = page => [...page.matchAll(/<dd>(.*?)<\/dd>/g)].map(match => match[1])
 afterEach(() => vi.unstubAllGlobals())
 
 describe('public overlay', () => {
@@ -50,6 +50,10 @@ describe('public overlay', () => {
       candidate_coverage: 'exact', gate3: { status: 'completed', reranked: true },
     }
     const pure = totals(data)
+    expect(pure).toContain('aria-label="己方"')
+    expect(pure).toContain('aria-label="对手"')
+    expect([...pure.matchAll(/<dt>(.*?)<\/dt>/g)].map(m => m[1]))
+      .toEqual(['手牌', '牌库', '已打出', '手牌', '牌库', '已打出'])
     expect(cells(pure)).toEqual(['0', '36', '4', '5', '—', '0'])
     expect(pure).not.toMatch(/候选覆盖|Gate 3|已重排/)
     const stale = totals(data, false, true)
@@ -78,8 +82,8 @@ describe('public overlay', () => {
       held_cards: [{ turns: 0, source: 'deck' }, ...tracker.held_cards],
     }
     const ordered = html(true, data)
-    expect(ordered).toContain('#1</b>0 回合 · 抽取')
-    expect(ordered).toContain('#2</b>3 回合 · 回手')
+    expect(ordered).toContain('#1</b><span>0 回合</span><small>抽取</small>')
+    expect(ordered).toContain('#2</b><span>3 回合</span><small>回手</small>')
     expect(ordered).not.toContain('PRIVATE')
     for (const patch of [{ hand_order_known: false }, { zone_counts: { opponent_hand: 3 } }, { zone_counts: undefined }]) {
       const page = html(true, { ...data, ...patch })
@@ -111,7 +115,7 @@ describe('public overlay', () => {
 
   it('shows anonymous slots, public plays, counter pairs and trigger families', () => {
     const page = html(true)
-    for (const label of ['01:19', '场攻 2 / 5', '疲劳 0 / 1', '3 回合 · 回手', '免费牌 ×2', '对方 · 随从', '已排除 施法必触发']) {
+    for (const label of ['01:19', '场攻 2 / 5', '疲劳 0 / 1', '3 回合回手', '免费牌 ×2', '对方 · 随从', '已排除 施法必触发']) {
       expect(page.replace(/<[^>]+>/g, '')).toContain(label)
     }
     expect(page).not.toContain('PRIVATE')

@@ -1,4 +1,4 @@
-/* Keep chrome and content on the same neutral scale in both windows. */
+/* Dashboard and default window colors. */
 :root {
   --canvas: #1d1d1f;
   --surface: #28282a;
@@ -36,6 +36,28 @@ main.dashboard, main.overlay {
   color: var(--ink);
   background: var(--canvas);
   font-family: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
+}
+/* Keep the strongest blue on the mana column. Gold marks recent draws. */
+main.overlay {
+  --canvas: #10151c;
+  --surface: #1c242f;
+  --raised: #273342;
+  --line: #344151;
+  --ink: #f5f7fa;
+  --secondary: #c9d3df;
+  --subtle: #acbbca;
+  --muted: #c9d3df;
+  --link: #afd7ff;
+  --self: #abd5ff;
+  --opponent: #f2c7a9;
+  --self-bg: #1b2a3c;
+  --opponent-bg: #2c2524;
+  --hover: #283747;
+  --mana: #2c527c;
+  --mana-ink: #f5fbff;
+  --draw: #ffdb91;
+  --draw-bg: #42341f;
+  border-radius: 12px;
 }
 main :is(input, button, textarea, select) { font-family: inherit; }
 main :is(input, button, textarea, select, a, summary):focus-visible { outline-color: var(--focus); }
