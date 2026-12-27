@@ -7,7 +7,7 @@
 .card-search .searchbox:focus-within { outline: 2px solid var(--focus); outline-offset: 2px; }
 .card-search .searchbox svg { flex: none; }
 .card-search .searchbox input {
-  background: transparent; font: inherit; font-size: 14px; min-width: 0; padding: 8px 0;
+  background: transparent; color: var(--ink); font: inherit; font-size: 14px; min-width: 0; padding: 8px 0;
 }
 .card-search .searchbox input::placeholder { color: var(--muted); }
 .card-search .searchbox kbd {
@@ -38,6 +38,6 @@
 }
 .card-search header { gap: 10px; margin-bottom: 6px; justify-content: flex-start; }
 .card-search header strong { font-size: 15px; }
-.card-search header b { color: var(--link); white-space: nowrap; }
+.card-search header b { color: var(--secondary); white-space: nowrap; }
 .card-search .list-row small, .card-search footer { font-size: 12px; margin: 4px 0 0; color: var(--muted); }
 .card-search .list-row small { margin: 0 0 0 auto; }

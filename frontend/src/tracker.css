@@ -78,10 +78,11 @@ main.overlay { padding-top: 0; }
 .overlay:has(.tracker-switch input:checked) :is(.tracker-row, .tracker-switch, .tracker-panel) { margin: 5px 0; }
 .zone-counts {
   grid-column: 1 / -1; width: 100%; table-layout: fixed; border-spacing: 0;
+  background: var(--surface); border-radius: 8px;
   font-variant-numeric: tabular-nums;
 }
 .zone-counts th { font-size: var(--tracker-size, 12px); font-weight: inherit; padding: 3px 0; }
-.zone-counts tr > :first-child { text-align: left; padding-left: 4px; }
+.zone-counts tr > :first-child { text-align: left; padding-left: 8px; }
 .zone-counts td { font-size: calc(var(--tracker-size, 12px) + 3px); text-align: center; }
 .zone-counts thead { color: var(--subtle); }
 .zone-counts tbody tr:first-child { color: var(--self); font-weight: 650; }
@@ -149,7 +150,13 @@ main.overlay { padding-top: 0; }
   font-size: 11px; color: var(--secondary);
 }
 .draw-tools span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.draw-tools strong { color: var(--draw); font-size: var(--tracker-size, 12px); }
+.draw-tools span:has(strong) {
+  display: flex; align-items: baseline; gap: 6px; border-left: 2px solid var(--draw); padding-left: 6px;
+}
+.draw-tools strong {
+  color: var(--draw); font-size: var(--tracker-size, 12px); overflow: hidden; text-overflow: ellipsis;
+}
+.draw-tools small { flex: none; font-size: var(--tracker-size, 12px); color: var(--secondary); }
 .draw-tools label { display: flex; align-items: center; gap: 5px; margin-left: auto; white-space: nowrap; cursor: pointer; }
 .draw-tools input { margin: 0; accent-color: var(--link); }
 .deck-grid li span:first-child {

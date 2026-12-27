@@ -240,6 +240,7 @@ function createWindows() {
   dashboard = new BrowserWindow({
     width: 1280,
     height: 820,
+    backgroundColor: '#1d1d1f',
     show: true,
     icon: dashboardIconPath(),
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true },

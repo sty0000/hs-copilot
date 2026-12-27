@@ -1,35 +1,35 @@
 /* Keep chrome and content on the same neutral scale in both windows. */
 :root {
-  --canvas: #191a1a;
-  --surface: #212322;
-  --raised: #292b2a;
-  --line: #3c3f3e;
-  --ink: #f2f1ed;
-  --secondary: #cacbc6;
-  --muted: #bfc1bc;
-  --subtle: #aeb2ac;
-  --link: #abd9ca;
-  --selected: #abd9ca;
-  --on-selected: #152721;
-  --focus: #b6e9d9;
-  --self: #f2f1ed;
-  --opponent: #cdceca;
-  --draw: #f8d99a;
-  --problem: #ffc2ab;
+  --canvas: #1d1d1f;
+  --surface: #28282a;
+  --raised: #343436;
+  --line: #404044;
+  --ink: #f4f3f0;
+  --secondary: #d6d5d8;
+  --muted: #d0d0d3;
+  --subtle: #bbbabd;
+  --link: #c1cdff;
+  --selected: #c1cdff;
+  --on-selected: #1e2135;
+  --focus: #dbe1ff;
+  --self: #f4f3f0;
+  --opponent: #dddcdb;
+  --draw: #f7cf86;
+  --problem: #ffd0c5;
   --positive: #aad8b9;
   --negative: #efafa9;
   --attention: #edcc95;
-  --hover: #2a2e2b;
-  --accent-dark: #364843;
-  --alert-bg: #382923;
-  --draw-bg: #383023;
+  --hover: #303034;
+  --accent-dark: #303347;
+  --alert-bg: #392523;
+  --draw-bg: #352d21;
   --panel: var(--surface);
   --primary: var(--ink);
   color-scheme: dark;
   color: var(--ink);
   background: var(--canvas);
   accent-color: var(--link);
-  scrollbar-color: #565956 transparent;
+  scrollbar-color: #59595e transparent;
 }
 
 main.dashboard, main.overlay {
@@ -44,7 +44,7 @@ main.dashboard .primary-btn:not(:disabled):hover { background: var(--focus); }
 main.dashboard .ghost-btn { color: var(--link); background: var(--raised); }
 main.dashboard .ghost-btn:not(:disabled):hover { background: var(--accent-dark); }
 main.dashboard .statusline { background: var(--surface); border-color: var(--line); color: var(--secondary); }
-.overlay .pack-panel, .overlay .tracker-row > div {
+.dashboard .history-card .notice, .overlay .pack-panel, .overlay .tracker-row > div {
   background: var(--surface); border-color: var(--line);
 }
 .overlay .pack-panel .button-row button {
