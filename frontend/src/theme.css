@@ -55,6 +55,9 @@ main.overlay {
   --hover: #283747;
   --mana: #2c527c;
   --mana-ink: #f5fbff;
+  --unit: #a7d8d2;
+  --spell: #d0c9fe;
+  --multiple: #253445;
   --draw: #ffdb91;
   --draw-bg: #42341f;
   border-radius: 12px;
@@ -74,7 +77,8 @@ main.dashboard .statusline { background: var(--surface); border-color: var(--lin
 }
 
 /* Keep the drag region clear of all window actions. */
-.overlay .overlay-titlebar { user-select: none; }
+.overlay .overlay-titlebar { user-select: none; flex-wrap: wrap; row-gap: 12px; margin-bottom: 6px; }
+.overlay:has(.tracker-switch input:checked) .overlay-titlebar { row-gap: 5px; }
 .overlay .header-icons { gap: 2px; }
 .overlay .header-icons button {
   display: grid; place-items: center; padding: 0; width: 26px; height: 26px; border-radius: 5px;
@@ -87,7 +91,7 @@ main.dashboard .statusline { background: var(--surface); border-color: var(--lin
 
 .session-strip {
   display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px;
-  margin-bottom: 6px; font-variant-numeric: tabular-nums;
+  flex-basis: 100%; font-variant-numeric: tabular-nums; -webkit-app-region: no-drag;
 }
 .overlay .session-strip .notice,
 .overlay:has(.tracker-switch input:checked) .session-strip :is(.notice, .tracker-switch) { margin: 0; }
@@ -102,6 +106,21 @@ main.dashboard .statusline { background: var(--surface); border-color: var(--lin
   min-height: 24px; font-size: 12px; color: var(--secondary); margin: 0 0 0 auto;
 }
 .session-strip input { margin: 0; }
+/* Stable DOM for the mode switch, even when a stale log restores the full status row. */
+.overlay[data-glance] .overlay-titlebar { flex-wrap: nowrap; gap: 8px; white-space: nowrap; }
+.overlay[data-glance] .session-strip { flex: 1; flex-wrap: nowrap; -webkit-app-region: drag; }
+.overlay[data-glance] .tracker-switch { -webkit-app-region: no-drag; gap: 4px; }
+.overlay[data-glance] .notice[data-log=live]::before {
+  content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 5px;
+  vertical-align: .12em; border-radius: 50%; background: var(--positive);
+}
+.overlay[data-glance] .header-icons { order: 1; }
+.overlay[data-glance]:not([data-locked]) .brand span,
+.overlay[data-glance][data-locked] .header-icons { display: none; }
+@media (max-width: 359px) {
+  .overlay[data-glance] .overlay-titlebar, .overlay[data-glance] .session-strip { gap: 4px; }
+  .overlay[data-glance]:not([data-locked]) .brand { display: none; }
+}
 @media (max-width: 370px) {
   .session-strip .notice, .session-strip .tracker-switch { font-size: 11px; }
   .overlay .header-icons button { width: 24px; }

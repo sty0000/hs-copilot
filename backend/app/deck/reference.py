@@ -5,6 +5,8 @@ import json
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
+from app.knowledge.engine import public_card_label
+
 from .preview import _parse
 
 
@@ -28,8 +30,12 @@ def _project(adapter, store, reference) -> list[dict]:
     if not consistent or sum(counts.values()) != adapter.public_deck_size or sum(counts.values()) > 100:
         raise ValueError("套牌与本局的已知卡牌或数量不符，或记录不完整")
     faces = store.get_card_labels(counts)
-    return [{"card_id": cid, "remaining": n, "name": faces.get(cid, {}).get("name") or cid,
-             "cost": faces.get(cid, {}).get("cost")} for cid, n in sorted(counts.items())]
+    cards = []
+    for cid, n in sorted(counts.items()):
+        face = faces.get(cid, {})
+        label = public_card_label(face.get("name") or cid, face.get("cost"), face.get("card_type"))
+        cards.append({"card_id": cid, "remaining": n, **label})
+    return cards
 
 
 async def _change(request: Request) -> dict:

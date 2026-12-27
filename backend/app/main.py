@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from app.deck.preview import version_key
 from app.game import StreamingStateAdapter, anti_lethal, monte_carlo_outs, plan_routes
 from app.knowledge import DATABASE_PATH, KnowledgeStore, ensure_data_dir, get_database_path
+from app.knowledge.engine import public_card_label
 from app.knowledge.secrets import SecretEncryptionError
 from app.llm import AsyncDAG, DAGNode, LLMEndpoint, LLMRequest, LLMRouter, schedule_game_over_review
 from app.llm.llama_manager import LlamaServerManager
@@ -155,7 +156,8 @@ async def current_state() -> dict[str, Any]:
         ids.update(row["card_id"] for row in tracker[history] if row["card_id"])
     faces = _require_store().get_card_labels(ids) if ids else {}
     tracker["faces"] = {
-        cid: {"name": row["name"], "cost": row["cost"]} for cid, row in faces.items()
+        cid: public_card_label(row["name"], row["cost"], row.get("card_type"))
+        for cid, row in faces.items() if cid in ids
     }
     return snapshot
 

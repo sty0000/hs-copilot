@@ -31,6 +31,21 @@ describe('Power.log freshness', () => {
     expect(stale).not.toContain('战术建议')
   })
 
+  it('condenses only live tracker status and keeps the full service, log and clock description', () => {
+    const compact = props => renderToStaticMarkup(React.createElement(LogHealth, {
+      online: true, pure: true, compact: true, logs, ...props,
+    }))
+    const html = compact({})
+    const time = html.match(/同步中 <time>(\d{2}:\d{2}:\d{2})<\/time>/)[1]
+    const detail = '服务已连接 · 日志同步中 · 最近事件 ' + time
+    expect(html).toContain(`aria-label="${detail}"`)
+    expect(html).toContain(`title="${detail}"`)
+    expect(compact({ now: 1030_000 })).toContain('服务已连接 · 日志已停滞 · 最近事件')
+    expect(compact({ online: false })).toContain('服务离线 · 日志未连接 · 最近事件')
+    expect(compact({ logs: { ...logs, status: 'error' } })).toContain('日志读取异常 · 最近事件')
+    expect(compact({ pure: false })).toContain('服务已连接 · 日志同步中 · <time')
+  })
+
   it('disables analysis at the deadline even when snapshots keep arriving', () => {
     expect(canAnalyze(live)).toBe(true)
     vi.advanceTimersByTime(30_000)

@@ -516,7 +516,8 @@ export function Overlay() {
   const scanFile = async (file?: File) => { if (!file) return; const data = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = reject; reader.readAsDataURL(file) }); try { const result = await post('/api/packs/scan-roi', { image: data }); setScanCandidates((result.candidates || []).map((candidate: any) => ({ ...candidate, rarity: candidate.result?.rarity || 'common', golden: !!candidate.result?.golden }))); setMessage('已完成只读 ROI 识别，请确认后记包') } catch { setMessage('ROI 识别失败；请使用本地开包局部图片') } }
   const recordScan = () => recordPack(Array.from({ length: 5 }, (_, index) => ({ rarity: scanCandidates[index]?.rarity || 'common', golden: !!scanCandidates[index]?.golden })))
   const ready = online && !pure && canAnalyze(state)
-  const live = online && !state.game_over && logState(state.log_status) === 'live'
+  const now = Date.now()
+  const live = online && !state.game_over && logState(state.log_status, now) === 'live'
   useEffect(() => {
     window.hsCopilot?.setAnalysisEnabled?.(ready)
     return () => window.hsCopilot?.setAnalysisEnabled?.(false)
@@ -524,6 +525,7 @@ export function Overlay() {
   const pause = online && !pure && logState(state.log_status) === 'live' && turnPause(state)
   const tracker: OverlayTracker = state.live_tracker || {}
   const showTracker = hasTrackerSnapshot(tracker)
+  const glance = live && showTracker && state.tracker_only === true && !switching
   const scope = drawScope(live, state.service_id, state.match_id, tracker.draw_epoch)
   const draws = useRecentDraws(scope, tracker.recent_draws)
   const { reference, failed } = useReference(live && state.tracker_only && tracker.manual_reference, state)
@@ -540,7 +542,7 @@ export function Overlay() {
     <button className="refresh" disabled={!ready} onClick={() => void runAnalysis()}>重新分析</button>
   </div>
   const overlayAnalysis = <>{state.completed_steps?.length > 0 && <section className="completed-steps"><span className="eyebrow">真机步序进度</span>{state.completed_steps.map((step: string, index: number) => <div key={`${step}-${index}`}><Check size={12} /> {step}</div>)}</section>}{mode === GATED_MODE && analysis.decision && <GateSummary decision={analysis.decision} />}{mode > 0 && analysis.analysis && <section className="llm-analysis"><ModelAdvice text={analysis.analysis} />{analysis.degraded && <Badge tone="gold">已降级为本地/纯算法</Badge>}</section>}</>
-  return <main className="overlay" data-locked={preferences?.locked || undefined}
+  return <main className="overlay" data-locked={preferences?.locked || undefined} data-glance={glance || undefined}
     style={{ '--tracker-size': (preferences?.font ?? 12) + 'px' } as React.CSSProperties}
     onMouseEnter={() => window.hsCopilot?.setIgnoreMouseEvents(false)}
     onMouseLeave={() => window.hsCopilot?.setIgnoreMouseEvents(true)}>
@@ -564,15 +566,15 @@ export function Overlay() {
           </button>
         </div>
       </div>
+      <div className="session-strip">
+        <LogHealth online={online} logs={state.log_status} pure={pure} compact={glance} now={now} />
+        <label className="tracker-switch" title="开启后停用模型、战术建议和自动复盘，仅本次服务有效">
+          <input type="checkbox" checked={!!state.tracker_only} disabled={switching || !online}
+            aria-label={glance ? '纯记牌模式' : undefined} onChange={e => void switchTracker(e.target.checked)} />
+          {switching ? '切换中…' : glance ? '纯记牌' : '纯记牌模式'}
+        </label>
+      </div>
     </header>
-    <div className="session-strip">
-      <LogHealth online={online} logs={state.log_status} pure={pure} />
-      <label className="tracker-switch" title="开启后停用模型、战术建议和自动复盘，仅本次服务有效">
-        <input type="checkbox" checked={!!state.tracker_only} disabled={switching || !online}
-          onChange={e => void switchTracker(e.target.checked)} />
-        {switching ? '切换中…' : '纯记牌模式'}
-      </label>
-    </div>
     {switchError && <div role="alert" className="notice">切换失败，请确认服务状态</div>}
     {showTracker && <div className="tracker-pinned">
       <TrackerRow tracker={tracker} live={live} ready={ready} />

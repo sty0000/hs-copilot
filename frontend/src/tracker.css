@@ -118,9 +118,17 @@ main.overlay { padding-top: 0; }
 .deck-scroll tr > :nth-child(3) { width: 11%; color: var(--muted); }
 .deck-scroll tr > :last-child { padding-right: 8px; color: var(--ink); }
 .deck-list { position: relative; }
-.deck-list summary { padding-right: 78px; }
-.deck-list[open]:has(.odds-help) summary { padding-right: 214px; }
-.deck-controls { position: absolute; top: 4px; right: 4px; display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.overlay[data-glance] .deck-list > summary { border-top: 0; }
+.deck-list[open] > summary { padding-right: 36px; }
+.deck-controls { color: var(--secondary); font-size: 12px; }
+.deck-controls > summary {
+  position: absolute; top: 3px; right: 1px; border: 0; border-radius: 5px;
+  width: 30px; height: 27px; display: grid; place-items: center; padding: 0;
+}
+.deck-controls[open] > summary, .deck-controls > summary:hover { background: var(--raised); color: var(--link); }
+.deck-options { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 2px 4px; }
+.deck-options label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+.deck-options input { margin: 0; accent-color: var(--link); }
 .deck-controls select {
   padding: 3px 6px; border: 0; border-radius: 5px;
   font: inherit; background: var(--surface); color: var(--ink); cursor: pointer;
@@ -134,14 +142,14 @@ main.overlay { padding-top: 0; }
   .deck-list summary { font-size: 12px; }
   .deck-scroll tr > :nth-child(2) { width: 34%; }
   .deck-scroll tr > :last-child { padding-right: 4px; }
-  .deck-list[open]:has(.odds-help) summary { padding-right: 176px; }
-  .deck-controls { gap: 4px; font-size: 11px; }
-  .deck-controls select { padding: 3px 1px; }
 }
+/* Live mode combines two header rows and two deck tool rows. */
+.overlay[data-glance] .deck-grid { --reclaimed: 52px; }
 .deck-grid {
   /* Try to leave one hand strip visible. Reclaim that space before hiding any deck rows. */
-  --available: clamp(140px, 100vh - var(--reserved-height), 480px);
-  --deck-room: min(var(--available), max(var(--deck-rows) * var(--min-row), 100vh - var(--preferred-height)));
+  --budget: calc(100vh + var(--reclaimed, 0px));
+  --available: clamp(140px, var(--budget) - var(--reserved-height), 480px);
+  --deck-room: min(var(--available), max(var(--deck-rows) * var(--min-row), var(--budget) - var(--preferred-height)));
   --ideal-row: calc(var(--tracker-size, 12px) + 11px);
   --row-height: var(--ideal-row);
   display: grid; grid-auto-flow: column; grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -167,25 +175,53 @@ main.overlay { padding-top: 0; }
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px;
   position: relative; background: var(--surface); margin-bottom: 1px;
 }
-.deck-grid li[data-multiple] { background: linear-gradient(100deg, var(--surface) 50%, #263b51); }
+.deck-grid li[data-multiple] { background: linear-gradient(100deg, var(--surface) 50%, var(--multiple)); }
+/* The printed name keeps the full row width. Only unused space gets a type mark. */
+.deck-grid .card-label:has(.printed-type) { display: flex; align-items: center; }
+.printed-name { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.printed-type {
+  flex: 1; container-type: inline-size; align-self: stretch;
+  display: flex; align-items: center; justify-content: flex-end; color: var(--unit);
+}
+.printed-type[data-kind=SPELL] { color: var(--spell); }
+.printed-type:is([data-kind=WEAPON], [data-kind=HERO], [data-kind=HERO_POWER]) { color: var(--opponent); }
+.printed-type[data-kind=LOCATION] { color: var(--self); }
+.printed-type > span { display: none; }
+@container (min-width: 23px) {
+  .printed-type > span { display: flex; gap: 4px; align-items: center; padding-right: 4px; }
+}
+@container (min-width: 108px) {
+  .deck-grid[data-single] .printed-type > span::after { content: attr(data-caption); font-size: 11px; }
+  .deck-grid[data-single] li:has(.single-copy) .printed-type > span { margin-right: calc(2em + 6px); }
+}
+.deck-grid li.depleted .printed-type { visibility: hidden; }
+.deck-grid li[data-drawn] .printed-type { color: inherit; }
 .deck-grid .single-copy {
   position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
 }
 .deck-grid li:is(:hover, :focus-within), .deck-scroll tbody tr:is(:hover, :focus-within) { background: var(--hover); }
 .draw-tools {
-  display: flex; align-items: center; gap: 8px; padding: 4px; min-height: 25px;
-  font-size: 11px; color: var(--secondary);
+  display: flex; align-items: center; gap: 6px; padding: 4px; min-height: 25px;
+  font-size: 12px; color: var(--secondary);
 }
-.draw-tools span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.overlay[data-glance] .tracker-panel { position: relative; }
+.overlay[data-glance] .draw-tools:has(+ .deck-list[data-odds]) {
+  position: absolute; top: 3px; left: var(--event-start, 140px); right: 36px; height: 27px;
+  padding: 0; justify-content: flex-end; z-index: 1; pointer-events: none;
+}
+.draw-tools .last-opponent { white-space: nowrap; color: var(--opponent); }
+.overlay[data-glance]:not([data-locked]) .draw-tools > * { pointer-events: auto; }
+.draw-tools .card-label { width: auto; color: var(--ink); font-weight: 600; }
 .draw-tools span:has(strong) {
-  display: flex; align-items: baseline; gap: 6px; border-left: 2px solid var(--draw); padding-left: 6px;
+  display: flex; min-width: 0; white-space: nowrap; align-items: baseline; gap: 6px;
 }
 .draw-tools strong {
-  color: var(--draw); font-size: var(--tracker-size, 12px); overflow: hidden; text-overflow: ellipsis;
+  color: var(--draw); overflow: hidden; text-overflow: ellipsis;
 }
-.draw-tools small { flex: none; font-size: var(--tracker-size, 12px); color: var(--secondary); }
-.draw-tools label { display: flex; align-items: center; gap: 5px; margin-left: auto; white-space: nowrap; cursor: pointer; }
-.draw-tools input { margin: 0; accent-color: var(--link); }
+.draw-tools small { flex: none; font-size: inherit; color: var(--secondary); }
+@media (max-width: 380px) {
+  .tracker-panel > .draw-tools { --event-start: 114px; font-size: 11px; }
+}
 .deck-grid .mana-cost {
   display: grid; place-items: center; align-self: stretch; min-width: 1.95em; padding: 0 2px;
   background: var(--mana); color: var(--mana-ink); font-weight: 700; line-height: 18px;
@@ -208,7 +244,7 @@ main.overlay { padding-top: 0; }
 .tracker-panel .deck-grid li[data-drawn], .tracker-panel .deck-scroll tr[data-drawn] {
   color: var(--draw); background: var(--draw-bg);
 }
-.tracker-panel [data-drawn] :is(b, td, span:first-child) { background: transparent; color: inherit; }
-.tracker-panel [data-drawn] :is(td, span):first-child { box-shadow: inset 3px 0 var(--draw); }
+.tracker-panel [data-drawn] > :is(b, td, span:first-child) { background: transparent; color: inherit; }
+.tracker-panel [data-drawn] > :is(td, span):first-child { box-shadow: inset 3px 0 var(--draw); }
 .copy-odds { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 6px 4px; color: var(--secondary); font-size: calc(var(--tracker-size, 12px) - 1px); }
 .copy-odds span { white-space: nowrap; color: var(--ink); }

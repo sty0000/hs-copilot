@@ -11,6 +11,14 @@ from typing import Any, Iterable
 from .secrets import SecretEncryptionError, decrypt_secret, encrypt_secret
 
 
+def public_card_label(name: str, cost: int | None, card_type: object) -> dict[str, Any]:
+    """Limit tracker labels to printed display fields, even for custom imports."""
+    label = {"name": name, "cost": cost}
+    if isinstance(card_type, str) and card_type in {"MINION", "SPELL", "WEAPON", "HERO", "LOCATION", "HERO_POWER"}:
+        label["card_type"] = card_type
+    return label
+
+
 PERMANENT_RULES = (
     {
         "title": "战吼在随从落地后触发",
@@ -267,9 +275,10 @@ class KnowledgeStore:
             batch = ids[start:start + 900]
             placeholders = ",".join("?" for _ in batch)
             for row in self.connection.execute(
-                f"SELECT card_id, name, cost, source_data FROM cards WHERE card_id IN ({placeholders})", batch
+                f"SELECT card_id, name, cost, card_type, source_data FROM cards WHERE card_id IN ({placeholders})", batch
             ):
-                labels[row["card_id"]] = {"name": row["name"] or "", **self._printed_stats(row, "cost")}
+                cost = self._printed_stats(row, "cost")["cost"]
+                labels[row["card_id"]] = public_card_label(row["name"] or "", cost, row["card_type"])
         return labels
 
     def get_card_face(self, card_id: str) -> dict[str, Any] | None:

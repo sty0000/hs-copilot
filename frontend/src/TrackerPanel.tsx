@@ -1,4 +1,5 @@
 import React, { useState, useSyncExternalStore } from 'react'
+import { SlidersHorizontal } from 'lucide-react'
 import type { ReferenceState } from './deckReference'
 import { useCardInspector } from './CardInspector'
 import type { DrawEvent } from './recentDraws'
@@ -28,7 +29,7 @@ export type PublicTracker = {
   elapsed_seconds?: number | null
   board_attack?: [number, number]
   fatigue?: [number, number]
-  faces?: Record<string, { name: string; cost: number | null }>
+  faces?: Record<string, { name: string; cost: number | null; card_type?: string }>
   remaining_deck?: { cards: Odds[]; exact: boolean; draws: number; depleted?: string[]; unknown_original?: boolean }
   draw_odds?: Record<string, Record<string, number>>
   draw_epoch?: number | null
@@ -323,36 +324,45 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
     (referenceFailed ? '手选牌表读取失败，正在重试' : estimate ? '牌库已空' : '正在核对手选牌表')
   const ordered = tracker.hand_order_known === true && tracker.zone_counts?.opponent_hand === held_cards.length
   const slots = ordered ? held_cards : [...held_cards].sort((a, b) => b.turns - a.turns)
+  const latest = plays.opponent[0]
+  // Only the validated public timeline can supply a shortcut to an opponent card.
+  const event = live && (drawText || latest) && <div className="draw-tools" role="status">
+    {drawText ? <span title={drawText}><strong>刚抽到 · {drawText}</strong>{drawCount && <small> {drawCount}</small>}</span>
+      : <><span className="last-opponent" title="最近一次有记录的对手公开出牌">
+        对手已出{latest.turn !== null && ` · T${latest.turn}`}</span>
+        {inspector.label(latest.card_id, name(latest.card_id), 'last-opponent')}</>}
+  </div>
   return <section className="tracker-panel" aria-label="公开记牌" onFocusCapture={e => revealTrackerFocus(e.target)}>
     {!pinned && <TurnStrip turn={turn} live={live} tracker={tracker} />}
-    {live && <div className="draw-tools">
-      <span role="status" title={drawText || undefined}>{drawText
-        ? <><strong>刚抽到 · {drawText}</strong>{drawCount && <small> {drawCount}</small>}</>
-        : compact && rows.length ? '悬停查牌 · 未标数量为 1 张' : '悬停查牌 · 点击展开'}</span>
-      {deck?.exact && <label title="按初始牌表显示已无剩余副本的牌">
-        <input type="checkbox" checked={include === 'show'}
-          onChange={e => chooseDepleted(e.target.checked ? 'show' : 'hide')} />
-        显示耗尽牌 · {depleted.length}
-      </label>}
-    </div>}
-    <details open className="deck-list" onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
+    {event}
+    <details open className="deck-list" data-odds={visibleOdds || undefined}
+      onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
       <summary>剩余牌表{cards.length > 0 && ` · ${cards.length} 种`} {!visibleOdds && <small>{manual ? '本局手选 · 仅估算'
         : !live ? '上次快照' : deck?.exact && !cards.length ? '牌库已空' : '牌表待核实'}</small>}</summary>
-      <div className="deck-controls">
-        {visibleOdds && <button type="button" className="odds-help" aria-expanded={explain}
-          aria-label="抽牌概率说明" onClick={() => setExplain(!explain)}>均匀抽取 ?</button>}
-        {selectable && <select aria-label="未来抽牌次数" value={horizon} onChange={e => chooseHorizon(e.target.value)}>
-          {horizons.map(n => <option key={n} value={n}>{n} 抽内</option>)}
-        </select>}
-        <select className="deck-layout" aria-label="余牌布局" value={layout}
-          onChange={e => chooseLayout(e.target.value)}>
-          <option value="auto">自动</option><option value="single">单栏</option>
-          <option value="compact">双栏</option><option value="table">明细</option>
-        </select>
-      </div>
-      {visibleOdds && explain && <p>从剩余 {cards.reduce((n, row) => n + row.remaining, 0)} 张中均匀抽取且不放回。
-        下抽和未来 {count} 抽内分别表示下一张命中、从下一张起至少抽到一张该牌的概率。
-        抽空为止，不计检索、置顶或洗入等效果。</p>}
+      <details className="deck-controls" key={playScope}>
+        <summary title="牌表设置" aria-label="牌表设置"><SlidersHorizontal size={15} /></summary>
+        <div className="deck-options">
+          <label>布局<select className="deck-layout" aria-label="余牌布局" value={layout}
+            onChange={e => chooseLayout(e.target.value)}>
+            <option value="auto">自动</option><option value="single">单栏</option>
+            <option value="compact">双栏</option><option value="table">明细</option>
+          </select></label>
+          {selectable && <label>概率<select aria-label="未来抽牌次数" value={horizon} onChange={e => chooseHorizon(e.target.value)}>
+            {horizons.map(n => <option key={n} value={n}>{n} 抽内</option>)}
+          </select></label>}
+          {live && deck?.exact && <label title="按初始牌表显示已无剩余副本的牌">
+            <input type="checkbox" checked={include === 'show'}
+              onChange={e => chooseDepleted(e.target.checked ? 'show' : 'hide')} />
+            显示耗尽牌 · {depleted.length}
+          </label>}
+          {visibleOdds && <button type="button" className="odds-help" aria-expanded={explain}
+            aria-label="抽牌概率说明" onClick={() => setExplain(!explain)}>均匀抽取 ?</button>}
+        </div>
+        {visibleOdds && explain && <p>从剩余 {cards.reduce((n, row) => n + row.remaining, 0)} 张中均匀抽取且不放回。
+          下抽和未来 {count} 抽内分别表示下一张命中、从下一张起至少抽到一张该牌的概率。
+          抽空为止，不计检索、置顶或洗入等效果。</p>}
+        <p><small>悬停查牌 · 点击展开{compact && rows.length > 0 && ' · 未标数量为 1 张'}</small></p>
+      </details>
       {(temporary || unsaved || sessionOnly) && <p role="status">牌表设置仅本次生效。</p>}
       {rows.length > 0 && compact ? <>
         <ol className="deck-grid" data-single={single || undefined} tabIndex={0}
@@ -362,7 +372,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
             '--preferred-height': `${pinned && layout === 'auto' ? withHand : reservedHeight}px` } as React.CSSProperties}>
           {rows.map((row, index) => <li key={row.card_id} {...rowStyle(row, index)}>
             <span className="mana-cost">{faces[row.card_id]?.cost ?? '—'}</span>
-            {inspector.label(row.card_id, name(row.card_id))}
+            {inspector.label(row.card_id, name(row.card_id), 'deck', 1, faces[row.card_id]?.card_type)}
             <b className={row.remaining === 1 ? 'single-copy' : undefined}>×{row.remaining}</b>
           </li>)}
         </ol>
