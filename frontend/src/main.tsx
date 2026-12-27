@@ -443,7 +443,7 @@ export function Overlay() {
       }
       reconnectTimer = undefined
       try {
-        // The socket sends a full snapshot immediately, then every 500 ms.
+        // Full snapshots follow the log consumer, with a one-second fallback heartbeat.
         const ws = socket = new WebSocket('ws://127.0.0.1:8765/ws/events')
         const armWatchdog = () => {
           window.clearTimeout(heartbeatTimer)
