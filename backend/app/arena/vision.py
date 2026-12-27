@@ -7,11 +7,6 @@ from typing import Any
 
 from PIL import Image
 
-try:
-    import imagehash
-except ImportError:
-    imagehash = None
-
 from app.vision.pipeline import run_pipeline
 
 
@@ -36,15 +31,17 @@ def _image_from_input(source: Any) -> Image.Image:
 
 
 def _hash_image(image: Image.Image) -> str:
-    if imagehash is not None:
-        return str(imagehash.phash(image))
-    # Keep the read-only OCR endpoint usable in minimal CPU installs. This
-    # deterministic fallback is intentionally a compact image signature, not a
-    # perceptual-hash substitute for production-quality matching.
-    sample = image.convert("L").resize((8, 8))
-    mean = sum(sample.getdata()) / 64
-    bits = "".join("1" if pixel >= mean else "0" for pixel in sample.getdata())
-    return f"{int(bits, 2):016x}"
+    # Importing ImageHash also initializes NumPy's BLAS runtime. The log
+    # tracker never needs it, even when the arena routes are registered.
+    try:
+        import imagehash
+    except ImportError:
+        # Minimal CPU installs retain the original 8x8 grayscale signature.
+        pixels = image.convert("L").resize((8, 8)).tobytes()
+        mean = sum(pixels) / 64
+        bits = "".join("1" if pixel >= mean else "0" for pixel in pixels)
+        return f"{int(bits, 2):016x}"
+    return str(imagehash.phash(image))
 
 
 def recognize_screenshot(source: Any, store: Any) -> list[dict[str, Any]]:
