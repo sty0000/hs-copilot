@@ -17,7 +17,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function focusCard(keyboard = true) {
+function focusCard(keyboard = true, pinned = false) {
   const host = Object.assign(new EventTarget(), { setTimeout, clearTimeout })
   const dismiss = vi.fn()
   let nextFrame
@@ -29,7 +29,8 @@ function focusCard(keyboard = true) {
     const { label, popup } = useCardInspector('match')
     if (popup) return cloneElement(popup, { dismiss })
     const button = label('A', '试验随从')
-    if (keyboard) button.props.onFocus({ type: 'focus', currentTarget: anchor })
+    if (pinned) button.props.onClick({ type: 'click', currentTarget: anchor })
+    else if (keyboard) button.props.onFocus({ type: 'focus', currentTarget: anchor })
     else button.props.onMouseEnter({ type: 'mouseenter', currentTarget: anchor })
     return null
   }
@@ -56,6 +57,16 @@ it('still handles loss of focus before the first frame', () => {
 it('does not retain a pointer preview across a resize', () => {
   const { dismiss, fire } = focusCard(false)
   fire('resize')
+  expect(dismiss).toHaveBeenCalledOnce()
+})
+
+it.each([true, false])('keeps an expanded card through resize (keyboard focus %s)', keyboard => {
+  const { dismiss, fire, frame } = focusCard(keyboard, true)
+  fire('resize')
+  frame()
+  fire('resize')
+  expect(dismiss).not.toHaveBeenCalled()
+  fire('scroll')
   expect(dismiss).toHaveBeenCalledOnce()
 })
 

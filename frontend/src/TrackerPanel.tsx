@@ -361,7 +361,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   const compact = single || layout === 'compact' || (layout === 'auto' && rows.length > 10)
   const opponentView = live && glance && rival
   const inspector = useCardInspector(
-    JSON.stringify([snapshot, playScope, live, manual, single, compact, estimate, include, opponentView]), art === 'on')
+    JSON.stringify([snapshot, playScope, live, manual, layout, compact, estimate, include, opponentView]), art === 'on')
   const recent = live && draws ? draws : []
   const plays = publicPlays(tracker)
   const history = plays.all
