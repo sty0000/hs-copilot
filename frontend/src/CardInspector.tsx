@@ -54,6 +54,7 @@ function Popup({ target, dismiss, id }: { target: Target; dismiss: () => void; i
   const [hint, setHint] = useState('')
   const panel = useRef<HTMLElement>(null)
   const { anchor, card, pinned } = target
+  // Promoting a preview to a dialog must not restart the local lookup.
   useEffect(() => {
     const controller = new AbortController()
     const show = window.setTimeout(async () => {
@@ -71,28 +72,33 @@ function Popup({ target, dismiss, id }: { target: Target; dismiss: () => void; i
         clearTimeout(timer)
       }
     }, 150)
+    return () => {
+      clearTimeout(show)
+      controller.abort()
+    }
+  }, [anchor, card])
+  useEffect(() => {
     const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') dismiss() }
     const scroll = (e: Event) => { if (e.target !== panel.current) dismiss() }
-    // A resize queued before Tab can arrive after focus, alongside the focus scroll.
-    // The preview measures its anchor when shown, after this initial layout.
+    // Only a tooltip depends on the anchor's coordinates. A fixed dialog
+    // reflows with the window, even if resize arrives before the card loads.
     const keyboard = !pinned && anchor.matches(':focus-visible')
     const frame = requestAnimationFrame(() => {
       window.addEventListener('scroll', scroll, true)
+      // A resize queued before Tab may arrive alongside the focus scroll.
       if (keyboard) window.addEventListener('resize', dismiss)
     })
     window.addEventListener('keydown', escape)
     window.addEventListener('blur', dismiss)
-    if (!keyboard) window.addEventListener('resize', dismiss)
+    if (!pinned && !keyboard) window.addEventListener('resize', dismiss)
     return () => {
-      clearTimeout(show)
-      controller.abort()
       window.removeEventListener('keydown', escape)
       window.removeEventListener('blur', dismiss)
       window.removeEventListener('resize', dismiss)
       cancelAnimationFrame(frame)
       window.removeEventListener('scroll', scroll, true)
     }
-  }, [anchor, card, dismiss])
+  }, [anchor, pinned, dismiss])
   useEffect(() => {
     if (pinned && hint) panel.current?.focus({ preventScroll: true })
   }, [pinned, hint])
