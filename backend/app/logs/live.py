@@ -98,8 +98,11 @@ class LiveLogs:
             status = "waiting"
         else:
             status = "live"
-        return {"connected": self._connected, "status": status,
-                "last_event_at": self.last_event_at, "stale_after_seconds": STALE_AFTER_SECONDS}
+        result = {"connected": self._connected, "status": status,
+                  "last_event_at": self.last_event_at, "stale_after_seconds": STALE_AFTER_SECONDS}
+        if status == "waiting" and self.last_event_at is not None and self.adapter.awaiting_perspective:
+            result["wait_reason"] = "perspective"
+        return result
 
     def refresh_deck(self) -> None:
         """Reconcile a queued deck on either input change, without reading new logs."""

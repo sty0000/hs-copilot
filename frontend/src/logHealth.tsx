@@ -8,16 +8,22 @@ export const logLabels = {
 export type LogStatus = {
   connected: boolean
   status: keyof typeof logLabels
+  wait_reason?: 'perspective'
   last_event_at: number | null
   stale_after_seconds: number
+}
+
+export function perspectiveWait(status: LogStatus['status'], logs?: LogStatus) {
+  return status === 'waiting' && logs?.status === 'waiting' && logs.wait_reason === 'perspective'
+    && !!logs.last_event_at
 }
 
 export function logState(logs?: LogStatus, now = Date.now()): keyof typeof logLabels {
   if (logs?.status === 'error') return 'error'
   if (!logs?.connected) return 'disconnected'
-  if (logs.status !== 'live') return logs.status
+  if (logs.status !== 'live' && !perspectiveWait(logs.status, logs)) return logs.status
   if (!logs.last_event_at) return 'waiting'
-  return now < (logs.last_event_at + logs.stale_after_seconds) * 1000 ? 'live' : 'stale'
+  return now < (logs.last_event_at + logs.stale_after_seconds) * 1000 ? logs.status : 'stale'
 }
 
 export type LiveState = {
@@ -60,8 +66,13 @@ export function LogHealth({ online, logs, pure, compact, now }: {
     </div>
   }
   return <div className="notice" role="status" data-log={status}>
-    服务{online ? '已连接' : '离线'} · 日志{logLabels[status]} ·{' '}
-    {status === 'live' ? <time aria-label={lastEvent} title={lastEvent}>{time}</time> : lastEvent}
+    {perspectiveWait(status, logs) ? <>
+      <strong>已读到对局 · 等待确认己方</strong>
+      <div>服务已连接 · {lastEvent}</div>
+    </> : <>
+      服务{online ? '已连接' : '离线'} · 日志{logLabels[status]} ·{' '}
+      {status === 'live' ? <time aria-label={lastEvent} title={lastEvent}>{time}</time> : lastEvent}
+    </>}
     {!pure && status !== 'live' && <div>战术建议已暂停，等待有效对局日志</div>}
   </div>
 }

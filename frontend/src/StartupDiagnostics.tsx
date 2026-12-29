@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { CardImport } from './CardImport'
-import { logLabels, logState, type LogStatus } from './logHealth'
+import { logLabels, logState, perspectiveWait, type LogStatus } from './logHealth'
 import './startup.css'
 
 type Diagnostics = {
@@ -75,12 +75,17 @@ function LogSetup({ data, refresh }: SetupProps) {
   </>
   const { logs, log_discovery: discovery } = data
   const phase = logState(logs)
+  const opening = perspectiveWait(phase, logs)
   const time = logs.last_event_at ? new Date(logs.last_event_at * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—'
   const source = discovery?.source === 'override' ? '指定目录' : '自动发现'
   return <>
-    <h2>游戏日志 <span data-warning={phase !== 'live' && phase !== 'waiting'}>{logLabels[phase]}</span></h2>
+    <h2>游戏日志 <span data-warning={phase !== 'live' && phase !== 'waiting'}>
+      {opening ? '等待确认己方' : logLabels[phase]}
+    </span></h2>
     {!!logs.last_event_at && <b>最近事件 {time}</b>}
-    {phase !== 'live' && <p>{logGuide(discovery, phase)}</p>}
+    {phase !== 'live' && <p>{opening
+      ? '已收到对局日志。提交换牌或出现可用操作后，记牌器会自动核对己方。'
+      : logGuide(discovery, phase)}</p>}
     <div className="setup-tools">
       <details>
         <summary>日志目录设置</summary>
@@ -147,6 +152,7 @@ function DeckStatus({ data }: SetupProps) {
       {!deck.received ? '选择套牌并排队后自动识别，仅编辑不会切换。'
       : !ready ? '卡表缺失或有冲突，暂不计算逐牌概率。'
       : !deck.complete ? '等待完整牌表。若持续缺失，请重新选择套牌并排队。'
+      : perspectiveWait(phase, logs) ? '确认己方后再核对余牌和抽牌概率。'
       : phase !== 'live' ? '等待日志同步和有效对局。' : '等待换牌结束、有效行动选项及可核实的牌库数量。'}</p>}
   </>
 }
