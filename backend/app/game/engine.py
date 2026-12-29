@@ -537,6 +537,10 @@ class StreamingStateAdapter:
         self._starting_size = 30
         self._has_starting_size = False
         self._entered_turn: dict[int, int] = {}
+        # A partial entity can have a zone but no owner yet. It cannot
+        # establish a CardInstance or the original owner of a starting copy.
+        self._unassigned_zones: dict[int, Zone] = {}
+        self._pending_zone_packet: packets.Packet | None = None
         self._hand_arrivals: dict[int, str] = {}
         # Unlike the age baseline, these require a witnessed entry or a
         # completed opening hand. A reconnect snapshot supplies neither.
@@ -599,7 +603,7 @@ class StreamingStateAdapter:
             self.manual_reference = ()
         extra = (
             self.manual_reference, self.reference_catalog_revision, self.instances.unknown_original,
-            self.instances.unknown_transfer,
+            self.instances.unknown_transfer, frozenset(self._unassigned_zones.items()),
             # A late origin tag or an ambiguous transition can invalidate the
             # selected list without changing the board or current slot count.
             (self.instances.ambiguous, tuple(
@@ -729,9 +733,12 @@ class StreamingStateAdapter:
             for pid in self._player_entities.values()
         )
 
+    def _unassigned(self, zone: Zone) -> bool:
+        return zone in self._unassigned_zones.values() or self.instances.unassigned(zone.name)
+
     @property
     def public_deck_size(self) -> int | None:
-        if self.parse_error or self.awaiting_player or self.instances.unassigned("DECK"):
+        if self.parse_error or self.awaiting_player or self._unassigned(Zone.DECK):
             return None
         # A starting list is not a current count after a partial reconnect.
         if self._hslog_parser is not None and not self._own_snapshot:
@@ -740,7 +747,7 @@ class StreamingStateAdapter:
 
     @property
     def public_opponent_deck_size(self) -> int | None:
-        if (self.parse_error or self.awaiting_player or self.instances.unassigned("DECK")
+        if (self.parse_error or self.awaiting_player or self._unassigned(Zone.DECK)
                 or (self._hslog_parser is not None and not self._opponent_snapshot)):
             return None
         return self.state.opponent_deck_size
@@ -754,7 +761,7 @@ class StreamingStateAdapter:
     def zone_counts(self) -> dict[str, int | None]:
         """Count anonymous slots too. Partial opening dumps cannot establish an empty zone."""
         ready = self.has_zone_snapshot
-        hands_ready = ready and not self.instances.unassigned("HAND")
+        hands_ready = ready and not self._unassigned(Zone.HAND)
         return {
             "own_hand": sum(c.zone == "HAND" and c.controller == "me"
                             for c in self.instances.cards.values()) if hands_ready else None,
@@ -1370,9 +1377,12 @@ class StreamingStateAdapter:
             self._hand_play.revealed = None
         if tag == T.ZONE and previous_zone == Zone.PLAY and value in (Zone.HAND, Zone.DECK):
             self.live_evidence.stale_instances.add(eid)
+        packet = self._hslog_parser._parsing_state.entity_packet if inline else None
         if tag in (T.ZONE, T.CONTROLLER) and tags.get(tag) and tags[tag] != value:
             self._pending_draws.discard(eid)
-            tags.pop(T.ZONE_POSITION, None)
+            # A native entity packet can report the new position first.
+            if not packet or disputed or T.ZONE_POSITION not in initial_tags(packet):
+                tags.pop(T.ZONE_POSITION, None)
         if tag == T.ZONE and previous_zone != value and value in (Zone.HAND, Zone.DECK, Zone.SECRET):
             # This can precede perspective binding. Moving to PLAY alone does
             # not establish that the cached identity was publicly revealed.
@@ -1384,6 +1394,27 @@ class StreamingStateAdapter:
             if (self._zone_snapshot_ready and self.tracker_ready
                     and self._my_player_id is not None and tags.get(T.CONTROLLER) == self._my_player_id):
                 self._pending_draws.add(eid)
+        if tag == T.ZONE and previous_zone != value and value in (Zone.HAND, Zone.DECK):
+            self._pending_zone_packet = packet
+        if eid in self._unassigned_zones and tag in (T.CONTROLLER, T.ZONE) and tags.get(tag) != value:
+            # A new packet cannot retroactively associate a private name,
+            # position or age with the new controller. In the original
+            # packet ZONE and ZONE_POSITION can precede CONTROLLER.
+            same_packet = (tag == T.CONTROLLER and packet is not None and packet is self._pending_zone_packet
+                           and not tags.get(tag) and not disputed
+                           and sum(key == T.CONTROLLER for key, _ in packet.tags) == 1)
+            if same_packet:
+                if previous_zone == Zone.HAND and self._hand_arrivals.get(eid) in ("deck", "returned"):
+                    self._record_hand_time(eid, value)
+            else:
+                if not (isinstance(packet, packets.ShowEntity) and packet.card_id and not disputed):
+                    self._conceal_identity(eid)
+                if not packet or disputed or T.ZONE_POSITION not in initial_tags(packet):
+                    tags.pop(T.ZONE_POSITION, None)
+                self._hand_arrivals.pop(eid, None)
+                self._hand_times.pop(eid, None)
+                if previous_zone == Zone.HAND:
+                    self._entered_turn[eid] = self.state.turn
         if tag == T.CONTROLLER and tag in tags and tags[tag] != value and (
                 tags[tag] or eid in self.instances.cards or eid in self._unbound_slots):
             if (slot := self._unbound_slots.get(eid)) and not slot.transferred:
@@ -1454,6 +1485,14 @@ class StreamingStateAdapter:
             else:
                 self._hand_arrivals.pop(eid, None)
         if tag == T.TURN and eid == self._game_entity:
+            if self.counters.numbered_turn is None or value < self.counters.numbered_turn:
+                # No elapsed turns can be proved across an unnumbered
+                # interval or rollback, even for a hand seen before binding.
+                for card, info in self._entity_tags.items():
+                    if info.get(T.ZONE) == Zone.HAND:
+                        self._entered_turn[card] = max(1, value)
+                        if item := self.instances.cards.get(card):
+                            item.entered_turn = self._entered_turn[card]
             if self.counters.numbered_turn is not None and value < self.counters.numbered_turn:
                 self._hand_times.clear()
             self.matchup.turn(value, mulligan_bound=self._mulligan_bound)
@@ -1483,6 +1522,11 @@ class StreamingStateAdapter:
 
     def _project_entity(self, eid: int) -> None:
         tags = self._entity_tags.get(eid, {})
+        if (tags.get(T.ZONE) in (Zone.HAND, Zone.DECK)
+                and tags.get(T.CONTROLLER) not in self._player_entities.values()):
+            self._unassigned_zones[eid] = tags[T.ZONE]
+        else:
+            self._unassigned_zones.pop(eid, None)
         if tags.get(T.ZONE) == Zone.GRAVEYARD and tags.get(T.SUPPRESS_MILL_ANIMATION):
             # This must run before perspective binding too. A later bare
             # zone change cannot make a suppressed reveal public.
