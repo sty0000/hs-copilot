@@ -515,6 +515,7 @@ class StreamingStateAdapter:
         self._identified_changes: dict[int, int] = {}
         self._opponent_plays: dict[int, str] = {}
         self._hand_play: _HandPlay | None = None
+        self._unassigned_plays: list[tuple[int | None, int, str]] = []
         self._death_waves: list[_DeathWave] = []
         self.graveyard = GraveyardHistory()
         self._untyped_changes: set[int] = set()
@@ -661,7 +662,9 @@ class StreamingStateAdapter:
         if self._hslog_parser is None or self.parse_error:
             return False
         try:
-            return self._apply_power_line(line, record["body"], record["method"])
+            # hslog strips outer whitespace before matching opcodes. Our
+            # explicit block boundaries must use the same spelling.
+            return self._apply_power_line(line.rstrip(), record["body"].rstrip(), record["method"])
         except PARSE_ERRORS:
             # A damaged game cannot provide reliable recommendations. Never log the raw line.
             self.parse_error = True
@@ -995,8 +998,9 @@ class StreamingStateAdapter:
         if isinstance(hidden_ref, int) and destination in (Zone.HAND, Zone.DECK):
             if row := self._board_departure(hidden_ref):
                 self.counters.returns.append((*row, Zone(destination).name))
+        explicit_end = (ps.current_block is not previous_block and method == "DebugPrintPower"
+                        and body in {"BLOCK_END", "ACTION_END"})
         if ps.current_block is not previous_block:
-            explicit_end = method == "DebugPrintPower" and body in {"BLOCK_END", "ACTION_END"}
             self._death_boundary(previous_block, ps.current_block, explicit_end)
             closed = (method == "DebugPrintPower" and body == "SUB_SPELL_END"
                       if isinstance(previous_block, packets.SubSpell) else explicit_end)
@@ -1033,6 +1037,8 @@ class StreamingStateAdapter:
                     self._invalid_show = entity
                     self._conceal_identity(eid)
                     self.graveyard.suppress(eid)
+                    if self._hand_play and self._hand_play.block.entity == eid:
+                        self._hand_play = None
                 if tag == T.ZONE and value == Zone.GRAVEYARD:
                     self.graveyard.observe(self, previous_block, eid,
                                            entity.card_id if entity is not self._invalid_show else None)
@@ -1154,7 +1160,7 @@ class StreamingStateAdapter:
                        and self._entity_tags.get(eid, {}).get(T.MULLIGAN_STATE) == Mulligan.DONE
                        for eid, pid in self._player_entities.items()):
                     self.waiting_first_options = False
-        elif isinstance(previous_block, packets.Block) and body in {"BLOCK_END", "ACTION_END"}:
+        elif explicit_end and isinstance(previous_block, packets.Block):
             self._finish_block(previous_block)
         elif (ps.current_block is not previous_block and isinstance(ps.current_block, packets.Block)
               and ps.current_block.parent is previous_block and ps.current_block.type == BlockType.PLAY):
@@ -1164,7 +1170,7 @@ class StreamingStateAdapter:
                 tags = self._entity_tags.get(packet.entity, {}) if isinstance(packet.entity, int) else {}
                 self._hand_play = None
                 if (tags.get(T.ZONE) == Zone.HAND and tags.get(T.CONTROLLER) in self._player_entities.values()
-                        and self._my_player_id is not None and tags.get(T.CARDTYPE) != CardType.HERO_POWER):
+                        and not self.state.game_over and tags.get(T.CARDTYPE) != CardType.HERO_POWER):
                     self._hand_play = _HandPlay(packet, tags[T.CONTROLLER], self.counters.numbered_turn)
             # Only a confirmed local play from hand can test an existing slot.
             self._probe = None
@@ -1238,6 +1244,11 @@ class StreamingStateAdapter:
         self._my_player_id = controller
         for eid in self._entity_tags:
             self._project_entity(eid)
+        # A public play is not proof that the card started in either deck.
+        # Do not replay draw mutations, secret probes or archetype evidence.
+        for turn, owner, card_id in self._unassigned_plays:
+            self._record_play(card_id, owner == controller, original=False, turn=turn)
+        self._unassigned_plays.clear()
 
     def _original_identity(self, eid: int) -> tuple[int, str] | None:
         if item := self.instances.cards.get(eid):
@@ -1264,6 +1275,11 @@ class StreamingStateAdapter:
         if tag == T.PLAYSTATE and eid in self._player_entities and value in (PlayState.WON, PlayState.LOST, PlayState.TIED):
             self._terminal_states.setdefault(eid, set()).add(value)
         previous_zone = tags.get(T.ZONE)
+        if (tag == T.ZONE and value == Zone.HAND and self._my_player_id is None
+                and self._hand_play and self._hand_play.block.entity == eid):
+            # Before binding, don't carry a hand-only reveal into a later
+            # bare move. A known player's live SHOW can include a hand snapshot.
+            self._hand_play.revealed = None
         if tag == T.ZONE and previous_zone == Zone.PLAY and value in (Zone.HAND, Zone.DECK):
             self.live_evidence.stale_instances.add(eid)
         if tag in (T.ZONE, T.CONTROLLER) and tags.get(tag) and tags[tag] != value:
@@ -1361,9 +1377,13 @@ class StreamingStateAdapter:
         self._project_entity(eid)
 
     def _project_entity(self, eid: int) -> None:
+        tags = self._entity_tags.get(eid, {})
+        if tags.get(T.ZONE) == Zone.GRAVEYARD and tags.get(T.SUPPRESS_MILL_ANIMATION):
+            # This must run before perspective binding too. A later bare
+            # zone change cannot make a suppressed reveal public.
+            self._conceal_identity(eid)
         if self._my_player_id is None:
             return
-        tags = self._entity_tags.get(eid, {})
         if eid in self._player_entities:
             own = self._player_entities[eid] == self._my_player_id
             # Only a usable local POWER after DONE can release the action gate.
@@ -1387,10 +1407,6 @@ class StreamingStateAdapter:
             return
         controller, zone, kind = tags.get(T.CONTROLLER), tags.get(T.ZONE), tags.get(T.CARDTYPE)
         own = controller == self._my_player_id
-        if zone == Zone.GRAVEYARD and tags.get(T.SUPPRESS_MILL_ANIMATION):
-            # SHOW_ENTITY may carry a name that the local player never saw.
-            # A later bare zone change must not make that name public.
-            self._conceal_identity(eid)
         card_id = self._entity_cards.get(eid)
         if own and card_id and zone in (Zone.PLAY, Zone.GRAVEYARD):
             # A friendly play is already visible without SHOW_ENTITY. It stays
@@ -1532,10 +1548,10 @@ class StreamingStateAdapter:
                 self._concealed_ids.discard(eid)
 
     def _finish_block(self, block: packets.Block) -> None:
-        if not isinstance(block.entity, int) or self._my_player_id is None:
+        if not isinstance(block.entity, int):
             return
         eid = block.entity
-        if block.type == BlockType.ATTACK:
+        if block.type == BlockType.ATTACK and self._my_player_id is not None:
             self.completed_steps.append(f"attack:{eid}")
         elif self._hand_play and self._hand_play.block is block:
             play, self._hand_play = self._hand_play, None
@@ -1546,6 +1562,12 @@ class StreamingStateAdapter:
             if (not play.confirmed or tags.get(T.CARDTYPE) == CardType.HERO_POWER
                     or (not own and tags.get(T.ZONE) == Zone.SECRET)):
                 self._probe = None
+                return
+            if self._my_player_id is None:
+                # _observe_play requires a same-block SHOW plus a public
+                # destination for both sides until we know the local player.
+                if not tags.get(T.SUPPRESS_MILL_ANIMATION):
+                    self._unassigned_plays.append((play.turn, play.controller, play.confirmed))
                 return
             if own and self._probe and self._probe[0] is block:
                 self._check_secret(block, tags)
