@@ -523,6 +523,8 @@ class StreamingStateAdapter:
         # in trailing tags of a SHOW/FULL_ENTITY that already names the result.
         self._pending_transforms: dict[int, tuple[int, str] | None] = {}
         self._before_packet: tuple[int, str] | None = None
+        self._scope_reveals: dict[int, tuple[int, str] | None] = {}
+        self._before_loss: dict[int, tuple[int, str] | None] = {}
         self._identified_changes: dict[int, int] = {}
         self._opponent_plays: dict[int, str] = {}
         self._hand_play: _HandPlay | None = None
@@ -611,7 +613,7 @@ class StreamingStateAdapter:
             self._compact_snapshot_ready, self.counters.numbered_turn,
             self._zone_snapshot_ready, self._has_starting_size, self.waiting_first_options, self._opening_pass_confirmed,
             self.counters.enemy_fatigue, len(self.counters.plays), len(self.counters.deaths),
-            len(self.counters.returns), len(self.graveyard.rows),
+            len(self.counters.returns), len(self.graveyard.rows), self.graveyard.redactions,
             tuple(self.completed_steps[-20:]), self.opponent_evidence(),
             tuple((slot, tuple(sorted(excluded))) for slot, excluded in self.counters.secrets.items()),
             tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn,
@@ -1036,10 +1038,11 @@ class StreamingStateAdapter:
         explicit_end = (ps.current_block is not previous_block and method == "DebugPrintPower"
                         and body in {"BLOCK_END", "ACTION_END"})
         if ps.current_block is not previous_block:
+            self._scope_reveals.clear()
             self._death_boundary(previous_block, ps.current_block, explicit_end)
             closed = (method == "DebugPrintPower" and body == "SUB_SPELL_END"
                       if isinstance(previous_block, packets.SubSpell) else explicit_end)
-            self.graveyard.boundary(previous_block, closed)
+            self.graveyard.boundary(previous_block, closed, self._my_player_id)
         if method == "DebugPrintPower" and body.startswith("Info["):
             self.graveyard.info(previous_block, ps.metadata_node, body)
         self.live_evidence.observe(method, body, packet, isinstance(previous_block, packets.Block))
@@ -1073,12 +1076,8 @@ class StreamingStateAdapter:
                     self._conceal_identity(eid)
                     # The SHOW header may already have supplied a first name.
                     # Restore the evidence from before this invalid packet.
-                    prior = self._before_packet
-                    if slot := self._unbound_slots.get(eid):
-                        slot.original_id = prior[1] if prior and prior[0] == slot.controller else None
-                    if item := self.instances.cards.get(eid):
-                        item.original_id = prior[1] if prior and prior[0] == self._my_player_id else None
-                    self.graveyard.suppress(eid)
+                    self._restore_original(eid, self._before_packet)
+                    self.graveyard.suppress(eid, disputed=True)
                     if self._hand_play and self._hand_play.block.entity == eid:
                         self._hand_play = None
                 if tag == T.ZONE and value == Zone.GRAVEYARD:
@@ -1098,6 +1097,11 @@ class StreamingStateAdapter:
         elif isinstance(packet, (packets.FullEntity, packets.ShowEntity, packets.ChangeEntity)):
             eid = coerce_to_entity_id(packet.entity)
             self._before_packet = self._original_identity(eid)
+            if (isinstance(packet, packets.ShowEntity)
+                    and self._entity_tags.get(eid, {}).get(T.ZONE) in (Zone.HAND, Zone.DECK)):
+                # The header may be the first name for this copy. A trailing
+                # mill-suppression tag can still withdraw it after BLOCK_END.
+                self._scope_reveals.setdefault(eid, self._before_packet)
             # A CHANGE may arrive either side of its count tag. A later SHOW
             # supplies the missing result without counting a second change.
             identified = self._identified_changes.get(eid, 0)
@@ -1284,18 +1288,31 @@ class StreamingStateAdapter:
                 self.parse_error = True
             return
         self._my_player_id = controller
-        # Seed only the provenance of transferred instances. Never replay an
-        # old hand, a draw or an opponent's hidden name into the current state.
+        departures = self.graveyard.bind(controller)
+        # The final zone dump omits losses. Only restore a friendly copy
+        # with a confirmed departure and a known original. Never replay a
+        # draw or borrow an opponent's card name.
         for eid, slot in self._unbound_slots.items():
-            if not slot.transferred:
-                continue
             own = slot.controller == controller
             original = slot.original_id if own else None
+            if not slot.transferred:
+                if not original or eid not in departures or self._entity_tags[eid].get(T.ZONE) != Zone.GRAVEYARD:
+                    continue
+                if eid in self._pending_transforms:
+                    if self._pending_transforms[eid] != (controller, original):
+                        continue
+                elif departures[eid] is None:
+                    # Suppression already withdrew the SHOW header. Only
+                    # an independently known original can remain here.
+                    if not self._entity_tags[eid].get(T.SUPPRESS_MILL_ANIMATION):
+                        continue
+                elif departures[eid] != original or self._entity_cards.get(eid) != original:
+                    continue
             generated = slot.zone == Zone.PLAY or original == "GAME_005"
             item = self.instances.move(eid, None, "me" if own else "opponent",
                                        Zone(slot.zone).name, self._entered_turn.get(eid, self.state.turn),
                                        origin="generated" if generated else "deck")
-            item.transferred = True
+            item.transferred = slot.transferred
             item.original_id = original
             if eid in self._pending_transforms:
                 # A later change under the new controller has no authority
@@ -1309,6 +1326,12 @@ class StreamingStateAdapter:
         for turn, owner, card_id in self._unassigned_plays:
             self._record_play(card_id, owner == controller, original=False, turn=turn)
         self._unassigned_plays.clear()
+
+    def _restore_original(self, eid: int, prior: tuple[int, str] | None) -> None:
+        if slot := self._unbound_slots.get(eid):
+            slot.original_id = prior[1] if prior and prior[0] == slot.controller else None
+        if item := self.instances.cards.get(eid):
+            item.original_id = prior[1] if prior and prior[0] == self._my_player_id else None
 
     def _original_identity(self, eid: int) -> tuple[int, str] | None:
         if item := self.instances.cards.get(eid):
@@ -1445,6 +1468,15 @@ class StreamingStateAdapter:
                 and tags.get(T.CONTROLLER) in self._player_entities.values()):
             self._opening_deck_owners.add(tags[T.CONTROLLER])
         if tag == T.ZONE and previous_zone != value:
+            # Only a SHOW associated with this departure may be withdrawn.
+            # Earlier turns and other effects provide independent evidence.
+            if value == Zone.GRAVEYARD and eid in self._scope_reveals:
+                self._before_loss[eid] = self._scope_reveals.pop(eid)
+            else:
+                self._scope_reveals.pop(eid, None)
+            if previous_zone == Zone.GRAVEYARD:
+                self._before_loss.pop(eid, None)
+                self.graveyard.leave(eid)
             self._entered_turn[eid] = self.state.turn
             self._hand_times.pop(eid, None)
             if value == Zone.HAND and not disputed:
@@ -1460,6 +1492,7 @@ class StreamingStateAdapter:
             # TURN and the two CURRENT_PLAYER updates may cross poll boundaries.
             # A completed switch can precede TURN. Otherwise wait for fresh proof.
             if value != self.state.turn:
+                self._scope_reveals.clear()
                 if not self._flag_ahead or value != self.state.turn + 1:
                     self._turn_entity = None
                     self.state.current_player = self._turn_evidence = "unknown"
@@ -1487,6 +1520,8 @@ class StreamingStateAdapter:
             # This must run before perspective binding too. A later bare
             # zone change cannot make a suppressed reveal public.
             self._conceal_identity(eid)
+            if eid in self._before_loss:
+                self._restore_original(eid, self._before_loss.pop(eid))
         if self._my_player_id is None:
             zone = tags.get(T.ZONE)
             if (tags.get(T.CONTROLLER) in self._player_entities.values()
