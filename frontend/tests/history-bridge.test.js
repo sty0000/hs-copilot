@@ -9,7 +9,7 @@ function bridge() {
   const event = { sender, senderFrame: sender.mainFrame }
   const fetch = vi.fn(async () => ({ ok: true, json: async () => ({ enabled: true }) }))
   const electron = {
-    app: { whenReady: () => ({ then() {} }), on() {}, getAppPath: () => '' },
+    app: { whenReady: () => new Promise(() => {}), on() {}, getAppPath: () => '' },
     ipcMain: { handle: (name, handler) => handlers.set(name, handler), on() {} },
     ipcRenderer: { invoke: async (name, ...args) => handlers.get(name)(event, ...args) },
     contextBridge: { exposeInMainWorld: (_, api) => { electron.api = api } },

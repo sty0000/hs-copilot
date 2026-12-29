@@ -1,3 +1,5 @@
+param([switch]$TrackerOnly)
+
 $ErrorActionPreference = 'Stop'
 $RootDir = $PSScriptRoot
 $FrontendDir = Join-Path $RootDir 'frontend'
@@ -34,7 +36,9 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'Check the application data and log directory overrides.' }
   & $NpmCmd run build
   if ($LASTEXITCODE -ne 0) { throw "Frontend build failed (exit $LASTEXITCODE)." }
-  Start-Process -FilePath $ElectronExe -ArgumentList 'electron/main.cjs' -WorkingDirectory $FrontendDir -WindowStyle Hidden
+  $ElectronArguments = @('electron/main.cjs')
+  if ($TrackerOnly) { $ElectronArguments += '--tracker-only' }
+  Start-Process -FilePath $ElectronExe -ArgumentList $ElectronArguments -WorkingDirectory $FrontendDir -WindowStyle Hidden
 } finally {
   $env:HS_DEV = $Dev
   Pop-Location

@@ -10,5 +10,6 @@ def isolated_runtime(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("HS_LOGS_DIR", str(root / "Logs"))
         patch.delenv("HS_COPILOT_DATA_DIR", raising=False)
+        patch.delenv("HS_COPILOT_TRACKER_SESSION", raising=False)
         patch.setattr(main, "DATABASE_PATH", root / "test.db")
         yield

@@ -681,7 +681,7 @@ export function Dashboard() {
   const probabilities = pack?.golden_pack_policy === 'all_golden' ? pack?.probabilities?.golden : pack?.probabilities?.normal
   return <main className="dashboard">
     <StartupDiagnostics api={API} controls={<>
-    <label className="tracker-switch" title="仅本次服务有效，重启后需重新开启">
+    <label className="tracker-switch" title="切换仅对本次服务有效。使用 --tracker-only 启动可直接进入纯记牌模式">
       <input type="checkbox" checked={trackerMode.pure} disabled={!trackerMode.known || trackerMode.busy}
         onChange={e => void trackerMode.setEnabled(e.target.checked)} />
       纯记牌模式

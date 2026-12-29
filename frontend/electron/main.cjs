@@ -1,9 +1,11 @@
-const { app, BrowserWindow, globalShortcut, ipcMain, screen } = require('electron')
+const { app, BrowserWindow, dialog, globalShortcut, ipcMain, screen } = require('electron')
 const { spawn } = require('child_process')
+const { createServer } = require('node:net')
 const fs = require('fs')
 const path = require('path')
 const {
   getPythonExecutable, getRuntimeDirectories, rendererUrl, ignoreOverlayMouse, canSendAnalysis,
+  launchEnvironment, waitForTracker,
 } = require('./runtime-paths.cjs')
 const {
   readPreferences, writePreferences, updatePreferences, overlayPlacement, watchOverlayMoves,
@@ -49,14 +51,29 @@ function rotateLog(logPath, maxBytes = 5 * 1024 * 1024) {
 }
 
 function log(message) {
-  const directory = logDirectory()
-  fs.mkdirSync(directory, { recursive: true })
-  const logPath = path.join(directory, 'electron.log')
-  rotateLog(logPath)
-  fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${message}\n`)
+  try {
+    const directory = logDirectory()
+    fs.mkdirSync(directory, { recursive: true })
+    const logPath = path.join(directory, 'electron.log')
+    rotateLog(logPath)
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${message}\n`)
+  } catch {
+    // Diagnostics must not interrupt child shutdown or the startup error path.
+    console.warn('无法写入应用日志')
+  }
 }
 
-function startBackend() {
+function trackerPortAvailable() {
+  // Avoid starting a second writer against the same profile. This preflight
+  // alone cannot prove ownership, so also verify the new service after spawn.
+  return new Promise(resolve => {
+    const probe = createServer(socket => socket.destroy())
+    probe.once('error', () => resolve(false))
+    probe.listen(8765, '127.0.0.1', () => probe.close(() => resolve(true)))
+  })
+}
+
+function startBackend(env) {
   if (backendProcess && backendProcess.exitCode === null) return
 
   const root = resourceRoot()
@@ -76,26 +93,34 @@ function startBackend() {
 
   const backendLogPath = path.join(backendLogDirectory, 'backend.log')
   rotateLog(backendLogPath)
-  const logFd = fs.openSync(backendLogPath, 'a')
   const dataDirectory = runtimeDirectories().data
   fs.mkdirSync(dataDirectory, { recursive: true })
   // Keep local search terms out of the desktop access log. Preserve error logs.
-  backendProcess = spawn(python, ['-B', '-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8765', '--no-access-log'], {
-    cwd: backendDirectory,
-    env: { ...process.env, HS_COPILOT_ROOT: root, HS_COPILOT_DATA_DIR: dataDirectory, PYTHONPATH: backendDirectory },
-    windowsHide: true,
-    stdio: ['ignore', logFd, logFd],
-  })
+  const args = ['-B', '-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8765', '--no-access-log']
+  if (env.HS_COPILOT_TRACKER_SESSION) args.push('--workers', '1')
+  const logFd = fs.openSync(backendLogPath, 'a')
+  try {
+    backendProcess = spawn(python, args, {
+      cwd: backendDirectory,
+      env: { ...env, HS_COPILOT_ROOT: root, HS_COPILOT_DATA_DIR: dataDirectory, PYTHONPATH: backendDirectory },
+      windowsHide: true,
+      stdio: ['ignore', logFd, logFd],
+    })
+  } finally {
+    fs.closeSync(logFd)
+  }
   backendProcess.on('error', error => log(`后端启动失败：${error.message}`))
   backendProcess.on('exit', (code, signal) => {
     log(`后端已退出：code=${code ?? 'null'}, signal=${signal ?? 'null'}`)
     backendProcess = undefined
+    // A tracker launch must not reconnect the windows to another service.
+    if (env.HS_COPILOT_TRACKER_SESSION && dashboard && !dashboard.isDestroyed()) app.quit()
   })
   log(`已启动后端 PID ${backendProcess.pid}`)
 }
 
 function stopBackend() {
-  if (!backendProcess || backendProcess.exitCode !== null) return
+  if (!backendProcess?.pid || backendProcess.exitCode !== null || backendProcess.killed) return
   log(`正在停止后端 PID ${backendProcess.pid}`)
   backendProcess.kill()
 }
@@ -255,8 +280,15 @@ function createWindows() {
   })
 }
 
-app.whenReady().then(() => {
-  startBackend()
+app.whenReady().then(async () => {
+  const env = launchEnvironment(process.env, process.argv)
+  const session = env.HS_COPILOT_TRACKER_SESSION
+  if (session && !await trackerPortAvailable()) throw new Error('Port unavailable')
+  startBackend(env)
+  if (session) {
+    const running = () => !!backendProcess?.pid && backendProcess.exitCode === null
+    if (!await waitForTracker(session, running)) throw new Error('Tracker startup not confirmed')
+  }
   const directory = runtimeDirectories().preferences
   try { fs.mkdirSync(directory, { recursive: true }) } catch { preferencesSaved = false }
   preferences = readPreferences(directory)
@@ -269,6 +301,18 @@ app.whenReady().then(() => {
     if (!overlay || overlay.isDestroyed() || !overlay.isVisible() || overlay.isMinimized()) return
     applyPreferences({ ...preferences, locked: !preferences.locked })
   })
+}).catch(() => {
+  const tracker = process.argv.includes('--tracker-only')
+  const message = tracker
+    ? '无法确认本次纯记牌服务。请退出其他 HS Copilot 实例，检查本机端口 8765 和启动日志后重试。'
+    : '应用启动失败。请检查数据目录、日志目录及启动日志后重试。'
+  try {
+    stopBackend()
+    log(message)
+    dialog.showErrorBox(tracker ? '纯记牌启动失败' : 'HS Copilot', message)
+  } finally {
+    app.quit()
+  }
 })
 
 function fromDashboard(event) {
