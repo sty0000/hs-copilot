@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import BinaryIO, Literal
 
@@ -31,6 +32,12 @@ class Play(Label):
     turn: PositiveInt
 
 
+class Slot(Label):
+    turns: NonNegativeInt
+    arrival: PositiveInt | Literal["opening"] | None
+    source: Literal["deck", "returned", "generated", "unknown"]
+
+
 class Checkpoint(Label):
     line: PositiveInt
     phase: Literal["waiting", "perspective", "live", "finished"] | None = None
@@ -39,6 +46,8 @@ class Checkpoint(Label):
     own_hand: NonNegativeInt | None = None
     own_deck: NonNegativeInt | None = None
     opponent_hand: NonNegativeInt | None = None
+    hand_order_known: bool | None = None
+    hand_slots: list[Slot] | None = None
     opponent_deck: NonNegativeInt | None = None
     own_played_count: NonNegativeInt | None = None
     opponent_played_count: NonNegativeInt | None = None
@@ -65,6 +74,22 @@ def labels(text: str) -> Expectations:
         fields = point.model_fields_set - {"line"}
         if not last < point.line <= expected.lines or not fields or any(getattr(point, k) is None for k in fields):
             raise ValueError("invalid checkpoint")
+        slots = point.hand_slots
+        if point.has_snapshot is False and (slots is not None or point.hand_order_known is not None):
+            raise ValueError("hand without snapshot")
+        if point.hand_order_known and point.opponent_hand == 0:
+            raise ValueError("empty hands have no positions")
+        if slots is not None:
+            if (point.opponent_hand not in (None, len(slots))
+                    or point.hand_order_known not in (None, bool(slots))):
+                raise ValueError("inconsistent hand")
+            # Even without a labelled turn, all known arrivals refer to one instant.
+            times = {(1 if slot.arrival == "opening" else slot.arrival) + slot.turns
+                     for slot in slots if slot.arrival is not None}
+            if point.turn is not None:
+                times.add(point.turn)
+            if len(times) > 1 or any(slot.turns >= turn for turn in times for slot in slots):
+                raise ValueError("inconsistent hand timing")
         last = point.line
     return expected
 
@@ -130,8 +155,19 @@ class Replay:
         phase = "finished" if snapshot["game_over"] else status.get("wait_reason", status["status"])
         t = snapshot["live_tracker"]
         visible = t["has_snapshot"]
+        size = t["zone_counts"]["opponent_hand"] if visible else None
+        ordered = t["hand_order_known"] if size is not None else None
+        slots = None
+        if size is not None:
+            if (ordered or size == 0) and len(t["held_cards"]) == size:
+                slots = [{"turns": row["turns"], "source": row["source"], "arrival": row.get("arrival")}
+                         for row in t["held_cards"]]
+            else:
+                # No verified positions. Compare multiplicities across polls only.
+                slots = Counter((row["turns"], row["source"], row.get("arrival")) for row in t["held_cards"])
         return {
             "phase": phase, "has_snapshot": visible, "turn": t["turn_number"], **t["zone_counts"],
+            "hand_order_known": ordered, "hand_slots": slots,
             "own_played_count": t["own_played_count"] if visible else None,
             "opponent_played_count": t["opponent_played_count"] if visible else None,
             "plays": [{"side": row["side"], "turn": row["turn"]} for row in t["play_history"]]
@@ -139,15 +175,24 @@ class Replay:
         }
 
 
-def _missing(expected, actual):
+def _compatible_row(field, want, got):
+    if field == "hand_slots":
+        return (got["turns"] == want["turns"] and got["arrival"] in (None, want["arrival"])
+                and got["source"] in ("unknown", want["source"]))
+    return got["side"] == want["side"] and got["turn"] in (None, want["turn"])
+
+
+def _missing(field, expected, actual):
     if actual is None or actual == "unknown":
         return True
+    if field == "hand_order_known":
+        return expected
     if not isinstance(expected, list) or len(actual) > len(expected):
         return False
     # A subsequence is incomplete. Reversed plays and incorrect winners are wrong.
     remaining = iter(expected)
     for got in actual:
-        if not any(got == want or (got["turn"] is None and got["side"] == want["side"]) for want in remaining):
+        if not any(_compatible_row(field, want, got) for want in remaining):
             return False
     return True
 
@@ -166,14 +211,20 @@ async def verify(stream: BinaryIO, expected: Expectations) -> dict:
         if actual == want:
             counts["matched"] += 1
         else:
-            issue(line, field, "missing" if _missing(want, actual) else "wrong", **detail)
+            issue(line, field, "missing" if _missing(field, want, actual) else "wrong", **detail)
 
     def compare(line, want, first, second):
         for field, value in first.items():
             if value != second[field]:
                 issue(line, field, "batch_difference")
         for field, value in want.items():
-            score(line, field, value, first[field])
+            if field == "hand_slots" and (first["opponent_hand"] or 0) > len(value):
+                # Extra cards contradict the list even if their order is unknown.
+                issue(line, field, "wrong")
+            elif field == "hand_slots" and isinstance(first[field], Counter):
+                issue(line, field, "missing")
+            else:
+                score(line, field, value, first[field])
 
     points = iter(expected.checkpoints)
     point = next(points)

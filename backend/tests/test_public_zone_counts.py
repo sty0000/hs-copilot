@@ -140,11 +140,13 @@ def test_held_slots_reorder_after_moves_and_retain_their_draw_evidence(late):
     old = adapter.state_revision
     read(adapter, [position(11, 1)])
     assert adapter.state_revision > old and tracker(adapter)["hand_order_known"]
-    assert tracker(adapter)["held_cards"] == [{"turns": 0, "source": "deck"}, {"turns": 1, "source": "deck"}]
+    assert tracker(adapter)["held_cards"] == [
+        {"turns": 0, "source": "deck", "arrival": 2}, {"turns": 1, "source": "deck"},
+    ]
     read(adapter, [move(11, "PLAY"), move(11, "HAND")])
     assert not tracker(adapter)["hand_order_known"]
     read(adapter, [position(11, 1)])
-    assert tracker(adapter)["held_cards"][0] == {"turns": 0, "source": "returned"}
+    assert tracker(adapter)["held_cards"][0] == {"turns": 0, "source": "returned", "arrival": 2}
 
 
 def position(eid, slot):

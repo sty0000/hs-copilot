@@ -527,6 +527,9 @@ class StreamingStateAdapter:
         self._has_starting_size = False
         self._entered_turn: dict[int, int] = {}
         self._hand_arrivals: dict[int, str] = {}
+        # Unlike the age baseline, these require a witnessed entry or a
+        # completed opening hand. A reconnect snapshot supplies neither.
+        self._hand_times: dict[int, int | str] = {}
         self._opening_deck_owners: set[int] = set()
         self._entity_cards: dict[int, str] = {}
         self._entity_tags: dict[int, dict] = {}
@@ -600,6 +603,7 @@ class StreamingStateAdapter:
             tuple(self.completed_steps[-20:]), self.opponent_evidence(),
             tuple((slot, tuple(sorted(excluded))) for slot, excluded in self.counters.secrets.items()),
             tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn,
+                   self.hand_arrival(c.entity_id) if c.zone == "HAND" else None,
                    self._entity_tags.get(c.entity_id, {}).get(T.ZONE_POSITION) if c.zone == "HAND" else None)
                   for c in self.instances.cards.values() if c.zone in {"HAND", "DECK", "PLAY"}),
         )
@@ -741,6 +745,12 @@ class StreamingStateAdapter:
             "own_deck": self.public_deck_size if ready and (self._own_snapshot or self._has_starting_size) else None,
             "opponent_deck": self.public_opponent_deck_size if ready and self._opponent_snapshot else None,
         }
+
+    def hand_arrival(self, eid: int) -> int | str | None:
+        arrival = self._hand_times.get(eid)
+        if arrival == "opening" and not self._mulligan_bound:
+            return None
+        return arrival
 
     def opponent_hand_slots(self) -> tuple[list[CardInstance], bool]:
         cards = [c for c in self.instances.cards.values()
@@ -1059,7 +1069,7 @@ class StreamingStateAdapter:
                 # A recruit can be revealed inside another card's POWER.
                 # Only its own SHOW_ENTITY tags may authorize this transition.
                 self._concealed_ids.discard(eid)
-            self._update_tag(eid, tag, value, inline=True)
+            self._update_tag(eid, tag, value, inline=True, disputed=entity is self._invalid_show)
         elif isinstance(packet, (packets.FullEntity, packets.ShowEntity, packets.ChangeEntity)):
             eid = coerce_to_entity_id(packet.entity)
             self._before_packet = self._original_identity(eid)
@@ -1271,7 +1281,33 @@ class StreamingStateAdapter:
             return controller, cid
         return None
 
-    def _update_tag(self, eid: int, tag: T, value: int, *, inline: bool = False) -> None:
+    def _finish_opening_hand(self, player: int) -> None:
+        # DONE can precede the local acknowledgement. Freeze the final
+        # anonymous hand now, including replacements, never the offer list.
+        # INPUT often has a placeholder name. A resolved replacement phase
+        # followed by DONE also witnesses the end of this player's mulligan.
+        phase = self._entity_tags[player].get(T.MULLIGAN_STATE)
+        if not self.matchup.opening_turn or phase not in (Mulligan.INPUT, Mulligan.DEALING, Mulligan.WAITING):
+            return
+        owner = self._player_entities[player]
+        for eid, tags in self._entity_tags.items():
+            if (tags.get(T.CONTROLLER) == owner and tags.get(T.ZONE) == Zone.HAND
+                    and eid not in self._non_original and self._hand_arrivals.get(eid) in ("unknown", "deck")):
+                self._hand_times[eid] = "opening"
+
+    def _record_hand_time(self, eid: int, controller: int | None) -> None:
+        turn = self.counters.numbered_turn
+        if turn is None or controller not in self._player_entities.values():
+            return
+        phases = [self._entity_tags.get(player, {}).get(T.MULLIGAN_STATE) for player in self._player_entities]
+        if any(phase and phase != Mulligan.DONE for phase in phases):
+            return
+        # Opening draws, swaps and the first regular draw may all use TURN=1.
+        if turn == 1 and (not self.matchup.opening_turn or phases != [Mulligan.DONE, Mulligan.DONE]):
+            return
+        self._hand_times[eid] = turn
+
+    def _update_tag(self, eid: int, tag: T, value: int, *, inline: bool = False, disputed: bool = False) -> None:
         tags = self._entity_tags.setdefault(eid, {})
         if tag == T.FIRST_PLAYER and eid in self._player_entities:
             self.matchup.first_player(eid, value)
@@ -1305,6 +1341,7 @@ class StreamingStateAdapter:
                 self._pending_draws.add(eid)
         if tag == T.CONTROLLER and tags.get(tag) and tags[tag] != value:
             self._hand_arrivals.pop(eid, None)
+            self._hand_times.pop(eid, None)
             if previous_zone == Zone.HAND:
                 self._entered_turn[eid] = self.state.turn
             self._non_original.add(eid)
@@ -1331,16 +1368,21 @@ class StreamingStateAdapter:
                 self._pending_transforms.setdefault(eid, previous)
             if tag in (T.CREATOR, T.COPIED_FROM_ENTITY_ID):
                 self._opponent_plays.pop(eid, None)
+                if self._hand_times.get(eid) == "opening":
+                    self._hand_times.pop(eid)
         if tag == T.CURRENT_PLAYER and eid in self._player_entities and value == 1:
             if self._turn_entity is not None and eid != self._turn_entity:
                 self._flag_ahead = True
             self._turn_entity = eid
-        if (tag == T.MULLIGAN_STATE and eid in self._player_entities
+        if tag == T.MULLIGAN_STATE and eid in self._player_entities and value == Mulligan.DONE:
+            self._finish_opening_hand(eid)
+        elif (tag == T.MULLIGAN_STATE and eid in self._player_entities
                 and tags.get(tag) == Mulligan.DONE and value != Mulligan.DONE):
             # A delayed acknowledgement for an earlier round must not bind
             # a player, even if the new round reuses its choice ID.
             self._mulligan_offers = dict.fromkeys(self._mulligan_offers)
             self.matchup.reenter_mulligan()
+            self._hand_times.clear()
             self._mulligan_bound = self._opening_pass_confirmed = False
             self._pending_draws.clear()
             self._recent_draws.clear()
@@ -1353,11 +1395,16 @@ class StreamingStateAdapter:
             self._opening_deck_owners.add(tags[T.CONTROLLER])
         if tag == T.ZONE and previous_zone != value:
             self._entered_turn[eid] = self.state.turn
-            if value == Zone.HAND:
+            self._hand_times.pop(eid, None)
+            if value == Zone.HAND and not disputed:
                 self._hand_arrivals[eid] = {Zone.DECK: "deck", Zone.PLAY: "returned"}.get(previous_zone, "unknown")
+                if previous_zone in (Zone.DECK, Zone.PLAY):
+                    self._record_hand_time(eid, tags.get(T.CONTROLLER))
             else:
                 self._hand_arrivals.pop(eid, None)
         if tag == T.TURN and eid == self._game_entity:
+            if self.counters.numbered_turn is not None and value < self.counters.numbered_turn:
+                self._hand_times.clear()
             self.matchup.turn(value, mulligan_bound=self._mulligan_bound)
             # TURN and the two CURRENT_PLAYER updates may cross poll boundaries.
             # A completed switch can precede TURN. Otherwise wait for fresh proof.

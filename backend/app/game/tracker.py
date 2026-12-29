@@ -51,6 +51,13 @@ class TrackerCounters:
         visible = counts["own_hand"] is not None
         if visible and self.turn_started is not None and not state.game_over:
             elapsed = max(0, int(time.monotonic() - self.turn_started))
+        held_cards = []
+        for card in held:
+            slot = {"turns": max(0, state.turn - card.entered_turn), "source": card.source}
+            arrival = adapter.hand_arrival(card.entity_id)
+            if arrival is not None:
+                slot["arrival"] = arrival
+            held_cards.append(slot)
         return {
             "has_snapshot": visible,
             "turn_number": self.numbered_turn if visible else None,
@@ -73,10 +80,7 @@ class TrackerCounters:
             "board_attack": [sum(max(0, card.attack) for card in side)
                              for side in (state.board, state.opponent_board)],
             "fatigue": [state.fatigue, self.enemy_fatigue],
-            "held_cards": [
-                {"turns": max(0, state.turn - card.entered_turn), "source": card.source}
-                for card in held
-            ],
+            "held_cards": held_cards,
             "secret_slots": [
                 {"candidates": [key for key in TRIGGERS if key not in excluded],
                  "excluded": sorted(excluded)}

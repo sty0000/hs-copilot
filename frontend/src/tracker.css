@@ -69,13 +69,18 @@ main.overlay, .tracker-panel :is(.deck-grid, .deck-scroll, [data-history-list], 
 }
 .held-row b { color: var(--opponent); font-size: 11px; }
 .held-row li span { color: var(--ink); font-weight: 600; }
+.held-row .held-legend { float: right; }
+.held-row .held-arrival { color: var(--ink); font-weight: 650; }
 .overlay[data-glance] .held-row { padding: 4px 0; }
 .overlay[data-glance] .held-row ol { margin-top: 3px; gap: 3px; }
-.overlay[data-glance] .held-row li {
+.held-row [data-timed] li, .overlay[data-glance] .held-row li {
   display: flex; flex-wrap: wrap; align-items: baseline; justify-content: center; gap: 0 4px;
+}
+.overlay[data-glance] .held-row li {
   border-radius: 2px; padding: 3px 1px; font-size: 12px;
 }
-.overlay[data-glance] .held-row li span { order: -1; width: 100%; text-align: center; }
+.held-row [data-timed] li span { width: 100%; color: var(--secondary); text-align: center; font-weight: 500; }
+.overlay[data-glance] .held-row ol:not([data-timed]) li span { order: -1; width: 100%; text-align: center; }
 .overlay .state-row, .overlay .tracker-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 /* Keep the title's initial inset out of the scrollport. Otherwise card names
    scroll through the gap above the pinned counters. */

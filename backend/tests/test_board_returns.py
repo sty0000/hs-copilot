@@ -137,6 +137,5 @@ def test_returned_tokens_get_public_labels_but_hidden_slots_never_do(monkeypatch
         live = snapshot["live_tracker"]
         assert live["faces"] == {"PUBLIC": {"name": "Token", "cost": 0}}
         assert [r["card_id"] for r in live["return_history"]] == [None, "PUBLIC"]
-        assert len(live["held_cards"]) == 2
-        assert all(set(slot) == {"turns", "source"} for slot in live["held_cards"])
+        assert live["held_cards"] == [{"turns": 0, "source": "returned", "arrival": 3}] * 2
         assert not any(key in json.dumps(snapshot) for key in ("ENEMY_HIDDEN", "SECRET_DECK", "PRIVATE"))

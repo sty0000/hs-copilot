@@ -104,6 +104,43 @@ describe('public overlay', () => {
     expect(html(true, data)).toEqual(ordered)
   })
 
+  it('keeps witnessed hand entry, age and source together across both ordering modes', () => {
+    const data = { turn_number: 5, hand_order_known: true, zone_counts: { opponent_hand: 4 },
+      held_cards: [
+        { turns: 2, source: 'returned', arrival: 3, card_id: 'PRIVATE' },
+        { turns: 4, source: 'deck', arrival: 'opening' },
+        { turns: 0, source: 'generated' },
+        { turns: 4, source: 'deck', arrival: 1 },
+      ] }
+    const slots = page => [...page.match(/<div class="held-row".*?<\/ol>/)[0].matchAll(/<li>(.*?)<\/li>/g)]
+      .map(row => row[1].split(/<[^>]+>/).filter(Boolean))
+    const page = html(true, data)
+    expect(page).toContain('入手')
+    expect(slots(page)).toEqual([
+      ['#1', 'T3', '2 回合', '回手'], ['#2', '起手', '4 回合', '抽取'],
+      ['#3', '—', '0 回合', '生成'], ['#4', 'T1', '4 回合', '抽取'],
+    ])
+    const stale = html(false, { ...data, hand_order_known: false })
+    expect(slots(stale)).toEqual([
+      ['起手', '4 回合', '抽取'], ['T1', '4 回合', '抽取'],
+      ['T3', '2 回合', '回手'], ['—', '0 回合', '生成'],
+    ])
+    expect(stale).not.toMatch(/#\d|PRIVATE/)
+    expect(page).not.toContain('PRIVATE')
+  })
+
+  it('never derives the entry turn from age or renders invalid hand metadata', () => {
+    const entries = (arrival, turn_number, turns = 2) => html(true, { turn_number,
+      held_cards: [{ turns, source: 'deck', arrival }] })
+    for (const arrival of [undefined, 'PRIVATE', '3', 'opening', 0, -1, 1.5, 1, 6, NaN, Infinity]) {
+      expect(entries(arrival, 5)).not.toMatch(/held-arrival|PRIVATE/)
+    }
+    for (const turn of [undefined, null, 0, -1, 1.5]) {
+      expect(entries(3, turn)).not.toContain('held-arrival')
+      expect(entries('opening', turn, 0)).not.toContain('held-arrival')
+    }
+  })
+
   it('sorts zero cost first, unknown last and shows exact odds only on live logs', () => {
     const page = html(true)
     expect(page.indexOf('title="免费牌"')).toBeLessThan(page.indexOf('title="随从"'))

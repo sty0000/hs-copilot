@@ -13,6 +13,7 @@ type GraveyardMove = HistoryEntry & (
   { source: 'HAND'; cause: 'discard' | null } | { source: 'DECK'; cause: 'burned' | null }
 )
 const sources = { deck: '抽取', returned: '回手', generated: '生成', unknown: '来源未知' }
+type HeldCard = { turns: number; source: keyof typeof sources; arrival?: 'opening' | number }
 const triggers = { spell: '施法必触发', minion: '下怪必触发', attack: '攻击相关', other: '其他' }
 type Trigger = keyof typeof triggers
 export type PublicTracker = {
@@ -34,7 +35,7 @@ export type PublicTracker = {
   draw_odds?: Record<string, Record<string, number>>
   draw_epoch?: number | null
   recent_draws?: DrawEvent[]
-  held_cards?: { turns: number; source: keyof typeof sources }[]
+  held_cards?: HeldCard[]
   own_played_counts?: Record<string, number>
   opponent_played_counts?: Record<string, number>
   play_history?: PublicPlay[]
@@ -54,6 +55,14 @@ function odds(value: number | null) {
 }
 const pair = (values?: number[]) => values?.join(' / ') ?? '—'
 const clock = (sec: number) => [Math.floor(sec / 60), sec % 60].map(n => String(n).padStart(2, '0')).join(':')
+
+function arrivalLabel({ arrival, turns }: HeldCard, current?: number | null) {
+  if (current == null || !Number.isSafeInteger(current) || current < 1) return null
+  // An older snapshot may have an age but no evidence of when the card entered.
+  if (arrival === 'opening') return turns === current - 1 ? '起手' : null
+  return typeof arrival === 'number' && Number.isSafeInteger(arrival) && arrival > 0 &&
+    arrival <= current && turns === current - arrival ? `T${arrival}` : null
+}
 
 function recentDrawCount(deck: PublicTracker['remaining_deck'], draws: DrawEvent[]) {
   if (deck?.exact !== true || draws.length !== 1) return null
@@ -355,6 +364,8 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
     (referenceFailed ? '手选牌表读取失败，正在重试' : estimate ? '牌库已空' : '正在核对手选牌表')
   const ordered = tracker.hand_order_known === true && tracker.zone_counts?.opponent_hand === held_cards.length
   const slots = ordered ? held_cards : [...held_cards].sort((a, b) => b.turns - a.turns)
+  const arrivals = slots.map(slot => arrivalLabel(slot, tracker.turn_number))
+  const showEntry = arrivals.some(Boolean)
   const latest = plays.opponent[0]
   // Only the validated public timeline can supply a shortcut to an opponent card.
   const event = live && (drawText || latest) && <div className="draw-tools" role="status">
@@ -431,8 +442,14 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
     </details>}
     {slots.length > 0 && <div className="held-row">
       <small>对方手牌 · {ordered ? '按槽位' : '位置未知，按停留时长'}</small>
-      <ol>{slots.map((slot, index) => <li key={index}>
-        {ordered && <b>#{index + 1}</b>}<span>{slot.turns} 回合</span>
+      {showEntry && <small className="held-legend" title="起手指换牌结束时的手牌，T 为对局回合，— 表示入手时间未知">
+        入手 · 持有 · 来源
+      </small>}
+      <ol data-timed={showEntry || undefined}>{slots.map((slot, index) => <li key={index}>
+        {ordered && <b>#{index + 1}</b>}
+        {showEntry && <strong className="held-arrival" title={arrivals[index] === '起手' ? '换牌结束时在手中'
+          : arrivals[index] ? `${arrivals[index]} 入手` : '入手时间未知'}>{arrivals[index] ?? '—'}</strong>}
+        <span>{slot.turns} 回合</span>
         <small>{sources[slot.source] || sources.unknown}</small>
       </li>)}</ol>
     </div>}
