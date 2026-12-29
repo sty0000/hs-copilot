@@ -47,8 +47,8 @@ class TrackerCounters:
         if counts["opponent_hand"] is None:
             held, ordered = [], False
         elapsed = None
-        # zone_counts distinguishes a confirmed empty hand (0) from an incomplete snapshot.
-        visible = counts["own_hand"] is not None
+        # A temporary gap in one zone must not hide the rest of a live game.
+        visible = adapter.has_zone_snapshot
         if visible and self.turn_started is not None and not state.game_over:
             elapsed = max(0, int(time.monotonic() - self.turn_started))
         held_cards = []

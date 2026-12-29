@@ -160,6 +160,18 @@ describe('public overlay', () => {
     expect(html(true, data)).not.toMatch(/牌库已空|显示耗尽牌|%|等待可识别/)
   })
 
+  it('keeps the live count while a transfer prevents per-card tracking', () => {
+    const data = { zone_counts: { own_deck: 37 },
+      remaining_deck: { exact: false, unknown_transfer: true, draws: 3, cards: [] } }
+    expect(cells(totals(data))[1]).toBe('37')
+    const page = html(true, data)
+    expect(page).toContain('转手的牌尚未确认')
+    expect(page).toContain('核实后自动恢复')
+    expect(page).not.toMatch(/牌库已空|显示耗尽牌|%|等待可识别|变形前/)
+    expect(html(false, data)).toContain('等待日志恢复同步')
+    expect(html(true)).not.toContain('转手')
+  })
+
   it('shows anonymous slots, public plays, counter pairs and trigger families', () => {
     const page = html(true)
     for (const label of ['01:19', '场攻 2 / 5', '疲劳 0 / 1', '3 回合回手', '免费牌 ×2', '对方 · 随从', '已排除 施法必触发']) {

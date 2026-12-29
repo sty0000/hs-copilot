@@ -42,11 +42,13 @@ from app.logs import LogModeAdapter
 
 
 def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter, draws: int = 3) -> dict[str, Any]:
-    if adapter.manual_reference or adapter.instances.unknown_original:
+    transfer = adapter.instances.unknown_transfer
+    if adapter.manual_reference or adapter.instances.unknown_original or transfer:
         # A measured zone size is still useful when we cannot attribute copies.
         return {"deck_size": adapter.public_deck_size, "draws": draws, "exact": False,
                 "known_remaining": None, "cards": [], "depleted": [],
-                "unknown_original": adapter.instances.unknown_original}
+                "unknown_original": adapter.instances.unknown_original,
+                **({"unknown_transfer": True} if transfer else {})}
     deck = mode_adapter.state.decks
     counts, exact = adapter.instances.remaining(deck.card_ids)
     size = adapter.public_deck_size

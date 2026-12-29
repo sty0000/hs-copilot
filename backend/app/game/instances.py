@@ -18,6 +18,7 @@ class CardInstance:
     original_id: str | None = None
     source: str = "unknown"
     transformed: bool = False
+    transferred: bool = False
 
 
 class CardInstances:
@@ -52,12 +53,13 @@ class CardInstances:
     def move(self, eid: int, card_id: str | None, owner: str, zone: str, turn: int,
              *, origin: str = "deck", transformed: bool = False) -> CardInstance:
         item = self.cards.get(eid)
-        visible = owner == "me" or zone in {"PLAY", "GRAVEYARD"}
+        visible = owner == "me" or (owner == "opponent" and zone in {"PLAY", "GRAVEYARD"})
         known = card_id if visible and card_id and card_id.upper() not in {"?", "UNKNOWN", "UNKNOWN_CARD"} else None
         if item is None:
             item = self.cards[eid] = CardInstance(eid, known, owner, zone, origin, turn, bool(known), owner,
                                                   source=origin)
         elif (item.zone, item.controller) != (zone, owner):
+            item.transferred |= item.controller != owner
             item.source = {"PLAY": "returned", "DECK": "deck"}.get(item.zone, item.origin)
             item.entered_turn = turn
             item.zone, item.controller = zone, owner
@@ -81,6 +83,26 @@ class CardInstances:
         return any(c.transformed and not c.original_id and c.original_owner == "me" and c.origin == "deck"
                    for c in self.cards.values())
 
+    @property
+    def unknown_transfer(self) -> bool:
+        # Equal numbers exchanged can leave the total unchanged even when
+        # neither the outgoing original nor the incoming copy is identified.
+        for card in self.cards.values():
+            if not card.transferred:
+                continue
+            original = card.original_owner == "me" and card.origin == "deck"
+            in_deck = card.controller == "me" and card.zone == "DECK"
+            if card.controller == "unknown" and card.zone == "DECK":
+                return True
+            if original and not in_deck and not card.original_id:
+                return True
+            if in_deck and not card.card_id and (not original or card.transformed):
+                return True
+        return False
+
+    def unassigned(self, zone: str) -> bool:
+        return any(c.controller == "unknown" and c.zone == zone for c in self.cards.values())
+
     def deck_delta(self, owner: str) -> int:
         # Each original copy occupies a slot in the starting list. Each copy in
         # DECK occupies a slot now. Repeated tags and hand -> play cost nothing.
@@ -89,7 +111,7 @@ class CardInstances:
                    for c in self.cards.values())
 
     def remaining(self, initial: list[str]) -> tuple[Counter[str], bool]:
-        if self.unknown_original:
+        if self.unknown_original or self.unknown_transfer:
             return Counter(), False
         counts = Counter(initial)
         reliable = not self.ambiguous and bool(initial) and all(
@@ -104,7 +126,10 @@ class CardInstances:
         for item in self.cards.values():
             original = item.original_owner == "me" and item.origin == "deck"
             in_deck = item.controller == "me" and item.zone == "DECK"
-            if original and in_deck and item.original_id == item.card_id:
+            # Control can return without a fresh reveal. An unchanged original
+            # is still in the list. Do not restore its name to a hidden zone.
+            if original and in_deck and (item.original_id == item.card_id or (
+                    item.transferred and not item.transformed and not item.card_id)):
                 continue
             if original:
                 if item.original_id:

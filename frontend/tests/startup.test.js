@@ -77,6 +77,25 @@ it('explains how an opening is confirmed only while the perspective wait is curr
   expect(stale).not.toContain('等待确认己方')
 })
 
+it('explains unknown transfers only after the current log and deck are ready', () => {
+  const deck = { received: 40, expected: 40, mapped: 40, missing: 0, ambiguous: 0, complete: true,
+    exact: false, unknown_transfer: true }
+  const page = render({ ...data, deck })
+  expect(page).toContain('精确概率暂停')
+  expect(page).toContain('转手的牌尚未确认')
+  expect(page).toContain('核实后自动恢复')
+  expect(page).not.toMatch(/等待换牌结束|精确概率可用/)
+  for (const paused of [
+    { ...data, deck, logs: { ...data.logs, last_event_at: 1 } },
+    { ...data, deck: { ...deck, missing: 1 } },
+    { ...data, deck: { ...deck, complete: false } },
+    { ...data, deck: { ...deck, manual_reference: true } },
+  ]) expect(render(paused)).not.toContain('转手')
+  const recovered = render({ ...data, deck: { ...deck, unknown_transfer: false, exact: true } })
+  expect(recovered).toContain('精确概率可用')
+  expect(recovered).not.toContain('转手')
+})
+
 it('keeps routine diagnostics compact without hiding event time or probability limits', () => {
   const ready = { ...data, deck: { ...data.deck, expected: 30, mapped: 30, missing: 0, ambiguous: 0, complete: true, exact: true } }
   const html = render(ready)
