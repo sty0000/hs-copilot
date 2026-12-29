@@ -80,6 +80,11 @@ describe('public overlay', () => {
     const row = props => renderToStaticMarkup(React.createElement(TrackerRow,
       { tracker, live: true, ready: false, selectRival: vi.fn(), ...props }))
     expect(row({})).toMatch(/aria-pressed="true" aria-label="查看己方剩余牌表"/)
+    const reference = row({ tracker: { ...tracker, zone_counts: { own_deck: 36 },
+      remaining_deck: { ...tracker.remaining_deck, exact: false } } })
+    expect(reference).toContain('aria-label="查看己方参考牌表"')
+    expect(reference).toContain('title="查看己方参考牌表 · 手牌 / 牌库 / 已打出"')
+    expect(cells(reference)[1]).toBe('36')
     expect(row({ rival: true })).toMatch(/aria-pressed="true" aria-label="查看对手公开出牌"/)
     expect(row({ locked: true }).match(/<button [^>]*disabled/g)).toHaveLength(2)
     expect(row({ live: false })).not.toContain('<button')

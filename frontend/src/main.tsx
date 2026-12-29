@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Activity, AlertTriangle, BookOpen, BrainCircuit, Check, Copy, EyeOff, Gauge, Layers, Library, Minus, PackageOpen, PanelsTopLeft, Plus, Radio, RefreshCw, Settings2, ShieldCheck, SquareArrowUp, Trash2, Upload, X } from 'lucide-react'
 import { motion } from 'framer-motion'
-import { TrackerPanel, TurnStrip, type PublicTracker } from './TrackerPanel'
+import { hasReferenceList, TrackerPanel, TurnStrip, type PublicTracker } from './TrackerPanel'
 import { drawScope, useRecentDraws } from './recentDraws'
 import { CoachPanel } from './Coach'
 import { MatchHistory } from './MatchHistory'
@@ -314,7 +314,7 @@ export function TrackerRow({ tracker, live, ready, rival, selectRival, locked }:
   const snapshot = counts || tracker.own_played_count != null || tracker.opponent_played_count != null
   function side(name: string, hand?: number | null, deck?: number | null, played?: number | null) {
     const opponent = name === '对手'
-    const action = opponent ? '查看对手公开出牌' : '查看己方剩余牌表'
+    const action = opponent ? '查看对手公开出牌' : hasReferenceList(tracker) ? '查看己方参考牌表' : '查看己方剩余牌表'
     const interactive = live && !!selectRival
     return <section aria-label={name} data-active={interactive && !!rival === opponent || undefined}>
       <b>{name}</b>

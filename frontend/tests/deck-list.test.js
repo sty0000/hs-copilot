@@ -244,6 +244,28 @@ it.each(['table', 'compact'])('shows exhausted originals separately from %s odds
   expect(render(tracker)).not.toMatch(/耗尽样本|显示耗尽牌/)
 })
 
+it.each(['compact', 'single', 'table'])('keeps unverified cards searchable without claiming copy counts in %s', layout => {
+  vi.stubGlobal('localStorage', { getItem: k => k === 'hs-copilot.deck-layout.v1' ? layout : null })
+  const tracker = fixture()
+  // The deck size is public, but we cannot tell which copy was lost.
+  tracker.zone_counts.own_deck = tracker.remaining_deck.deck_size = 21
+  tracker.remaining_deck.exact = false
+  const page = render(tracker)
+  expect(page).toContain('参考牌表')
+  expect(page).toContain('逐牌数量待核实')
+  expect(page.match(/aria-label="余量未知"/g)).toHaveLength(15)
+  expect(page.match(/class="card-label"/g)).toHaveLength(15)
+  expect(page).toContain('title="卡牌1"')
+  expect(page).not.toMatch(/剩余牌表|15 种|×\d|data-multiple|single-copy|未标数量|%|下抽|抽内|显示耗尽牌/)
+  const stale = render(tracker, { live: false })
+  expect(stale).toContain('上次快照')
+  expect(stale).not.toMatch(/剩余牌表|×\d|data-multiple|未标数量/)
+  tracker.remaining_deck.cards[1].remaining = 1
+  tracker.remaining_deck.exact = true
+  expect(render(tracker)).toContain('剩余牌表 · 15 种')
+  expect(render(tracker)).toContain('×2')
+})
+
 it('keeps the copy count next to a single recent draw even when zero rows are hidden', () => {
   const tracker = fixture()
   const draw = card_id => render(tracker, { draws: [{ seq: 1, card_id }] })

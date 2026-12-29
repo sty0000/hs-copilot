@@ -85,6 +85,9 @@ it('explains unknown transfers only after the current log and deck are ready', (
   expect(page).toContain('转手的牌尚未确认')
   expect(page).toContain('核实后自动恢复')
   expect(page).not.toMatch(/等待换牌结束|精确概率可用/)
+  const pending = render({ ...data, deck: { ...deck, unknown_transfer: false } })
+  expect(pending).toContain('核对牌库组成')
+  expect(pending).not.toContain('精确概率可用')
   for (const paused of [
     { ...data, deck, logs: { ...data.logs, last_event_at: 1 } },
     { ...data, deck: { ...deck, missing: 1 } },
