@@ -13,7 +13,7 @@ type Diagnostics = {
   catalog: { total: number; patch: string | null; mixed: boolean }
   deck: {
     received: number; expected: number | null; mapped: number; missing: number
-    ambiguous: number; complete: boolean; exact: boolean; manual_reference?: boolean
+    ambiguous: number; complete: boolean; exact: boolean; manual_reference?: boolean; unknown_transfer?: boolean
   }
 }
 
@@ -153,7 +153,9 @@ function DeckStatus({ data }: SetupProps) {
       : !ready ? '卡表缺失或有冲突，暂不计算逐牌概率。'
       : !deck.complete ? '等待完整牌表。若持续缺失，请重新选择套牌并排队。'
       : perspectiveWait(phase, logs) ? '确认己方后再核对余牌和抽牌概率。'
-      : phase !== 'live' ? '等待日志同步和有效对局。' : '等待换牌结束、有效行动选项及可核实的牌库数量。'}</p>}
+      : phase !== 'live' ? '等待日志同步和有效对局。'
+      : deck.unknown_transfer ? '转手的牌尚未确认，暂停逐牌计数和概率。核实后自动恢复。'
+      : '等待换牌结束、有效行动选项及可核实的牌库数量。'}</p>}
   </>
 }
 

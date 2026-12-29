@@ -19,6 +19,8 @@ def _blocked(adapter) -> str | None:
         return "等待日志同步、确认己方牌库和换牌结束"
     if adapter.instances.unknown_original:
         return "变形前的牌名未知，暂停手选估算"
+    if adapter.instances.unknown_transfer:
+        return "转手的牌尚未确认，核实后恢复手选估算"
     return None
 
 

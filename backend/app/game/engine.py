@@ -453,6 +453,14 @@ class _HandPlay:
 
 
 @dataclass(slots=True)
+class _UnboundSlot:
+    controller: int
+    zone: Zone
+    original_id: str | None = None
+    transferred: bool = False
+
+
+@dataclass(slots=True)
 class _DeathWave:
     block: packets.Block
     rows: list[tuple[int | None, str, str | None]] = field(default_factory=list)
@@ -508,6 +516,9 @@ class StreamingStateAdapter:
         self._deck_draws: set[int] = set()
         self._concealed_ids: set[int] = set()
         self._non_original: set[int] = set()
+        # Control can change before the first usable local action. A snapshot
+        # of just the final zones loses which deck paid for each exchanged card.
+        self._unbound_slots: dict[int, _UnboundSlot] = {}
         # A transformation may precede the first local option, or be reported
         # in trailing tags of a SHOW/FULL_ENTITY that already names the result.
         self._pending_transforms: dict[int, tuple[int, str] | None] = {}
@@ -588,6 +599,7 @@ class StreamingStateAdapter:
             self.manual_reference = ()
         extra = (
             self.manual_reference, self.reference_catalog_revision, self.instances.unknown_original,
+            self.instances.unknown_transfer,
             # A late origin tag or an ambiguous transition can invalidate the
             # selected list without changing the board or current slot count.
             (self.instances.ambiguous, tuple(
@@ -719,7 +731,7 @@ class StreamingStateAdapter:
 
     @property
     def public_deck_size(self) -> int | None:
-        if self.parse_error or self.awaiting_player:
+        if self.parse_error or self.awaiting_player or self.instances.unassigned("DECK"):
             return None
         # A starting list is not a current count after a partial reconnect.
         if self._hslog_parser is not None and not self._own_snapshot:
@@ -728,20 +740,26 @@ class StreamingStateAdapter:
 
     @property
     def public_opponent_deck_size(self) -> int | None:
-        if self.parse_error or self.awaiting_player or (self._hslog_parser is not None and not self._opponent_snapshot):
+        if (self.parse_error or self.awaiting_player or self.instances.unassigned("DECK")
+                or (self._hslog_parser is not None and not self._opponent_snapshot)):
             return None
         return self.state.opponent_deck_size
 
-    def zone_counts(self) -> dict[str, int | None]:
-        """Count anonymous slots too. Partial opening dumps cannot establish an empty zone."""
-        ready = not (self.awaiting_player or self.parse_error) and (
+    @property
+    def has_zone_snapshot(self) -> bool:
+        return not (self.awaiting_player or self.parse_error) and (
             self._zone_snapshot_ready if self._hslog_parser is not None else self._compact_snapshot_ready
         )
+
+    def zone_counts(self) -> dict[str, int | None]:
+        """Count anonymous slots too. Partial opening dumps cannot establish an empty zone."""
+        ready = self.has_zone_snapshot
+        hands_ready = ready and not self.instances.unassigned("HAND")
         return {
             "own_hand": sum(c.zone == "HAND" and c.controller == "me"
-                            for c in self.instances.cards.values()) if ready else None,
+                            for c in self.instances.cards.values()) if hands_ready else None,
             "opponent_hand": sum(c.zone == "HAND" and c.controller == "opponent"
-                                 for c in self.instances.cards.values()) if ready else None,
+                                 for c in self.instances.cards.values()) if hands_ready else None,
             "own_deck": self.public_deck_size if ready and (self._own_snapshot or self._has_starting_size) else None,
             "opponent_deck": self.public_opponent_deck_size if ready and self._opponent_snapshot else None,
         }
@@ -1053,6 +1071,13 @@ class StreamingStateAdapter:
                             and old.get(T.ZONE) in (Zone.HAND, Zone.DECK, Zone.SECRET, Zone.GRAVEYARD))):
                     self._invalid_show = entity
                     self._conceal_identity(eid)
+                    # The SHOW header may already have supplied a first name.
+                    # Restore the evidence from before this invalid packet.
+                    prior = self._before_packet
+                    if slot := self._unbound_slots.get(eid):
+                        slot.original_id = prior[1] if prior and prior[0] == slot.controller else None
+                    if item := self.instances.cards.get(eid):
+                        item.original_id = prior[1] if prior and prior[0] == self._my_player_id else None
                     self.graveyard.suppress(eid)
                     if self._hand_play and self._hand_play.block.entity == eid:
                         self._hand_play = None
@@ -1259,6 +1284,24 @@ class StreamingStateAdapter:
                 self.parse_error = True
             return
         self._my_player_id = controller
+        # Seed only the provenance of transferred instances. Never replay an
+        # old hand, a draw or an opponent's hidden name into the current state.
+        for eid, slot in self._unbound_slots.items():
+            if not slot.transferred:
+                continue
+            own = slot.controller == controller
+            original = slot.original_id if own else None
+            generated = slot.zone == Zone.PLAY or original == "GAME_005"
+            item = self.instances.move(eid, None, "me" if own else "opponent",
+                                       Zone(slot.zone).name, self._entered_turn.get(eid, self.state.turn),
+                                       origin="generated" if generated else "deck")
+            item.transferred = True
+            item.original_id = original
+            if eid in self._pending_transforms:
+                # A later change under the new controller has no authority
+                # to replace the pre-transfer original.
+                self._pending_transforms[eid] = (controller, original) if original else None
+        self._unbound_slots.clear()
         for eid in self._entity_tags:
             self._project_entity(eid)
         # A public play is not proof that the card started in either deck.
@@ -1274,6 +1317,8 @@ class StreamingStateAdapter:
             return None
         # Before perspective binding, keep the controller with the evidence.
         # Only the same confirmed local player can use it in the projection.
+        if slot := self._unbound_slots.get(eid):
+            return (slot.controller, slot.original_id) if slot.original_id else None
         controller = self._entity_tags.get(eid, {}).get(T.CONTROLLER)
         cid = self._entity_cards.get(eid)
         if (controller and self._my_player_id in (None, controller) and cid
@@ -1339,7 +1384,13 @@ class StreamingStateAdapter:
             if (self._zone_snapshot_ready and self.tracker_ready
                     and self._my_player_id is not None and tags.get(T.CONTROLLER) == self._my_player_id):
                 self._pending_draws.add(eid)
-        if tag == T.CONTROLLER and tags.get(tag) and tags[tag] != value:
+        if tag == T.CONTROLLER and tag in tags and tags[tag] != value and (
+                tags[tag] or eid in self.instances.cards or eid in self._unbound_slots):
+            if (slot := self._unbound_slots.get(eid)) and not slot.transferred:
+                slot.transferred = True
+                if eid in self._pending_transforms:
+                    prior = self._pending_transforms[eid]
+                    slot.original_id = prior[1] if prior and prior[0] == slot.controller else None
             self._hand_arrivals.pop(eid, None)
             self._hand_times.pop(eid, None)
             if previous_zone == Zone.HAND:
@@ -1437,6 +1488,17 @@ class StreamingStateAdapter:
             # zone change cannot make a suppressed reveal public.
             self._conceal_identity(eid)
         if self._my_player_id is None:
+            zone = tags.get(T.ZONE)
+            if (tags.get(T.CONTROLLER) in self._player_entities.values()
+                    and (zone in (Zone.HAND, Zone.DECK)
+                         or (zone == Zone.PLAY and tags.get(T.CARDTYPE) == CardType.MINION))):
+                slot = self._unbound_slots.get(eid)
+                if slot is None:
+                    slot = self._unbound_slots[eid] = _UnboundSlot(tags[T.CONTROLLER], zone)
+                if not slot.transferred and not slot.original_id and eid not in self._pending_transforms:
+                    cid = self._entity_cards.get(eid)
+                    if cid and cid.upper() not in {"?", "UNKNOWN", "UNKNOWN_CARD"}:
+                        slot.original_id = cid
             return
         if eid in self._player_entities:
             own = self._player_entities[eid] == self._my_player_id
@@ -1472,16 +1534,16 @@ class StreamingStateAdapter:
             not own and controller in self._player_entities.values() and zone == Zone.SECRET
             and not any(tags.get(tag) for tag in (T.QUEST, T.SIDE_QUEST, T.QUESTLINE))
         ))
-        if controller in self._player_entities.values() and zone is not None and (
-            zone in {Zone.HAND, Zone.DECK} or eid in self.instances.cards
-            or (zone == Zone.PLAY and kind == CardType.MINION)
-        ):
-            existing = self.instances.cards.get(eid)
+        existing = self.instances.cards.get(eid)
+        valid_controller = controller in self._player_entities.values()
+        if zone is not None and (existing or (valid_controller and (
+                zone in {Zone.HAND, Zone.DECK} or (zone == Zone.PLAY and kind == CardType.MINION)))):
             origin = "generated" if tags.get(T.CREATOR) or (own and card_id == "GAME_005") else "deck"
             if not existing and zone == Zone.PLAY:
                 origin = "generated"
             before = (existing.zone, existing.controller, existing.origin) if existing else None
-            item = self.instances.move(eid, card_id, "me" if own else "opponent",
+            side = ("me" if own else "opponent") if valid_controller else "unknown"
+            item = self.instances.move(eid, card_id, side,
                                        Zone(zone).name, self._entered_turn.get(eid, self.state.turn), origin=origin,
                                        transformed=eid in self._pending_transforms)
             if eid in self._pending_transforms:
