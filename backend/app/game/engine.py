@@ -1014,6 +1014,11 @@ class StreamingStateAdapter:
         parser = self._hslog_parser
         assert parser is not None
         ps = parser._parsing_state
+        previous_input, self._players.next_input = self._players.next_input, None
+        chosen_row = method == "DebugPrintEntitiesChosen" and body.startswith("Entities[")
+        if (ps.chosen_packet and not chosen_row
+                and len(ps.chosen_packet.choices) != ps.chosen_packet_count):
+            self._players.input_offers = None
         if (ps.choice_packet and ps.choice_packet.type == ChoiceType.MULLIGAN
                 and method != "DebugPrintGame" and not (
                     method in ("DebugPrintEntityChoices", "DebugPrintChoices")
@@ -1044,8 +1049,25 @@ class StreamingStateAdapter:
         # notification for an anonymous replacement without logging its line.
         unnamed = method == "DebugPrintPower" and body.startswith("CHANGE_ENTITY ") and body.endswith(" CardID=")
         packet = parser.read_line(line + "UNKNOWN" if unnamed else line)
+        if method == "DebugPrintChoices" and body.startswith("id="):
+            # Old hslog headers update choice_packet without returning it.
+            self._players.input_offers = None
+            if ps.choice_packet and ps.choice_packet.id in self._mulligan_offers:
+                self._mulligan_offers[ps.choice_packet.id] = None
+        if chosen_row and self._players.input_offers is not None:
+            receipt = ps.chosen_packet
+            offer = self._mulligan_offers.get(receipt.id)
+            if (not offer or packet not in offer.choices or not self._players.valid_slot(
+                    body, receipt.choices, self._entity_tags, self._hand_arrivals)):
+                self._players.input_offers = None
+        if (self._players.pending and method in ("DebugPrintEntityChoices", "DebugPrintChoices")
+                and body.startswith("Entities[") and not self._players.valid_slot(
+                    body, self._players.pending.choices, self._entity_tags, self._hand_arrivals)):
+            self._players.pending = None
+        if previous_input and not isinstance(packet, packets.Choices):
+            self._players.input_offers = None
         if isinstance(packet, packets.Choices):
-            self._players.begin_offer(packet)
+            self._players.begin_offer(packet, previous_input)
         elif isinstance(packet, packets.ChosenEntities):
             self._players.receipt(packet)
         if unnamed and isinstance(packet, packets.ChangeEntity):
@@ -1180,6 +1202,15 @@ class StreamingStateAdapter:
                 # Named player tags carry a lazy reference. Never guess whose
                 # resources or turn an unresolved name represents.
                 if ref.entity_id not in self._player_entities:
+                    if packet.tag == T.MULLIGAN_STATE:
+                        match = tokens.TAG_CHANGE_RE.fullmatch(body)
+                        pair = self._players.input_offers
+                        if (pair is not None and len(pair) < 2 and self.matchup.opening_turn
+                                and packet.value == Mulligan.INPUT
+                                and match and match[1] == ref.name):
+                            self._players.next_input = ref.name
+                        else:
+                            self._players.input_offers = None
                     return self._unresolved_tag()
                 ref = coerce_to_entity_id(ref)
             if not isinstance(ref, int):
@@ -1208,6 +1239,7 @@ class StreamingStateAdapter:
             offer = self._mulligan_offers.get(packet.id)
             if offer is None or not self._bind_mulligan(offer):
                 # Discard packet contents but keep invalidated IDs ambiguous.
+                self._players.input_offers = None
                 self._mulligan_offers = dict.fromkeys(self._mulligan_offers)
                 return False
             self._mulligan_offers.clear()
@@ -1279,6 +1311,30 @@ class StreamingStateAdapter:
                 and all(self._entity_tags.get(eid, {}).get(T.MULLIGAN_STATE) == Mulligan.DONE
                         for eid in self._player_entities))
 
+    def _paired_opening_inputs(self) -> bool:
+        """Validate both adjacent INPUTs again at the local SendChoices."""
+        offers = self._mulligan_offers
+        if (self._unverified_starter or len(offers) != 2
+                or offers.keys() != self._players.input_offers):
+            return False
+        sizes = {}
+        for candidate in offers.values():
+            if candidate is None:
+                return False
+            player = self._players.offer_player(candidate)
+            if (player is None or player in sizes
+                    or T.MULLIGAN_STATE in self._entity_tags.get(player, {})):
+                return False
+            controller = self._player_entities[player]
+            hand = {eid for eid, tags in self._entity_tags.items()
+                    if tags.get(T.CONTROLLER) == controller and tags.get(T.ZONE) == Zone.HAND}
+            if hand != set(candidate.choices):
+                return False
+            sizes[player] = candidate.max
+        return (sorted(sizes.values()) in ([3, 4], [3, 5])
+                and any(size == 3 and self.matchup.confirms_opening_starter(player)
+                        for player, size in sizes.items()))
+
     def _bind_mulligan(self, offer: packets.Choices) -> bool:
         """A local SendChoices plus a unique complete offer can identify our hand."""
         if (self._zone_snapshot_ready or self.state.game_over or self.state.turn != 1
@@ -1288,9 +1344,13 @@ class StreamingStateAdapter:
                 or len(set(offer.choices)) != offer.max):
             return False
         player = self._players.offer_player(offer)
-        if (not isinstance(player, int) or player not in self._player_entities
-                or self._entity_tags.get(player, {}).get(T.MULLIGAN_STATE) != Mulligan.INPUT):
+        if not isinstance(player, int) or player not in self._player_entities:
             return False
+        if self._entity_tags.get(player, {}).get(T.MULLIGAN_STATE) != Mulligan.INPUT:
+            if not self._paired_opening_inputs():
+                return False
+            for participant in self._player_entities:
+                self._entity_tags.setdefault(participant, {})[T.MULLIGAN_STATE] = Mulligan.INPUT
         controller = self._player_entities[player]
         if offer.max == 5:
             # Some second-player offers include the coin. Verify the complete
@@ -1451,6 +1511,10 @@ class StreamingStateAdapter:
                                    and inline and not disputed
                                    and isinstance(self._hslog_parser._parsing_state.entity_packet, packets.ShowEntity)
                                    and self._entity_cards.get(eid))
+        if (self._players.input_offers and tag in (T.CONTROLLER, T.ZONE, T.MULLIGAN_STATE)
+                and tags.get(tag) != value):
+            # Even a move that is later reversed breaks this pair of offers.
+            self._players.input_offers = None
         if (tag == T.ZONE and value == Zone.HAND and self._my_player_id is None
                 and self._hand_play and self._hand_play.block.entity == eid):
             # Before binding, don't carry a hand-only reveal into a later

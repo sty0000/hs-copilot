@@ -11,6 +11,7 @@ from hslog.player import PlayerManager, PlayerReference
 _METADATA = re.compile(r"PlayerID=(\d+),\s*PlayerName=(.*)")
 _DESCRIPTOR_ID = re.compile(r"(?:^|\s)id=(\d+)(?=\s|$)")
 _DESCRIPTOR_PLAYER = re.compile(r"(?:^|\s)player=(\d+)(?=\s|$)")
+_SLOT_FIELDS = re.compile(r"(?:^|\s)(id|player|zone)=(\S*)")
 
 
 class LivePlayers(PlayerManager):
@@ -23,6 +24,10 @@ class LivePlayers(PlayerManager):
         self.offers: dict[int, tuple[int, set[str]] | None] = {}
         self.pending: packets.Choices | None = None
         self.finals: set[tuple[str, int]] = set()
+        # Some older logs put an unresolved INPUT immediately before the
+        # named offer that can identify it. Never replay arbitrary name tags.
+        self.next_input: str | None = None
+        self.input_offers: set[int] | None = set()
 
     @staticmethod
     def _remember(names: set[str], name: str) -> None:
@@ -65,10 +70,38 @@ class LivePlayers(PlayerManager):
         eid = self.resolve(name)
         return PlayerReference(entity_id=eid, player_id=self.players.get(eid), name=name)
 
-    def begin_offer(self, offer: packets.Choices) -> None:
+    def begin_offer(self, offer: packets.Choices, previous_input: str | None = None) -> None:
         if offer.id in self.offers or offer.type == ChoiceType.MULLIGAN:
             self.pending = offer if offer.id not in self.offers else None
             self.offers[offer.id] = None
+            if (self.input_offers is not None and previous_input and self.pending
+                    and isinstance(offer.entity, PlayerReference)
+                    and offer.entity.name == previous_input):
+                self.input_offers.add(offer.id)
+
+    @staticmethod
+    def valid_slot(body: str, choices: list, tags: dict[int, dict], arrivals: dict[int, str]) -> bool:
+        # hslog keeps the card but discards the slot number and descriptor.
+        match = tokens.ENTITIES_CHOSEN_ENTITIES_RE.fullmatch(body)
+        if not match or not choices or match[1] != str(len(choices) - 1):
+            return False
+        eid = choices[-1]
+        if not isinstance(eid, int) or eid in choices[:-1]:
+            return False
+        if match[2] == str(eid):
+            return True
+        if not (match[2].startswith("[") and match[2].endswith("]")):
+            return False
+        fields = _SLOT_FIELDS.findall(match[2][1:-1])
+        values = dict(fields)
+        if len(values) != len(fields) or values.get("id") != str(eid):
+            return False
+        if "player" in values and values["player"] != str(tags.get(eid, {}).get(T.CONTROLLER)):
+            return False
+        # Older offers can describe the previous zone. Only allow DECK
+        # after an observed draw. finish_offer still requires current HAND.
+        zone = values.get("zone", "HAND")
+        return zone == "HAND" or (zone == "DECK" and arrivals.get(eid) == "deck")
 
     def finish_offer(self, tags: dict[int, dict]) -> None:
         offer, self.pending = self.pending, None
@@ -93,9 +126,11 @@ class LivePlayers(PlayerManager):
 
     def receipt(self, chosen: packets.ChosenEntities) -> None:
         offer = self.offers.get(chosen.id)
-        if offer and isinstance(chosen.entity, PlayerReference):
+        if not offer:
+            self.input_offers = None
+        elif isinstance(chosen.entity, PlayerReference):
             self._remember(offer[1], chosen.entity.name or "")
-        elif offer and self.players.get(chosen.entity) != offer[0]:
+        elif self.players.get(chosen.entity) != offer[0]:
             self.offers[chosen.id] = None
 
     def offer_player(self, offer: packets.Choices) -> int | None:
