@@ -1,5 +1,42 @@
 const path = require('path')
 const { pathToFileURL } = require('url')
+const { randomUUID } = require('node:crypto')
+
+function launchEnvironment(parent, argv) {
+  const env = { ...parent }
+  const tracker = argv.includes('--tracker-only')
+  // Windows treats environment keys as case insensitive. Never reuse the
+  // public service ID of an earlier process, including on a regular launch.
+  for (const key of Object.keys(env)) {
+    const name = key.toUpperCase()
+    // A reloader or multiple workers would share the session ID but hold
+    // independent adapters and mode switches.
+    if (name === 'HS_COPILOT_TRACKER_SESSION' ||
+        (tracker && (name === 'WEB_CONCURRENCY' || name.startsWith('UVICORN_')))) delete env[key]
+  }
+  if (tracker) env.HS_COPILOT_TRACKER_SESSION = randomUUID().replaceAll('-', '')
+  return env
+}
+
+async function waitForTracker(session, running) {
+  const deadline = performance.now() + 30000
+  while (running() && performance.now() < deadline) {
+    let response
+    try {
+      response = await fetch('http://127.0.0.1:8765/api/tracker/mode', {
+        redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(1000),
+      })
+    } catch {
+      // Uvicorn opens the socket after the service has initialized.
+      await new Promise(resolve => setTimeout(resolve, 150))
+      continue
+    }
+    if (!response.ok) return false
+    const mode = await response.json().catch(() => null)
+    return running() && mode?.service_id === session && mode.tracker_only === true && mode.mode_epoch === 0
+  }
+  return false
+}
 
 function rendererUrl({ isPackaged, dev, appPath }, route) {
   if (!isPackaged && dev === '1') return `http://127.0.0.1:5173/#/${route}`
@@ -68,5 +105,6 @@ function canSendAnalysis(window, enabled, url) {
 }
 
 module.exports = {
+  launchEnvironment, waitForTracker,
   getPythonExecutable, getRuntimeDirectories, rendererUrl, overlayBounds, ignoreOverlayMouse, canSendAnalysis,
 }

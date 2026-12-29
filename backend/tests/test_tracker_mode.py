@@ -1,4 +1,5 @@
 import json
+import uuid
 
 import pytest
 from fastapi.testclient import TestClient
@@ -135,6 +136,57 @@ def test_tracker_only_is_independent_of_algorithm_mode_and_resets_on_service_sta
     with TestClient(main.app) as client:
         assert client.get("/api/tracker/mode").json()["service_id"] != initial["service_id"]
         assert not client.get("/api/state").json()["tracker_only"] and main.router.inference_enabled
+
+
+def test_tracker_launch_disables_inference_before_first_log_and_resets_per_process(monkeypatch):
+    starts = []
+
+    async def first_poll(logs):
+        starts.append((main.app.state.service_id, logs.adapter.tracker_only,
+                       main.router.inference_enabled, logs.adapter.mode_epoch))
+        for line in opening() + local_action():
+            logs.adapter.consume_power_line(line)
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("inference or model startup reached")
+
+    monkeypatch.setattr(main.LiveLogs, "run", first_poll)
+    monkeypatch.setattr(main.router, "complete", forbidden)
+    monkeypatch.setattr(main.llama_manager, "start", forbidden)
+    launches = [uuid.uuid4().hex, uuid.uuid4().hex]
+    for session in launches:
+        monkeypatch.setenv("HS_COPILOT_TRACKER_SESSION", session)
+        with TestClient(main.app) as client:
+            mode = client.get("/api/tracker/mode").json()
+            assert starts[-1] == (session, True, False, 0)
+            assert mode["service_id"] == session and mode["mode_epoch"] == 0 and mode["tracker_only"]
+            snapshot = client.get("/api/state").json()
+            assert snapshot["tracker_only"] and snapshot["service_id"] == session
+            assert snapshot["analysis_request_id"] is None and snapshot["live_tracker"]["has_snapshot"]
+            for path in ("analyze", "llm/llama/start", "matches/1/review"):
+                assert client.post("/api/" + path, json={}).status_code == 409
+            if session == launches[0]:
+                switched = client.post("/api/tracker/mode", json={"enabled": False}).json()
+                assert not switched["tracker_only"] and switched["mode_epoch"] == 1
+                assert main.router.inference_enabled
+
+    monkeypatch.delenv("HS_COPILOT_TRACKER_SESSION")
+    with TestClient(main.app) as client:
+        mode = client.get("/api/tracker/mode").json()
+        assert starts[-1] == (mode["service_id"], False, True, 0)
+        assert mode["service_id"] not in launches and not mode["tracker_only"]
+
+
+@pytest.mark.parametrize("invalid", [
+    "", "invalid", "abc123", "a" * 32, "a" * 12 + "4aaa0" + "a" * 15,
+    "AAAAAAAAAAAA4AAA8AAAAAAAAAAAAAAA", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+])
+def test_invalid_tracker_launch_fails_before_storage_without_echo(monkeypatch, invalid):
+    monkeypatch.setenv("HS_COPILOT_TRACKER_SESSION", invalid)
+    monkeypatch.setattr(main, "ensure_data_dir", lambda *_: pytest.fail("unexpected storage initialization"))
+    with pytest.raises(ValueError, match="^Invalid tracker launch session$"):
+        with TestClient(main.app):
+            pytest.fail("invalid launch unexpectedly succeeded")
 
 
 @pytest.mark.asyncio

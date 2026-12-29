@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sqlite3
 import uuid
 from contextlib import asynccontextmanager, suppress
@@ -36,6 +37,11 @@ llama_manager = LlamaServerManager()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global store
+    # Electron supplies the public service ID for this launch only. A malformed
+    # tracker request must never silently start an inference-enabled service.
+    tracker_session = os.environ.get("HS_COPILOT_TRACKER_SESSION")
+    if tracker_session is not None and not re.fullmatch(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", tracker_session):
+        raise ValueError("Invalid tracker launch session")
     database_path = get_database_path() if os.environ.get("HS_COPILOT_DATA_DIR") else DATABASE_PATH
     ensure_data_dir(database_path.parent)
     store = KnowledgeStore(database_path)
@@ -46,10 +52,10 @@ async def lifespan(app: FastAPI):
     if bindings.get("local_endpoint") in router.endpoints:
         router.active = bindings["local_endpoint"]
     adapter.reset()
-    adapter.tracker_only = False
+    adapter.tracker_only = tracker_session is not None
     adapter.mode_epoch = 0
-    app.state.service_id = uuid.uuid4().hex
-    router.inference_enabled = True
+    app.state.service_id = tracker_session or uuid.uuid4().hex
+    router.inference_enabled = not adapter.tracker_only
     mode_adapter.reset()
     app.state.history = MatchHistory(store.connection)
 
