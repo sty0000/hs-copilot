@@ -21,6 +21,35 @@ describe('Power.log freshness', () => {
     expect(render(true, { ...logs, last_event_at: null })).toContain('最近事件 —')
   })
 
+  it('keeps a confirmed finish distinct from a stalled game, including older snapshots', () => {
+    const ended = { ...logs, ended: true }
+    for (const now of [1000_000, 1030_000]) {
+      vi.setSystemTime(now)
+      const older = renderToStaticMarkup(React.createElement(LogHealth, {
+        online: true, pure: true, logs, gameOver: true,
+      }))
+      for (const page of [older, render(true, ended), render(true, { ...ended, status: 'stale' })]) {
+        expect(page).toContain('data-log="ended"')
+        expect(page).toContain('本局已结束 · 等待下一局')
+        expect(page).toMatch(/服务已连接 · 最近事件 [\d:]+/)
+        expect(page).not.toMatch(/已停滞|同步中|战术建议已暂停/)
+      }
+      expect(canAnalyze({ ...live, log_status: ended })).toBe(false)
+    }
+    expect(logState(ended)).toBe('stale')
+    expect(render(true, logs)).toContain('日志已停滞')
+    expect(render(true, { ...logs, last_event_at: 1030 })).toContain('日志同步中')
+  })
+
+  it('prioritizes faults and missing connections over a previous finish', () => {
+    const ended = { ...logs, ended: true }
+    expect(render(false, ended)).toContain('服务离线')
+    expect(render(true, { ...ended, connected: false })).toContain('日志未连接')
+    expect(render(true, { ...ended, status: 'error' })).toContain('日志读取异常')
+    expect(render(true, { ...ended, status: 'waiting' })).toContain('等待对局')
+    expect(render(true, { ...logs, ended: 'true' })).toContain('同步中')
+  })
+
   it('keeps a labeled live clock and spells out the last event when stale', () => {
     expect(render(true, logs)).toMatch(/<time aria-label="最近事件 [\d:]+" title="最近事件 [\d:]+">[\d:]+<\/time>/)
     const stale = renderToStaticMarkup(React.createElement(LogHealth, {

@@ -100,6 +100,9 @@ class LiveLogs:
             status = "live"
         result = {"connected": self._connected, "status": status,
                   "last_event_at": self.last_event_at, "stale_after_seconds": STALE_AFTER_SECONDS}
+        # Keep freshness independent of whether the game can still emit moves.
+        if status in {"live", "stale"} and self.adapter.state.game_over:
+            result["ended"] = True
         if status == "waiting" and self.last_event_at is not None and self.adapter.awaiting_perspective:
             result["wait_reason"] = "perspective"
         return result

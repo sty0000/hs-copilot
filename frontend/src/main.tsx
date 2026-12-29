@@ -529,12 +529,13 @@ export function Overlay() {
   const recordScan = () => recordPack(Array.from({ length: 5 }, (_, index) => ({ rarity: scanCandidates[index]?.rarity || 'common', golden: !!scanCandidates[index]?.golden })))
   const ready = online && !pure && canAnalyze(state)
   const now = Date.now()
-  const live = online && !state.game_over && logState(state.log_status, now) === 'live'
+  const gameOver = state.game_over ?? state.log_status?.ended
+  const live = online && !gameOver && logState(state.log_status, now) === 'live'
   useEffect(() => {
     window.hsCopilot?.setAnalysisEnabled?.(ready)
     return () => window.hsCopilot?.setAnalysisEnabled?.(false)
   }, [ready])
-  const pause = online && !pure && logState(state.log_status) === 'live' && turnPause(state)
+  const pause = online && !pure && live && turnPause(state)
   const tracker: OverlayTracker = state.live_tracker || {}
   const showTracker = hasTrackerSnapshot(tracker)
   const glance = live && showTracker && state.tracker_only === true && !switching
@@ -583,7 +584,7 @@ export function Overlay() {
         </div>
       </div>
       <div className="session-strip">
-        <LogHealth online={online} logs={state.log_status} pure={pure} compact={glance} now={now} />
+        <LogHealth online={online} logs={state.log_status} gameOver={gameOver} pure={pure} compact={glance} now={now} />
         <label className="tracker-switch" title="开启后停用模型、战术建议和自动复盘，仅本次服务有效">
           <input type="checkbox" checked={!!state.tracker_only} disabled={switching || !online}
             aria-label={glance ? '纯记牌模式' : undefined} onChange={e => void switchTracker(e.target.checked)} />

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { CardImport } from './CardImport'
-import { logLabels, logState, perspectiveWait, type LogStatus } from './logHealth'
+import { endedLabel, logLabels, logState, perspectiveWait, showGameEnd, type LogStatus } from './logHealth'
 import './startup.css'
 
 type Diagnostics = {
@@ -76,14 +76,15 @@ function LogSetup({ data, refresh }: SetupProps) {
   const { logs, log_discovery: discovery } = data
   const phase = logState(logs)
   const opening = perspectiveWait(phase, logs)
+  const ended = showGameEnd(phase, logs)
   const time = logs.last_event_at ? new Date(logs.last_event_at * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—'
   const source = discovery?.source === 'override' ? '指定目录' : '自动发现'
   return <>
-    <h2>游戏日志 <span data-warning={phase !== 'live' && phase !== 'waiting'}>
-      {opening ? '等待确认己方' : logLabels[phase]}
+    <h2>游戏日志 <span data-warning={!ended && phase !== 'live' && phase !== 'waiting'}>
+      {ended ? endedLabel : opening ? '等待确认己方' : logLabels[phase]}
     </span></h2>
     {!!logs.last_event_at && <b>最近事件 {time}</b>}
-    {phase !== 'live' && <p>{opening
+    {!ended && phase !== 'live' && <p>{opening
       ? '已收到对局日志。提交换牌或出现可用操作后，记牌器会自动核对己方。'
       : logGuide(discovery, phase)}</p>}
     <div className="setup-tools">
@@ -140,16 +141,18 @@ function DeckStatus({ data }: SetupProps) {
   </>
   const phase = logState(logs)
   const ready = catalogReady(data)
-  const exact = ready && deck.exact && deck.complete && phase === 'live'
+  const ended = showGameEnd(phase, logs)
+  const exact = !ended && ready && deck.exact && deck.complete && phase === 'live'
   return <>
-    <h2>本局套牌 <span data-warning={!exact && deck.received > 0}>
+    <h2>本局套牌 <span data-warning={!ended && !exact && deck.received > 0}>
       {exact ? '精确概率可用' : '精确概率暂停'}</span></h2>
     {!!deck.received && <b>牌表 {deck.received}/{deck.expected ?? '待确认'}{!deck.complete && ' · 待补全'}</b>}
     {exact ? <details>
       <summary>概率说明</summary>
       <p>有余牌时显示下一抽和未来 2 至 10 抽的均匀抽取概率。</p>
     </details> : <p>
-      {!deck.received ? '选择套牌并排队后自动识别，仅编辑不会切换。'
+      {ended ? '下一局开始后重新核对套牌。'
+      : !deck.received ? '选择套牌并排队后自动识别，仅编辑不会切换。'
       : !ready ? '卡表缺失或有冲突，暂不计算逐牌概率。'
       : !deck.complete ? '等待完整牌表。若持续缺失，请重新选择套牌并排队。'
       : perspectiveWait(phase, logs) ? '确认己方后再核对余牌和抽牌概率。'
