@@ -97,6 +97,7 @@ main.dashboard .statusline { background: var(--surface); border-color: var(--lin
 .overlay .session-strip .notice,
 .overlay:has(.tracker-switch input:checked) .session-strip :is(.notice, .tracker-switch) { margin: 0; }
 .session-strip .notice { font-size: 12px; line-height: 1.5; }
+.session-strip .notice strong { color: var(--ink); font-size: 1.1em; font-weight: 600; }
 .session-strip .notice:is([data-log=live], [data-log=waiting]) {
   color: var(--subtle); background: transparent; border: 0; padding: 0;
 }

@@ -59,6 +59,24 @@ it('distinguishes live exact data from a stale or disconnected log', () => {
   expect(render({ ...complete, logs: { ...data.logs, connected: false } })).toContain('日志目录')
 })
 
+it('explains how an opening is confirmed only while the perspective wait is current', () => {
+  const logs = { ...data.logs, status: 'waiting', wait_reason: 'perspective' }
+  const html = render({ ...data, logs })
+  expect(html).toContain('data-warning="false">等待确认己方</span>')
+  expect(html).toContain('已收到对局日志')
+  expect(html).toContain('换牌')
+  expect(html).toContain('可用操作')
+  expect(html).toContain('精确概率暂停')
+  expect(html).not.toContain('等待对局')
+  const complete = render({ ...data, logs,
+    deck: { received: 40, expected: 40, mapped: 40, missing: 0, ambiguous: 0, complete: true, exact: true } })
+  expect(complete).toContain('确认己方后再核对余牌和抽牌概率')
+  expect(complete).not.toMatch(/等待日志同步和有效对局|精确概率可用/)
+  const stale = render({ ...data, logs: { ...logs, last_event_at: 1 } })
+  expect(stale).toContain('已停滞')
+  expect(stale).not.toContain('等待确认己方')
+})
+
 it('keeps routine diagnostics compact without hiding event time or probability limits', () => {
   const ready = { ...data, deck: { ...data.deck, expected: 30, mapped: 30, missing: 0, ambiguous: 0, complete: true, exact: true } }
   const html = render(ready)

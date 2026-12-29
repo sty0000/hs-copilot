@@ -617,6 +617,13 @@ class StreamingStateAdapter:
         )
 
     @property
+    def awaiting_perspective(self) -> bool:
+        """Only an active GameState can still supply local player evidence."""
+        return (self._hslog_parser is not None and self._my_player_id is None
+                and not self._spectating and not self._awaiting_create
+                and not self.state.game_over and not self.parse_error)
+
+    @property
     def action_player(self) -> str:
         if self.awaiting_player or self.waiting_first_options or self.parse_error or self.state.game_over:
             return "unknown"

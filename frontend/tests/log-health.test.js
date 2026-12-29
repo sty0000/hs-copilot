@@ -55,6 +55,30 @@ describe('Power.log freshness', () => {
     expect(canAnalyze({ ...live, log_status: { ...logs, last_event_at: 1030 } })).toBe(true)
   })
 
+  it('explains an unbound opening without enabling live features or losing the event clock', () => {
+    const opening = { ...logs, status: 'waiting', wait_reason: 'perspective' }
+    const html = renderToStaticMarkup(React.createElement(LogHealth, { online: true, logs: opening, pure: true }))
+    expect(html).toContain('data-log="waiting"')
+    expect(html).toContain('已读到对局 · 等待确认己方')
+    expect(html).toMatch(/服务已连接 · 最近事件 [\d:]+/)
+    expect(html).not.toMatch(/等待对局|战术建议/)
+    expect(canAnalyze({ ...live, log_status: opening })).toBe(false)
+    expect(render(true, opening)).toContain('战术建议已暂停')
+    vi.advanceTimersByTime(30_000)
+    expect(render(true, opening)).toContain('日志已停滞')
+    expect(render(true, opening)).not.toContain('等待确认己方')
+  })
+
+  it('requires an explicit, connected perspective wait with a timestamp', () => {
+    const opening = { ...logs, status: 'waiting', wait_reason: 'perspective' }
+    expect(render(false, opening)).toContain('服务离线 · 日志未连接')
+    for (const change of [{ connected: false }, { last_event_at: null }, { wait_reason: undefined },
+      { wait_reason: 'other' }, { status: 'live' }, { status: 'error' }, { status: 'stale' }]) {
+      expect(render(true, { ...opening, ...change })).not.toContain('等待确认己方')
+    }
+    expect(render(true, { ...opening, wait_reason: undefined })).toContain('等待对局')
+  })
+
   it.each(['waiting', 'disconnected', 'error', 'stale'])('blocks shortcuts and suggestions when %s', status => {
     const log_status = { ...logs, status }
     expect(canAnalyze({ ...live, log_status })).toBe(false)

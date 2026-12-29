@@ -1034,6 +1034,36 @@ async def test_poll_serializes_split_lines_and_resets_after_rotation(power):
     (newer / "Power.log").touch()
     await logs.poll()
     assert logs.status()["status"] == "waiting" and logs.last_event_at is None
+    assert "wait_reason" not in logs.status()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary, expected", [
+    (record("RESET_GAME"), "waiting"),
+    (record("TAG_CHANGE Entity=1 tag=STATE value=COMPLETE"), "waiting"),
+    ("D 01:02:04.0000000 ================== Start Spectator Game\n", "waiting"),
+    (record("Player EntityID=bad"), "error"),
+])
+async def test_perspective_wait_does_not_outlive_an_unbound_game(power, boundary, expected):
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter())
+    append_log(power, *opening())
+    await logs.poll()
+    assert logs.status()["wait_reason"] == "perspective"
+    append_log(power, boundary)
+    await logs.poll()
+    assert logs.status()["status"] == expected
+    assert "wait_reason" not in logs.status()
+
+
+@pytest.mark.asyncio
+async def test_stale_opening_does_not_report_a_perspective_wait(power):
+    logs = LiveLogs(HearthstoneLogWatcher(), StreamingStateAdapter(), LogModeAdapter())
+    append_log(power, *opening())
+    old = time.time() - STALE_AFTER_SECONDS - 10
+    os.utime(power, (old, old))
+    await logs.poll()
+    assert logs.status()["status"] == "stale"
+    assert "wait_reason" not in logs.status()
 
 
 @pytest.mark.asyncio
@@ -1042,10 +1072,13 @@ async def test_waits_for_local_action_and_quarantines_a_bad_game_until_next_star
     power.write_bytes("".join(opening()).encode())
     await logs.poll()
     assert logs.status()["status"] == "waiting"
+    assert logs.status()["wait_reason"] == "perspective"
+    assert logs.adapter.deck_unavailable and not logs.adapter.state.hand
     with power.open("ab") as handle:
         handle.write("".join(local_action()).encode())
     await logs.poll()
     assert logs.status()["status"] == "live"
+    assert "wait_reason" not in logs.status()
     with power.open("ab") as handle:
         handle.write(record("Player EntityID=bad").encode())
     await logs.poll()
