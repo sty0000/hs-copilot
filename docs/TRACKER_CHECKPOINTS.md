@@ -1,6 +1,6 @@
 # 用同一份日志核对构筑记牌
 
-[verify_tracker_checkpoints.py](../backend/scripts/verify_tracker_checkpoints.py) 面向有独立标注的本地回放。它通过 LiveLogs 和悬浮窗使用的状态快照核对计数、公开出牌顺序和结算通知。它只读指定的两个文件，在内存中运行纯记牌。无需启动游戏、桌面端、数据库、网络服务或模型。
+[verify_tracker_checkpoints.py](../backend/scripts/verify_tracker_checkpoints.py) 面向有独立标注的本地回放。它通过 LiveLogs 和悬浮窗使用的状态快照核对计数、对方匿名手牌槽位、公开出牌顺序和结算通知。它只读指定的两个文件，在内存中运行纯记牌。无需启动游戏、桌面端、数据库、网络服务或模型。
 
 ## 运行
 
@@ -29,6 +29,12 @@ $folder = Read-Host '输入本地回放目录'
     {"line": 612, "phase": "perspective", "has_snapshot": false},
     {"line": 1010, "phase": "live", "turn": 2,
      "own_hand": 4, "own_deck": 26, "opponent_hand": 3, "opponent_deck": 26,
+     "hand_order_known": true,
+     "hand_slots": [
+       {"turns": 1, "arrival": "opening", "source": "deck"},
+       {"turns": 1, "arrival": 1, "source": "deck"},
+       {"turns": 0, "arrival": null, "source": "generated"}
+     ],
      "own_played_count": 0, "opponent_played_count": 1,
      "plays": [{"side": "opponent", "turn": 1}]},
     {"line": 8888, "phase": "finished"}
@@ -40,12 +46,16 @@ $folder = Read-Host '输入本地回放目录'
 - `lines` 是完整文件的物理行数。使用 UTF-8，允许 BOM 和 CRLF。最后一行必须换行。文件至少包含一条原生 GameState 创建对局记录。行数不能唯一标识文件，留存原始配对。
 - `line` 从 1 开始，检查处理完该行后的状态。行号严格递增，至少有一个检查点在开局记录或之后。出牌按动作块结尾标注。每个检查点至少提供一项预期。无法独立确认的字段直接省略，不能用零填空。
 - `phase` 可取 `waiting`（尚无可用对局）、`perspective`（已读到对局，等待确认己方）、`live`（同步）、`finished`（结束）。`has_snapshot` 单独核对数量快照是否可见。回合从 1 开始，数量可以为零。
+- 对方手牌有数量快照时，可用 `hand_order_known` 核对是否已确认完整位置。仅在能独立确认每个槽位时填写 `hand_slots`，从左到右列出全部手牌。位置未知时省略这个列表。确认空手可写 `[]`，此时 `hand_order_known` 为 `false`。
+- 各槽位只填三项。`turns` 是已观察的持有回合数，`source` 可取 `deck`（抽取）、`returned`（回手）、`generated`（生成）或 `unknown`（来源未知）。`arrival` 用 `"opening"` 表示换牌完成时在手，包括换入的牌。正常入手写对局回合正整数，双方每换边一次回合号加一。明确应显示未知时写 `null`，不要用持有时长推算入手时间。
 - `plays` 按该局至此的可见出牌顺序，只标 `me` 或 `opponent` 和回合。同一方在同一回合打出的两张牌对调时，此项无法区分。不确定完整顺序时可只标总数。不要标注任何隐藏身份。
 - `outcomes` 按整份文件的结算通知顺序填写，包括最后一个检查点之后的结算。没有结算填空数组。可用 `win`、`loss`、`tie`、`spectator` 或 `unknown`。只有明确应显示未知才写 `unknown`。确认有一次结算但没有胜负依据时该项写 `null`，仍核对次数，结果不计分。
 
 ## 怎样读报告
 
-工具从文件首行开始，分别按检查点间隔整批投递和逐行投递。每到一个检查点，两次回放都要一致，包括未标注的上述公开字段。整批结果与独立标注逐项比较，两个投递方式只记一次分。一次完整出牌顺序算一项。出现批次差异时，单项匹配也不能判定该场景通过。
+工具从文件首行开始，分别按检查点间隔整批投递和逐行投递。每到一个检查点，两次回放都要一致，包括未标注的上述公开字段。若位置未知，仍比对两次回放中每种匿名入手、时长与来源组合的张数，忽略次序。
+
+整批结果与独立标注逐项比较，两个投递方式只记一次分。一次完整出牌顺序和一份完整槽位列表各算一项。位置未确认的非空手牌不能按序通过，已标注的槽位错位计为错误，缺少位置或已知入手证据计为缺报。出现批次差异时，单项匹配也不能判定该场景通过。
 
 | 报告字段 | 含义 |
 |---|---|

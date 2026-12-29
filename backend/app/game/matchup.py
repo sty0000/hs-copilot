@@ -68,6 +68,10 @@ class MatchupEvidence:
         if self._early_offer:
             self._classes = {}
 
+    @property
+    def opening_turn(self) -> bool:
+        return self._turn_one and not self._closed
+
     def first_player(self, entity: int, value: int) -> None:
         if value == 1:
             self._first.add(entity)
@@ -76,7 +80,7 @@ class MatchupEvidence:
 
     def confirms_opening_starter(self, entity: int) -> bool:
         """Require an explicit first turn and an unrevoked first-player tag."""
-        return self._turn_one and not self._closed and not self._conflict and self._first == {entity}
+        return self.opening_turn and not self._conflict and self._first == {entity}
 
     def mulligan(self, adapter: StreamingStateAdapter) -> None:
         # Freeze before local perspective is necessarily known. Hero swaps,

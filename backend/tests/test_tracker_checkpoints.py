@@ -8,6 +8,7 @@ from test_confirmed_plays import END, move, start
 from test_early_plays import early_plays
 from test_live_logs import entity, local_action, opening, record
 from test_live_outcomes import COMPLETE, tag
+from test_public_zone_counts import position
 
 
 @pytest.fixture
@@ -66,6 +67,107 @@ def test_unavailable_zero_and_contradicted_count_are_distinct(check):
     assert report["batch_differences"] == 0
 
 
+FIRST_SEEN = {"turns": 0, "source": "unknown", "arrival": None}
+DRAWN = {"turns": 0, "source": "deck", "arrival": 3}
+
+
+def test_anonymous_positions_follow_reordering_and_require_a_snapshot(check):
+    bound = opening() + local_action()
+    drawn = bound + [move(5, "HAND"), position(4, 2), position(5, 1)]
+    swapped = drawn + [position(4, 1), position(5, 2)]
+    lines = swapped + [move(4, "PLAY"), move(5, "PLAY")]
+    raw = "".join(lines).encode()
+    rc, report = check(raw, [
+        {"line": len(bound), "hand_order_known": False},
+        {"line": len(drawn), "hand_order_known": True, "hand_slots": [DRAWN, FIRST_SEEN]},
+        {"line": len(swapped), "hand_slots": [FIRST_SEEN, DRAWN]},
+        {"line": len(lines), "hand_slots": [], "hand_order_known": False},
+    ])
+    assert rc == 0 and report["matched"] == 6
+    rc, report = check(raw, [
+        {"line": len(opening()), "hand_slots": []},
+        {"line": len(bound), "hand_slots": [FIRST_SEEN], "hand_order_known": True},
+        {"line": len(drawn), "hand_slots": [FIRST_SEEN, DRAWN]},
+        {"line": len(swapped), "hand_slots": [{**FIRST_SEEN, "arrival": 3}, DRAWN]},
+        {"line": len(lines), "hand_slots": [FIRST_SEEN]},
+    ])
+    assert rc == 1 and report["wrong"] == 1 and report["missing"] == 5
+    assert report["issues"][3] == {"line": len(drawn), "field": "hand_slots", "kind": "wrong"}
+    assert check(raw, [{"line": len(bound), "hand_slots": []}])[1]["wrong"] == 1
+    assert check(raw, [{"line": len(bound) + 1, "hand_slots": [FIRST_SEEN]}])[1]["wrong"] == 1
+    assert check(raw, [{"line": len(drawn), "hand_slots": [FIRST_SEEN, FIRST_SEEN]}])[1]["wrong"] == 1
+    assert check(raw, [{"line": len(drawn), "hand_slots": [DRAWN, DRAWN]}])[1]["missing"] == 1
+
+
+def test_verified_opening_and_t1_draw_are_different(check):
+    from test_mulligan_tracking import offer, send
+
+    lines = opening()
+    lines[2] = record("    tag=TURN value=1")
+    lines.extend([
+        *entity(7, "", CONTROLLER=2, ZONE="HAND"), *entity(8, "", CONTROLLER=2, ZONE="HAND"),
+        record("TAG_CHANGE Entity=2 tag=MULLIGAN_STATE value=INPUT"),
+        record("TAG_CHANGE Entity=3 tag=MULLIGAN_STATE value=INPUT"),
+        *offer(1, 3, (6, 7, 8)), send(1),
+        record("TAG_CHANGE Entity=2 tag=MULLIGAN_STATE value=DONE"),
+        record("TAG_CHANGE Entity=3 tag=MULLIGAN_STATE value=DONE"),
+        move(5, "HAND"), position(4, 1), position(5, 2),
+    ])
+    slots = [{**FIRST_SEEN, "arrival": "opening"}, {**DRAWN, "arrival": 1}]
+    point = {"line": len(lines), "turn": 1, "opponent_hand": 2, "hand_slots": slots}
+    raw = "".join(lines).encode()
+    assert check(raw, [point])[0] == 0
+    slots[0] = {**FIRST_SEEN, "arrival": 1}
+    assert check(raw, [point])[1]["wrong"] == 1
+
+
+@pytest.mark.parametrize("ordered", [True, False])
+def test_batch_comparison_includes_unlabelled_slots(check, monkeypatch, ordered):
+    original = audit.Replay.flush
+
+    async def flush(self):
+        count = len(self.batch.lines)
+        await original(self)
+        if count > 1:
+            self.adapter.instances.cards[4].source = "returned"
+
+    monkeypatch.setattr(audit.Replay, "flush", flush)
+    lines = opening() + local_action() + ([position(4, 1)] if ordered else [])
+    rc, report = check("".join(lines).encode(), [{"line": len(lines), "opponent_hand": 1}])
+    assert rc == 1 and report["batch_differences"] == 1
+    assert report["issues"] == [{"field": "hand_slots", "line": len(lines), "kind": "batch_difference"}]
+
+
+def test_conflicting_show_cannot_prove_a_return_time_in_either_batch(check):
+    lines = opening() + [record("SHOW_ENTITY - Updating Entity=4 CardID=PRIVATE"),
+                         record("    tag=ZONE value=PLAY"), record("    tag=ZONE value=HAND"),
+                         *local_action(), position(4, 1)]
+    expected = [{"line": len(lines), "hand_slots": [FIRST_SEEN]}]
+    assert check("".join(lines).encode(), expected)[0] == 0
+
+
+def test_unordered_batch_comparison_ignores_order_but_not_multiplicity(check, monkeypatch):
+    original = audit.Replay.flush
+    change_count = False
+
+    async def flush(self):
+        count = len(self.batch.lines)
+        await original(self)
+        if count > 1:
+            cards = self.adapter.instances.cards
+            cards[4] = cards.pop(4)
+            if change_count:
+                cards[4].source = "deck"
+
+    monkeypatch.setattr(audit.Replay, "flush", flush)
+    lines = opening() + local_action() + [move(5, "HAND"), *entity(7, "", CONTROLLER=1, ZONE="HAND")]
+    raw = "".join(lines).encode()
+    point = [{"line": len(lines), "hand_order_known": False, "opponent_hand": 3}]
+    assert check(raw, point)[0] == 0
+    change_count = True
+    assert check(raw, point)[1]["batch_differences"] == 1
+
+
 def test_spectator_marker_before_create_is_not_stripped(check):
     lines = ["D 01:01:00.0000000 ================== Start Spectator Game\n",
              *opening(), *local_action(), tag(3, "WON"), COMPLETE]
@@ -82,6 +184,18 @@ def test_spectator_marker_before_create_is_not_stripped(check):
     [{"line": 1, "has_snapshot": 1}], [{"line": 1, "phase": "PRIVATE"}],
     [{"line": 1, "own_hand": 1, "PRIVATE": 1}],
     [{"line": 1, "plays": [{"turn": 1, "side": "opponent", "card_id": "PRIVATE"}]}],
+    [{"line": 1, "hand_slots": [{**DRAWN, "card_id": "PRIVATE"}]}],
+    [{"line": 1, "hand_slots": [{**DRAWN, "turns": -1}]}],
+    [{"line": 1, "hand_slots": [{**DRAWN, "source": "PRIVATE"}]}],
+    [{"line": 1, "hand_slots": [{**DRAWN, "arrival": False}]}],
+    [{"line": 1, "hand_slots": [{**DRAWN, "arrival": 0}]}],
+    [{"line": 1, "hand_slots": [{"turns": 0, "source": "deck"}]}],
+    [{"line": 1, "hand_slots": [DRAWN], "opponent_hand": 0}],
+    [{"line": 1, "hand_slots": [DRAWN], "turn": 1}],
+    [{"line": 1, "hand_slots": [DRAWN, {**DRAWN, "arrival": "opening"}]}],
+    [{"line": 1, "hand_slots": [DRAWN], "hand_order_known": False}],
+    [{"line": 1, "hand_slots": [], "has_snapshot": False}],
+    [{"line": 1, "hand_slots": [], "hand_order_known": True}],
 ])
 def test_invalid_checkpoint_is_not_scored(check, points):
     assert check("".join(opening()).encode(), points)[0] == 2
