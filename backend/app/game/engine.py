@@ -21,7 +21,7 @@ from .matchup import MatchupEvidence
 from .players import LivePlayers
 from .tracker import TrackerCounters
 from .powerlog import KEYWORDS as POWER_KEYWORDS, LOG_RECORD, PARSE_ERRORS, initial_tags
-from .powerlog import SPECTATOR_EXITS, spectator_marker
+from .powerlog import SPECTATOR_EXITS, check_power_fields, spectator_marker
 
 _STARTER_TAGS = {"FIRST_PLAYER", str(int(T.FIRST_PLAYER))}
 _REQUIRE_ENTITY = _STARTER_TAGS | {"CONTROLLER", str(int(T.CONTROLLER))}
@@ -677,7 +677,7 @@ class StreamingStateAdapter:
     def apply(self, event: dict[str, Any] | str, log_name: str = "Power.log") -> GameState:
         try:
             if isinstance(event, str) and log_name.lower() == "power.log":
-                self.consume_power_line(event)
+                self._consume_power_line(event, manual=True)
             else:
                 self._apply_event(self._parse_line(event) if isinstance(event, str) else event)
         finally:
@@ -689,21 +689,29 @@ class StreamingStateAdapter:
 
     def consume_power_line(self, line: str) -> bool:
         """Return whether a game event was consumed, excluding duplicated task-list records."""
+        return self._consume_power_line(line, manual=False)
+
+    def _consume_power_line(self, line: str, *, manual: bool) -> bool:
         line = line.lstrip("\ufeff").rstrip("\r\n")
         if (marker := spectator_marker(line)) is not None:
             self.reset(spectating=marker not in SPECTATOR_EXITS)
+            self._awaiting_create = True
             return False
         if self._spectating:
             return False
         record = LOG_RECORD.match(line)
         if not record:
-            event = self._parse_line(line)
-            if self._hslog_parser is not None and event.get("type") in _GAME_ENDS:
-                return False  # A simplified event cannot settle a real game.
-            consumed = self._apply_event(event)
-            if consumed and self._hslog_parser is not None:
-                self.live_evidence.invalidate()
-            return consumed
+            if manual:
+                # Keep explicit simulation edits separate from the log cursor.
+                event = self._parse_line(line)
+                if self._hslog_parser is not None and event.get("type") in _GAME_ENDS:
+                    return False
+                return self._apply_event(event)
+            # Never reinterpret noise, JSON or compact replay events as a
+            # second game inside a native log, even between games or resets.
+            if self._hslog_parser is not None or self._awaiting_create or tokens.TIMESTAMP_RE.match(line.lstrip()):
+                return False
+            return self._apply_event(self._parse_line(line))
         if record["stream"] != "GameState":
             return False
         if record["method"] == "DebugPrintPower" and record["body"].strip() == "CREATE_GAME":
@@ -711,12 +719,18 @@ class StreamingStateAdapter:
             self.reset(str(self._game_number))
             self._hslog_parser = LogParser()
             self._hslog_parser._parsing_state.manager = self._players
-        if self._hslog_parser is None or self.parse_error:
+        if self._hslog_parser is None:
+            self._awaiting_create = True
+            return False
+        if self.parse_error:
             return False
         try:
             # hslog strips outer whitespace before matching opcodes. Our
             # explicit block boundaries must use the same spelling.
-            return self._apply_power_line(line.rstrip(), record["body"].rstrip(), record["method"])
+            body = record["body"].rstrip()
+            if record["method"] == "DebugPrintPower":
+                check_power_fields(body)
+            return self._apply_power_line(line.rstrip(), body, record["method"])
         except PARSE_ERRORS:
             # A damaged game cannot provide reliable recommendations. Never log the raw line.
             self.parse_error = True

@@ -13,6 +13,10 @@ $env:PYTHONPATH = 'backend'
 
 准备已获授权、停止写入的完整 Power.log 和对应的独立标注。保留观战标记、空行和前一局，不要剪掉开局前的内容。不要提交日志和私人标注。将两个文件放在同一个独立的本地目录，逐份配对运行。
 
+核对工具只接受原生日志。首个开局之前和最后一项标注之后也会校验。混入简化回放行或 JSON 边界时不评分。空行、带时间戳的普通启动消息和重复任务流可以保留。工具会拒绝格式损坏的实体、标签变更与结束记录，但无法证明日志从未丢行。
+
+实时记牌仍支持单独的简化回放。开始读取原生 GameState 后，简化指令不会改动本局或触发结算。观战退出或重置后等待下一次原生开局。区域或控制权标签残缺时按日志解析异常处理，下一局正常开局后恢复。
+
 ```powershell
 $folder = Read-Host '输入本地回放目录'
 .\.venv\Scripts\python.exe -B backend/scripts/verify_tracker_checkpoints.py --power (Join-Path $folder Power.log) --expected (Join-Path $folder expected.json)

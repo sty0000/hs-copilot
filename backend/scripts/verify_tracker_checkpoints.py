@@ -6,18 +6,20 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import sys
 from collections import Counter
 from pathlib import Path
 from typing import BinaryIO, Literal
 
+from hslog import tokens
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.game import StreamingStateAdapter
-from app.game.powerlog import LOG_RECORD
+from app.game.powerlog import LOG_RECORD, check_power_fields, spectator_marker
 from app.logs import LogModeAdapter
 from app.logs.live import LiveLogs
 from app.routes_phase3a import state_snapshot
@@ -197,6 +199,61 @@ def _missing(field, expected, actual):
     return True
 
 
+_NATIVE_POWER = {
+    "CREATE_GAME": tokens.CREATE_GAME_RE,
+    "RESET_GAME": tokens.RESET_GAME_RE,
+    "BLOCK_END": tokens.BLOCK_END_RE,
+    "ACTION_END": tokens.BLOCK_END_RE,
+    "GameEntity": tokens.GAME_ENTITY_RE,
+    "Player": tokens.PLAYER_ENTITY_RE,
+    "SHOW_ENTITY": tokens.SHOW_ENTITY_RE,
+    "CHANGE_ENTITY": tokens.CHANGE_ENTITY_RE,
+}
+_COMPACT_EVENT = re.compile(
+    r"(?:^|(?:^|\s)(?:type|event)=)(?:GAME_START|MATCH_START|CREATE_GAME|GAME_OVER|MATCH_END|GAME_END|"
+    r"TURN_START|BEGIN_TURN|TURN_BEGIN|PLAY_CARD|CARD_PLAYED|ATTACK|ATTACKED|DRAW|CARD_DRAWN|"
+    r"RETURN_TO_HAND|BOUNCE|SHUFFLE_INTO_DECK|SHUFFLE|GENERATE|FATIGUE|DAMAGE|HERO_DAMAGE)\b",
+    re.IGNORECASE,
+)
+
+
+def _check_native_line(line: str) -> bool:
+    """Validate input even outside labelled intervals. Return whether this is a game start."""
+    line = line.lstrip("\ufeff")
+    record = LOG_RECORD.match(line)
+    if not record:
+        if not line.strip() or spectator_marker(line) is not None:
+            return False
+        timestamp = tokens.TIMESTAMP_RE.match(line)
+        if not timestamp:
+            raise ValueError("non-native input")
+        message = timestamp[3].lstrip()
+        if message.startswith(("{", "GameState.")) or _COMPACT_EVENT.search(message):
+            raise ValueError("invalid native record")
+        return False
+    if record["stream"] != "GameState" or record["method"] != "DebugPrintPower":
+        return False
+    # hslog warns and continues on certain malformed packets. Never
+    # score a later good game as proof that such a file was complete.
+    body = record["body"].strip()
+    if not body:
+        raise ReplayError
+    opcode = body.split(maxsplit=1)[0]
+    try:
+        check_power_fields(body, strict=True)
+    except ValueError as exc:
+        raise ReplayError from exc
+    pattern = _NATIVE_POWER.get(opcode)
+    if opcode == "FULL_ENTITY":
+        pattern = (tokens.FULL_ENTITY_UPDATE_RE if body.startswith("FULL_ENTITY - Updating")
+                   else tokens.FULL_ENTITY_CREATE_RE)
+    elif opcode == "CHANGE_ENTITY" and body.endswith(" CardID="):
+        body += "UNKNOWN"  # Same explicit anonymous replacement as live tracking.
+    if pattern and not pattern.fullmatch(body):
+        raise ReplayError
+    return opcode == "CREATE_GAME"
+
+
 async def verify(stream: BinaryIO, expected: Expectations) -> dict:
     """Replay each interval as a single poll and as one poll per physical line."""
     whole, split = Replay(), Replay()
@@ -234,10 +291,8 @@ async def verify(stream: BinaryIO, expected: Expectations) -> dict:
         if not raw.endswith(b"\n"):
             raise ValueError("partial line")
         line = raw.rstrip(b"\r\n").decode("utf-8", errors="replace")
-        if not started:
-            record = LOG_RECORD.match(line.lstrip("\ufeff"))
-            started = bool(record and record["stream"] == "GameState"
-                           and record["method"] == "DebugPrintPower" and record["body"].strip() == "CREATE_GAME")
+        if _check_native_line(line):
+            started = True
         whole.batch.lines.append(line)
         split.batch.lines.append(line)
         await split.flush()
