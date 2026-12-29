@@ -48,6 +48,11 @@ export type PublicTracker = {
   secret_slots?: { candidates: Trigger[]; excluded: Trigger[] }[]
 }
 
+export function hasReferenceList(tracker: PublicTracker) {
+  const deck = tracker.remaining_deck
+  return !tracker.manual_reference && deck?.exact !== true && !!deck?.cards?.length
+}
+
 const probability = (value: number | null): value is number => value != null && Number.isFinite(value) && value >= 0 && value <= 1
 function odds(value: number | null) {
   if (!probability(value)) return '—'
@@ -315,6 +320,8 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   const faces = estimate ? { ...tracker.faces, ...Object.fromEntries(reference.cards.map(c => [c.card_id, c])) }
     : tracker.faces ?? {}
   const deck = manual ? undefined : tracker.remaining_deck
+  const referenceOnly = hasReferenceList(tracker)
+  const oddsColumns = !manual && !referenceOnly
   const cards = estimate ? reference.cards.map(c => ({ ...c, next_draw: null, within_draws: null })) : deck?.cards || []
   const name = (id: string) => faces[id]?.name || id
   const cost = (id: string) => faces[id]?.cost ?? Infinity
@@ -343,9 +350,9 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   const drawText = recent.map(e => name(e.card_id)).join('、')
   const drawCount = recentDrawCount(deck, recent)
   const rowStyle = (row: Odds, index: number) => ({
-    className: row.remaining === 0 ? 'depleted' : undefined,
+    className: !referenceOnly && row.remaining === 0 ? 'depleted' : undefined,
     'data-drawn': recent.some(e => e.card_id === row.card_id) || undefined,
-    'data-multiple': row.remaining > 1 || undefined,
+    'data-multiple': !referenceOnly && row.remaining > 1 || undefined,
     'data-cost-end': index + 1 < rows.length && cost(row.card_id) !== cost(rows[index + 1].card_id) || undefined,
   })
   function played(player: PublicPlay['side']) {
@@ -383,8 +390,9 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
     {(!opponentView || drawText) && event}
     {!opponentView && <details open className="deck-list" data-odds={visibleOdds || undefined}
       onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
-      <summary>剩余牌表{cards.length > 0 && ` · ${cards.length} 种`} {!visibleOdds && <small>{manual ? '本局手选 · 仅估算'
-        : !live ? '上次快照' : deck?.exact && !cards.length ? '牌库已空' : '牌表待核实'}</small>}</summary>
+      <summary>{referenceOnly ? '参考牌表' : '剩余牌表'}{!referenceOnly && cards.length > 0 && ` · ${cards.length} 种`}{' '}
+        {!visibleOdds && <small>{manual ? '本局手选 · 仅估算' : !live ? '上次快照'
+          : referenceOnly ? '逐牌数量待核实' : deck?.exact && !cards.length ? '牌库已空' : '牌表待核实'}</small>}</summary>
       <details className="deck-controls" key={playScope}>
         <summary title="牌表设置" aria-label="牌表设置"><SlidersHorizontal size={15} /></summary>
         <div className="deck-options">
@@ -411,7 +419,8 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
         {visibleOdds && explain && <p>从剩余 {cards.reduce((n, row) => n + row.remaining, 0)} 张中均匀抽取且不放回。
           下抽和未来 {count} 抽内分别表示下一张命中、从下一张起至少抽到一张该牌的概率。
           抽空为止，不计检索、置顶或洗入等效果。</p>}
-        <p><small>悬停查牌 · 点击展开{compact && rows.length > 0 && ' · 未标数量为 1 张'}</small></p>
+        <p><small>悬停查牌 · 点击展开{referenceOnly ? ' · ? 表示余量未知，核实后恢复数量和概率。'
+          : compact && rows.length > 0 && ' · 未标数量为 1 张'}</small></p>
       </details>
       {(temporary || unsaved || sessionOnly || volatileArt) && <p role="status">牌表设置仅本次生效。</p>}
       {rows.length > 0 && compact ? <>
@@ -423,7 +432,8 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
           {rows.map((row, index) => <li key={row.card_id} {...rowStyle(row, index)}>
             <span className="mana-cost">{faces[row.card_id]?.cost ?? '—'}</span>
             {inspector.label(row.card_id, name(row.card_id), 'deck', 1, faces[row.card_id]?.card_type)}
-            <b className={row.remaining === 1 ? 'single-copy' : undefined}>×{row.remaining}</b>
+            {referenceOnly ? <b role="img" aria-label="余量未知">?</b>
+              : <b className={row.remaining === 1 ? 'single-copy' : undefined}>×{row.remaining}</b>}
           </li>)}
         </ol>
         {visibleOdds && <div className="copy-odds" title="按每种牌的剩余张数，显示均匀不放回抽取时至少抽中一张的概率">
@@ -433,10 +443,11 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
           </span>)}
         </div>}
       </> : rows.length > 0 ? <div className="deck-scroll">
-        <table><thead><tr><th>费用</th><th>卡牌</th><th>余</th>{!manual && <><th>下抽</th><th>{count} 抽内</th></>}</tr></thead>
+        <table><thead><tr><th>费用</th><th>卡牌</th><th>余</th>{oddsColumns && <><th>下抽</th><th>{count} 抽内</th></>}</tr></thead>
           <tbody>{rows.map((row, index) => <tr key={row.card_id} {...rowStyle(row, index)}>
             <td>{faces[row.card_id]?.cost ?? '—'}</td><td>{inspector.label(row.card_id, name(row.card_id))}</td>
-            <td>×{row.remaining}</td>{!manual && <><td>{visibleOdds ? odds(row.next_draw) : '—'}</td>
+            {referenceOnly ? <td aria-label="余量未知">?</td> : <td>×{row.remaining}</td>}
+            {oddsColumns && <><td>{visibleOdds ? odds(row.next_draw) : '—'}</td>
             <td>{visibleOdds ? odds(within(row)) : '—'}</td></>}
           </tr>)}</tbody>
         </table>

@@ -155,7 +155,7 @@ function DeckStatus({ data }: SetupProps) {
       : perspectiveWait(phase, logs) ? '确认己方后再核对余牌和抽牌概率。'
       : phase !== 'live' ? '等待日志同步和有效对局。'
       : deck.unknown_transfer ? '转手的牌尚未确认，暂停逐牌计数和概率。核实后自动恢复。'
-      : '等待换牌结束、有效行动选项及可核实的牌库数量。'}</p>}
+      : '换牌结束并收到行动选项后，仍需核对牌库组成。核实后恢复逐牌数量和概率。'}</p>}
   </>
 }
 
