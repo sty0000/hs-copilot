@@ -48,6 +48,23 @@ it('reports incomplete mappings by copy, with recovery steps and no raw log path
   expect(render(null)).toContain('8765')
 })
 
+it('stops showing stale-log repairs and exact odds after the last game ends', () => {
+  vi.useFakeTimers()
+  const logs = { ...data.logs, last_event_at: 1000, ended: true }
+  const deck = { received: 30, expected: 30, mapped: 30, missing: 0, ambiguous: 0, complete: true, exact: true }
+  for (const now of [1000_000, 1030_000]) {
+    vi.setSystemTime(now)
+    const page = render({ ...data, logs, deck })
+    expect(page).toContain('本局已结束 · 等待下一局')
+    expect(page).toMatch(/最近事件 [\d:]+/)
+    expect(page).toContain('精确概率暂停')
+    expect(page).not.toMatch(/已停滞|检查日志是否仍在写入|精确概率可用/)
+  }
+  expect(render({ ...data, logs: { ...logs, status: 'error' } })).toContain('读取异常')
+  expect(render({ ...data, logs: { ...logs, connected: false } })).toContain('未连接')
+  expect(render({ ...data, logs: { ...logs, ended: false } })).toContain('请检查日志是否仍在写入')
+})
+
 it('distinguishes live exact data from a stale or disconnected log', () => {
   const complete = { ...data, deck: { received: 40, expected: 40, mapped: 40, missing: 0, ambiguous: 0, complete: true, exact: true } }
   expect(render(complete)).toContain('精确概率可用')

@@ -55,6 +55,34 @@ async def test_only_bound_unambiguous_playstate_at_confirmed_end(power, bound, t
 
 
 @pytest.mark.asyncio
+async def test_game_end_is_distinct_from_log_age_and_clears_on_next_opening(power, monkeypatch):
+    results = []
+    logs = consumer(results)
+    logs.adapter.tracker_only = True
+    power.write_text("".join([*opening(), *local_action(), tag(3, "WON")]), encoding="utf8")
+    await logs.poll()
+    assert "ended" not in logs.status()  # A player tag alone does not close a game.
+    with power.open("a", encoding="utf8") as stream:
+        stream.write(COMPLETE)
+    await logs.poll()
+    status = logs.status()
+    assert status["status"] == "live" and status["ended"] is True
+    with monkeypatch.context() as clock:
+        clock.setattr("app.logs.live.time.time", lambda: status["last_event_at"] + status["stale_after_seconds"])
+        assert logs.status() == {**status, "status": "stale"}
+        clock.setattr(logs, "_connected", False)
+        assert "ended" not in logs.status()
+        clock.setattr(logs, "_connected", True)
+        clock.setattr(logs.adapter, "parse_error", True)
+        assert "ended" not in logs.status()
+    with power.open("a", encoding="utf8") as stream:
+        stream.writelines([*opening(), *local_action()])
+    await logs.poll()
+    assert logs.status()["status"] == "live" and "ended" not in logs.status()
+    assert [outcome for _, outcome in results] == ["win"]
+
+
+@pytest.mark.asyncio
 async def test_power_clock_survives_restart_and_replay_of_second_game_alone(power):
     first = "".join(opening() + local_action() + [tag(3, "WON"), COMPLETE])
     second = first.replace("01:02:03", "01:12:45").replace("WON", "LOST")
