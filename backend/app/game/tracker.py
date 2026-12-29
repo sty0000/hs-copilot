@@ -21,24 +21,35 @@ class TrackerCounters:
         self.deaths: list[tuple[int | None, str, str | None]] = []
         self.returns: list[tuple[int | None, str, str | None, str]] = []
         self.enemy_fatigue = 0
-        self.secrets: dict[int, set[str]] = {}
+        # Keep non-quest effects in the existing analysis safety gate. None
+        # means a public non-secret effect, {} an untested anonymous slot.
+        self.secrets: dict[int, dict[str, int] | None] = {}
 
     def start_turn(self, turn: int, *, numbered: bool = True) -> None:
         confirmed = turn if numbered and turn > 0 else None
+        if self.numbered_turn is not None and (confirmed is None or confirmed < self.numbered_turn):
+            for evidence in self.secrets.values():
+                if evidence is not None:
+                    evidence.clear()
         if self.numbered_turn != confirmed:
             self.numbered_turn = confirmed
             self.turn_started = time.monotonic() if confirmed is not None else None
 
-    def secret(self, eid: int, active: bool) -> None:
-        if active:
-            self.secrets.setdefault(eid, set())
-        else:
+    def secret(self, eid: int, active: bool, *, other_effect: bool = False) -> None:
+        if not active:
             self.secrets.pop(eid, None)
+        elif other_effect:
+            self.secrets[eid] = None
+        elif self.secrets.get(eid) is None:
+            self.secrets[eid] = {}
 
-    def exclude(self, trigger: str) -> None:
-        # With multiple slots we cannot attribute an interaction to one of them.
-        if len(self.secrets) == 1 and trigger in {"spell", "minion"}:
-            next(iter(self.secrets.values())).add(trigger)
+    def single_secret(self) -> dict[str, int] | None:
+        candidates = [row for row in self.secrets.values() if row is not None]
+        return candidates[0] if len(candidates) == 1 else None
+
+    def secret_revision(self) -> tuple:
+        return tuple((eid, tuple(sorted(row.items())) if row is not None else None)
+                     for eid, row in self.secrets.items())
 
     def snapshot(self, adapter: StreamingStateAdapter) -> dict:
         state = adapter.state
@@ -83,7 +94,7 @@ class TrackerCounters:
             "held_cards": held_cards,
             "secret_slots": [
                 {"candidates": [key for key in TRIGGERS if key not in excluded],
-                 "excluded": sorted(excluded)}
-                for excluded in self.secrets.values()
+                 "excluded": sorted(excluded), "excluded_at": excluded.copy()}
+                for excluded in self.secrets.values() if excluded is not None
             ],
         }

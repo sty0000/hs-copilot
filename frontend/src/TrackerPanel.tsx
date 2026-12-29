@@ -16,6 +16,11 @@ const sources = { deck: '抽取', returned: '回手', generated: '生成', unkno
 type HeldCard = { turns: number; source: keyof typeof sources; arrival?: 'opening' | number }
 const triggers = { spell: '施法必触发', minion: '下怪必触发', attack: '攻击相关', other: '其他' }
 type Trigger = keyof typeof triggers
+type SecretSlot = {
+  candidates: Trigger[]
+  excluded: Trigger[]
+  excluded_at?: { spell?: number; minion?: number }
+}
 export type PublicTracker = {
   has_snapshot?: boolean
   turn_number?: number | null
@@ -45,7 +50,7 @@ export type PublicTracker = {
   death_history?: HistoryEntry[]
   return_history?: BoardReturn[]
   graveyard_history?: GraveyardMove[]
-  secret_slots?: { candidates: Trigger[]; excluded: Trigger[] }[]
+  secret_slots?: SecretSlot[]
 }
 
 const probability = (value: number | null): value is number => value != null && Number.isFinite(value) && value >= 0 && value <= 1
@@ -65,6 +70,25 @@ function arrivalLabel({ arrival, turns }: HeldCard, current?: number | null) {
   if (arrival === 'opening') return turns === current - 1 ? '起手' : null
   return typeof arrival === 'number' && Number.isSafeInteger(arrival) && arrival > 0 &&
     arrival <= current && turns === current - arrival ? `T${arrival}` : null
+}
+
+function secretSummary(slot: SecretSlot, current?: number | null) {
+  if (!Array.isArray(slot.candidates) || !Array.isArray(slot.excluded)) return '待确认'
+  const candidates = [...new Set(slot.candidates)].filter(t => Object.keys(triggers).includes(t))
+  const excluded = [...new Set(slot.excluded)].filter((t): t is 'spell' | 'minion' =>
+    (t === 'spell' || t === 'minion') && !candidates.includes(t))
+  const evidence = excluded.map(t => {
+    const at = slot.excluded_at?.[t]
+    if (current == null || !Number.isSafeInteger(current) || typeof at !== 'number' ||
+        !Number.isSafeInteger(at) || at < 1 || at > current) return null
+    return ` · T${at} ${t === 'spell' ? '施法' : '下怪'}未触发`
+  })
+  return <>
+    {candidates.map(t => triggers[t]).join(' / ')}
+    {evidence.some(Boolean)
+      ? excluded.map((t, i) => <small key={t}><br />已排除 {triggers[t]}{evidence[i]}</small>)
+      : excluded.length > 0 && <small> 已排除 {excluded.map(t => triggers[t]).join('、')}</small>}
+  </>
 }
 
 function recentDrawCount(deck: PublicTracker['remaining_deck'], draws: DrawEvent[]) {
@@ -458,8 +482,7 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
         <small>{sources[slot.source] || sources.unknown}</small>
       </li>)}</ol>
     </div>}
-    {secret_slots.map((slot, index) => <p key={index}>奥秘候选 {index + 1} · {slot.candidates.map(t => triggers[t]).join(' / ')}
-      {!!slot.excluded.length && <small> 已排除 {slot.excluded.map(t => triggers[t]).join('、')}</small>}
+    {secret_slots.map((slot, index) => <p key={index}>奥秘候选 {index + 1} · {secretSummary(slot, tracker.turn_number)}
     </p>)}
     {opponentView && <OpponentPlays plays={plays.opponent} faces={tracker.faces} inspector={inspector} />}
     <details onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>

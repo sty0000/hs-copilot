@@ -181,6 +181,37 @@ describe('public overlay', () => {
     expect(html(false)).not.toContain('01:19')
   })
 
+  it('keeps anonymous secret evidence on short separate lines and preserves legacy labels', () => {
+    const slot = { candidates: ['attack', 'other'], excluded: ['minion', 'spell'] }
+    const page = html(true, { turn_number: 100, secret_slots: [
+      { ...slot, excluded_at: { spell: 3, minion: 100 } }, slot,
+    ] })
+    const lines = [...page.matchAll(/<small><br\s*\/>已排除 ([^<]+)<\/small>/g)].map(m => m[1])
+    expect(lines).toEqual(['下怪必触发 · T100 下怪未触发', '施法必触发 · T3 施法未触发'])
+    expect(page).toContain('奥秘候选 2 · 攻击相关 / 其他<small> 已排除 下怪必触发、施法必触发</small>')
+  })
+
+  it('ignores conflicting, duplicate, unexcluded and private secret data', () => {
+    const page = html(true, { turn_number: 5, secret_slots: [{
+      candidates: ['spell', 'other', 'PRIVATE', 'constructor'],
+      excluded: ['spell', 'PRIVATE', 'attack', 'minion', 'minion'], card_id: 'HIDDEN',
+      excluded_at: { spell: 2, minion: 3, attack: 4, PRIVATE: 1, entity_id: 'HIDDEN' },
+    }, { candidates: ['other'], excluded: [], excluded_at: { spell: 1 } }] })
+    expect(page).not.toMatch(/PRIVATE|HIDDEN|constructor|已排除 施法|攻击相关|施法未触发/)
+    expect(page.match(/已排除 下怪必触发 · T3 下怪未触发/g)).toHaveLength(1)
+  })
+
+  it('requires valid nonfuture secret evidence and a confirmed tracker turn', () => {
+    const render = (turn_number, spell) => html(true, { turn_number, secret_slots: [
+      { candidates: ['other'], excluded: ['spell'], excluded_at: { spell } },
+    ] })
+    for (const invalid of [undefined, null, 0, -1, 2.5, '3', Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(render(invalid, 1)).not.toContain('未触发')
+      expect(render(5, invalid)).not.toContain('未触发')
+    }
+    expect(render(5, 6)).toContain('已排除 施法必触发</small>')
+  })
+
   it('shows confirmed plays newest first without merging copies or guessing the opening turn', () => {
     const play_history = Object.freeze([
       { turn: null, side: 'me', card_id: 'A' },
