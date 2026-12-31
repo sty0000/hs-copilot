@@ -777,11 +777,18 @@ def test_opponent_known_deck_privacy_and_transform_cleanup():
     assert "PRIVATE_LEAK" not in json.dumps(snap_mid)
     feed(adapter, record("    tag=ZONE value=HAND"), record("BLOCK_END"))
 
-    # 202: SHOW_ENTITY with ZONE=DECK + REVEALED=1 + SUPPRESS_MILL_ANIMATION=1 -> must be suppressed!
+    # 202: SHOW_ENTITY split across poll right after ZONE=DECK + REVEALED=1 BEFORE SUPPRESS_MILL_ANIMATION=1!
     feed(
         adapter,
-        *show(202, "SUPPRESSED_CARD", CONTROLLER=2, ZONE="DECK", REVEALED=1, SUPPRESS_MILL_ANIMATION=1),
+        record("SHOW_ENTITY - Updating Entity=202 CardID=SUPPRESSED_CARD"),
+        record("    tag=CONTROLLER value=2"),
+        record("    tag=ZONE value=DECK"),
+        record("    tag=REVEALED value=1"),
     )
+    snap_mid_suppressed = state_snapshot(adapter, modes)
+    assert snap_mid_suppressed["live_tracker"]["opponent_known_deck"] == []
+    assert "SUPPRESSED_CARD" not in json.dumps(snap_mid_suppressed)
+    feed(adapter, record("    tag=SUPPRESS_MILL_ANIMATION value=1"), record("BLOCK_END"))
     assert state_snapshot(adapter, modes)["live_tracker"]["opponent_known_deck"] == []
 
     # 203: Legitimate Start-of-Game reveal in DECK, then transformed via CHANGE_ENTITY -> clears stale name!
@@ -818,8 +825,11 @@ def test_deck_order_setaside_unknown_draw_bottom_and_empty_cleanup():
     assert lt1["deck_order"]["me"] == {"top": ["TLC_816"], "bottom": ["EDR_978"]}
     assert "shuffles_in" not in lt1["mechanic_counters"]["me"]  # Top/bottom placements don't count as shuffles!
 
-    # Unknown card (CardID="") drawn via bare TAG_CHANGE consumes top[0]; known bottom card drawn removes bottom!
+    # Non-top retrieval (entity 100 != top entity 341) must NOT pop TLC_816 from top!
     feed(adapter, change(100, "ZONE", "HAND"))
+    assert state_snapshot(adapter, modes)["live_tracker"]["deck_order"]["me"] == {"top": ["TLC_816"], "bottom": ["EDR_978"]}
+    # Drawing the actual top entity (341, even anonymously without SHOW_ENTITY) consumes top; drawing bottom consumes bottom!
+    feed(adapter, change(341, "ZONE", "HAND"))
     assert state_snapshot(adapter, modes)["live_tracker"]["deck_order"]["me"] == {"top": [], "bottom": ["EDR_978"]}
     feed(adapter, *show(343, "EDR_978", CONTROLLER=1, ZONE="HAND"))
     assert state_snapshot(adapter, modes)["live_tracker"]["deck_order"]["me"] == {"top": [], "bottom": []}
@@ -829,7 +839,6 @@ def test_deck_order_setaside_unknown_draw_bottom_and_empty_cleanup():
         adapter,
         *entity(344, "EDR_978", CONTROLLER=1, ZONE="DECK", CREATOR=342),
         change(101, "ZONE", "GRAVEYARD"),
-        change(341, "ZONE", "GRAVEYARD"),
         change(344, "ZONE", "GRAVEYARD"),
     )
     assert state_snapshot(adapter, modes)["live_tracker"]["deck_order"]["me"] == {"top": [], "bottom": []}
@@ -1027,4 +1036,4 @@ def test_codex_review_p2_fixes_flag_ahead_kindred_dr_summons_and_shuffles():
     a2.counters.clear_deck_order("opponent")
     for ch in "ABCDEFG":
         a2.counters.push_deck_order("opponent", "bottom", f"BOT_{ch}")
-    assert a2.counters.deck_order["opponent"]["bottom"] == [f"BOT_{ch}" for ch in "BCDEFG"]
+    assert [cid for _, cid in a2.counters.deck_order["opponent"]["bottom"]] == [f"BOT_{ch}" for ch in "BCDEFG"]

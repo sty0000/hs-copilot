@@ -304,7 +304,7 @@ class TrackerCounters:
         self.starship_pieces: dict[str, list[dict[str, Any]]] = {"me": [], "opponent": []}
         self.launched_starships: set[int] = set()
         self.opponent_known_deck: dict[int, str] = {}
-        self.deck_order: dict[str, dict[str, list[str]]] = {
+        self.deck_order: dict[str, dict[str, list[tuple[int | None, str]]]] = {
             "me": {"top": [], "bottom": []},
             "opponent": {"top": [], "bottom": []},
         }
@@ -396,36 +396,41 @@ class TrackerCounters:
             self.launched_starships.add(eid)
             self.starship_pieces[side].clear()
 
-    def push_deck_order(self, side: str, position: str, card_id: str) -> None:
+    def push_deck_order(self, side: str, position: str, card_id: str, entity_id: int | None = None) -> None:
         if position not in ("top", "bottom") or not card_id:
             return
+        if entity_id is not None:
+            for key in ("top", "bottom"):
+                self.deck_order[side][key] = [
+                    entry for entry in self.deck_order[side][key] if entry[0] != entity_id
+                ]
         bucket = self.deck_order[side][position]
         if position == "top":
-            bucket.insert(0, card_id)
+            bucket.insert(0, (entity_id, card_id))
         else:
-            bucket.append(card_id)
+            bucket.append((entity_id, card_id))
         if len(bucket) > 6:
             if position == "top":
                 del bucket[6:]
             else:
                 del bucket[:-6]
 
-    def consume_deck_leave(self, side: str, card_id: str | None = None, *, is_top_draw: bool = False) -> None:
+    def consume_deck_leave(self, side: str, entity_id: int | None = None, card_id: str | None = None) -> None:
         top = self.deck_order[side]["top"]
         bottom = self.deck_order[side]["bottom"]
+        if entity_id is not None:
+            for bucket in (top, bottom):
+                for idx, (eid, _) in enumerate(bucket):
+                    if eid == entity_id:
+                        bucket.pop(idx)
+                        return
         cid = card_id or None
         if cid:
-            if top and top[0] == cid:
-                top.pop(0)
-                return
-            if cid in top:
-                top.remove(cid)
-                return
-            if cid in bottom:
-                bottom.remove(cid)
-                return
-        elif is_top_draw and top:
-            top.pop(0)
+            for bucket in (top, bottom):
+                for idx, (eid, known_cid) in enumerate(bucket):
+                    if (entity_id is None or eid is None) and known_cid == cid:
+                        bucket.pop(idx)
+                        return
 
     def trim_deck_order(self, side: str, remaining_size: int) -> None:
         """Reconcile known top/bottom markers when remaining deck size shrinks below marker count."""
@@ -521,6 +526,7 @@ class TrackerCounters:
 
     def snapshot(self, adapter: StreamingStateAdapter) -> dict:
         adapter._flush_pending_starships()
+        adapter._flush_staged_deck_reveals()
         state = adapter.state
         held, ordered = adapter.opponent_hand_slots()
         counts = adapter.zone_counts()
@@ -628,7 +634,10 @@ class TrackerCounters:
             "active_effects": _active_effects(adapter) if visible else {"me": [], "opponent": []},
             "opponent_known_deck": opponent_known_deck if visible else [],
             "deck_order": {
-                side: {"top": list(self.deck_order[side]["top"]), "bottom": list(self.deck_order[side]["bottom"])}
+                side: {
+                    "top": [cid for _, cid in self.deck_order[side]["top"]],
+                    "bottom": [cid for _, cid in self.deck_order[side]["bottom"]],
+                }
                 for side in ("me", "opponent")
             } if visible else {"me": {"top": [], "bottom": []}, "opponent": {"top": [], "bottom": []}},
             "board_attack": [sum(max(0, card.attack) for card in side)

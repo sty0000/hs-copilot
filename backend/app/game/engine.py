@@ -599,7 +599,8 @@ class StreamingStateAdapter:
         self._last_active_turn_key: tuple[int | None, str] | None = None
         self._created_deck_shuffles: set[int] = set()
         self._pending_revealed_deck: dict[int, tuple[int, str]] = {}
-        self._prepare_saved_hand: dict[int, tuple[int, int | str | None, str | None, int | None, str, tuple[list[str], list[str]] | None]] = {}
+        self._staged_deck_reveals: dict[int, tuple[int, str]] = {}
+        self._prepare_saved_hand: dict[int, tuple[int, int | str | None, str | None, int | None, str, tuple[list[tuple[int | None, str]], list[tuple[int | None, str]]] | None]] = {}
         self._pending_starship_check: set[int] = set()
         self._active_inline_entity: int | None = None
         self._just_entered_play: set[int] = set()
@@ -687,6 +688,7 @@ class StreamingStateAdapter:
     def sync_revision(self) -> int:
         """Observe a batch atomically. Wall time and analysis output are not game changes."""
         self._flush_pending_starships()
+        self._flush_staged_deck_reveals()
         if self.log_health == "live" and self.log_valid_until is not None and time.time() >= self.log_valid_until:
             self.log_health = "stale"
         if self.state.game_over or not self.tracker_only:
@@ -1003,6 +1005,21 @@ class StreamingStateAdapter:
                 side = "me" if tags[T.CONTROLLER] == self._my_player_id else "opponent"
                 self.counters.launch_starship(side, eid)
 
+    def _flush_staged_deck_reveals(self) -> None:
+        if not self._staged_deck_reveals:
+            return
+        for eid, (ctrl, cid) in list(self._staged_deck_reveals.items()):
+            if eid == self._active_inline_entity:
+                continue
+            self._staged_deck_reveals.pop(eid, None)
+            tags = self._entity_tags.get(eid, {})
+            if (tags.get(T.ZONE) == Zone.DECK and tags.get(T.CONTROLLER) == ctrl
+                    and not tags.get(T.SUPPRESS_MILL_ANIMATION)):
+                if self._my_player_id is None:
+                    self._pending_revealed_deck[eid] = (ctrl, cid)
+                elif ctrl != self._my_player_id:
+                    self.counters.opponent_known_deck[eid] = cid
+
     def _capture_rewind_checkpoint(self, entity_id: int | None, *, confirmed_rewind: bool = False) -> None:
         self._rewind_checkpoint = {
             "entity": entity_id,
@@ -1093,7 +1110,7 @@ class StreamingStateAdapter:
         if pub_cid and pub_cid.strip().upper() in {"", "?", "UNKNOWN", "UNKNOWN_CARD"}:
             pub_cid = None
         self.counters.shuffles.append((self.counters.numbered_turn, side_label, pub_cid, "CREATED"))
-        if not self._update_deck_order_on_insert(side_label, pub_cid, insert_source, is_shuffle=True):
+        if not self._update_deck_order_on_insert(side_label, pub_cid, insert_source, is_shuffle=True, entity_id=eid):
             self.counters.true_shuffles[side_label] += 1
 
     def _invalidate_deck_order_for_entity(self, eid: int) -> None:
@@ -1108,18 +1125,19 @@ class StreamingStateAdapter:
             self.counters.clear_deck_order("opponent")
 
     def _update_deck_order_on_insert(
-        self, side: str, card_id: str | None, creator_cid: str | None, *, is_shuffle: bool
+        self, side: str, card_id: str | None, creator_cid: str | None, *, is_shuffle: bool,
+        entity_id: int | None = None,
     ) -> bool:
         """Update known top/bottom deck order. Return True if this was a fixed top/bottom placement."""
         if creator_cid in TOP_DECK_CREATORS:
             if card_id:
-                self.counters.push_deck_order(side, "top", card_id)
+                self.counters.push_deck_order(side, "top", card_id, entity_id=entity_id)
             else:
                 self.counters.deck_order[side]["top"].clear()
             return True
         if creator_cid in BOTTOM_DECK_CREATORS:
             if card_id:
-                self.counters.push_deck_order(side, "bottom", card_id)
+                self.counters.push_deck_order(side, "bottom", card_id, entity_id=entity_id)
             else:
                 self.counters.deck_order[side]["bottom"].clear()
             return True
@@ -1424,6 +1442,8 @@ class StreamingStateAdapter:
             self._just_entered_play.clear()
             if self._pending_starship_check:
                 self._flush_pending_starships()
+            if self._staged_deck_reveals:
+                self._flush_staged_deck_reveals()
         if self._pending_identity and method == "DebugPrintPower" and not body.startswith("tag="):
             eid, pending = self._pending_identity
             self._pending_identity = None
@@ -1545,6 +1565,7 @@ class StreamingStateAdapter:
                 self._public_creator_dbfs.pop(eid, None)
                 self.counters.opponent_known_deck.pop(eid, None)
                 self._pending_revealed_deck.pop(eid, None)
+                self._staged_deck_reveals.pop(eid, None)
                 self._invalidate_deck_order_for_entity(eid)
                 if eid == self._opponent_coin_entity:
                     self._opponent_coin_entity = None
@@ -1939,6 +1960,7 @@ class StreamingStateAdapter:
             self.graveyard.suppress(eid)
             self.counters.opponent_known_deck.pop(eid, None)
             self._pending_revealed_deck.pop(eid, None)
+            self._staged_deck_reveals.pop(eid, None)
         if tag == T.PLAYSTATE and eid in self._player_entities and value in (PlayState.WON, PlayState.LOST, PlayState.TIED):
             self._terminal_states.setdefault(eid, set()).add(value)
         previous_zone = tags.get(T.ZONE)
@@ -2038,6 +2060,7 @@ class StreamingStateAdapter:
             self._public_creator_dbfs.pop(eid, None)
             self.counters.opponent_known_deck.pop(eid, None)
             self._pending_revealed_deck.pop(eid, None)
+            self._staged_deck_reveals.pop(eid, None)
             if eid == self._opponent_coin_entity:
                 self._opponent_coin_entity = None
             self.live_evidence.stale_instances.add(eid)
@@ -2071,6 +2094,7 @@ class StreamingStateAdapter:
                 self._public_hand_cards.pop(eid, None)
                 self.counters.opponent_known_deck.pop(eid, None)
                 self._pending_revealed_deck.pop(eid, None)
+                self._staged_deck_reveals.pop(eid, None)
                 self._invalidate_deck_order_for_entity(eid)
                 self.live_evidence.stale_instances.add(eid)
                 previous = self._before_packet if inline else self._original_identity(eid)
@@ -2183,10 +2207,7 @@ class StreamingStateAdapter:
                      or tags.get(T.REVEALED))):
             cid = packet.card_id
             if cid.strip().upper() not in {"", "?", "UNKNOWN", "UNKNOWN_CARD"}:
-                if self._my_player_id is None:
-                    self._pending_revealed_deck[eid] = (tags[T.CONTROLLER], cid)
-                elif tags[T.CONTROLLER] != self._my_player_id:
-                    self.counters.opponent_known_deck[eid] = cid
+                self._staged_deck_reveals[eid] = (tags[T.CONTROLLER], cid)
         if (inline and isinstance(packet, packets.ShowEntity) and not disputed
                 and tags.get(T.ZONE) == Zone.HAND and tag == T.REVEALED and value
                 and self._entity_cards.get(eid)):
@@ -2220,6 +2241,7 @@ class StreamingStateAdapter:
             if previous_zone == Zone.DECK:
                 self.counters.opponent_known_deck.pop(eid, None)
                 self._pending_revealed_deck.pop(eid, None)
+                self._staged_deck_reveals.pop(eid, None)
                 if (value in (Zone.HAND, Zone.GRAVEYARD, Zone.PLAY, Zone.REMOVEDFROMGAME)
                         and self._my_player_id is not None and not in_game_reset
                         and tags.get(T.CONTROLLER) in self._player_entities.values()
@@ -2230,9 +2252,7 @@ class StreamingStateAdapter:
                         if (draw_side == "me" or eid not in self._concealed_ids)
                         else None
                     )
-                    self.counters.consume_deck_leave(
-                        draw_side, left_cid, is_top_draw=(value in (Zone.HAND, Zone.GRAVEYARD)),
-                    )
+                    self.counters.consume_deck_leave(draw_side, entity_id=eid, card_id=left_cid)
             if (value == Zone.DECK and self._zone_snapshot_ready and not self.state.game_over
                     and self._my_player_id is not None and not disputed and not in_game_reset
                     and tags.get(T.CONTROLLER) in self._player_entities.values()):
@@ -2244,7 +2264,7 @@ class StreamingStateAdapter:
                 side_label = "me" if own_dest else "opponent"
                 if is_prepare_leave and previous_zone == Zone.HAND:
                     saved_idx: int | None = None
-                    saved_order: tuple[list[str], list[str]] | None = None
+                    saved_order: tuple[list[tuple[int | None, str]], list[tuple[int | None, str]]] | None = None
                     if not self._in_prepare_action(eid) and not mulligan_active and not tags.get(T.SUPPRESS_MILL_ANIMATION):
                         saved_idx = len(self.counters.shuffles)
                         saved_order = (
@@ -2269,7 +2289,7 @@ class StreamingStateAdapter:
                         self.counters.shuffles.append((self.counters.numbered_turn, side_label, pub_cid, "HAND"))
                         if not own_dest and pub_cid:
                             self.counters.opponent_known_deck[eid] = pub_cid
-                        if not self._update_deck_order_on_insert(side_label, pub_cid, insert_source, is_shuffle=True):
+                        if not self._update_deck_order_on_insert(side_label, pub_cid, insert_source, is_shuffle=True, entity_id=eid):
                             self.counters.true_shuffles[side_label] += 1
                     elif previous_zone == Zone.PLAY:
                         pub_cid = None if was_concealed else self._entity_cards.get(eid)
@@ -2277,7 +2297,7 @@ class StreamingStateAdapter:
                             pub_cid = None
                         if not own_dest and pub_cid:
                             self.counters.opponent_known_deck[eid] = pub_cid
-                        if not self._update_deck_order_on_insert(side_label, pub_cid, insert_source, is_shuffle=True):
+                        if not self._update_deck_order_on_insert(side_label, pub_cid, insert_source, is_shuffle=True, entity_id=eid):
                             self.counters.true_shuffles[side_label] += 1
                     elif (previous_zone in (None, Zone.SETASIDE) and tags.get(T.CREATOR)
                             and eid not in self._opening_deck_entities):
@@ -2552,6 +2572,7 @@ class StreamingStateAdapter:
         self._public_hand_cards.pop(eid, None)
         self.counters.opponent_known_deck.pop(eid, None)
         self._pending_revealed_deck.pop(eid, None)
+        self._staged_deck_reveals.pop(eid, None)
         invalid = self._entity_cards.pop(eid, None)
         self._place_visible(eid, None, None)
         if item := self.instances.cards.get(eid):
