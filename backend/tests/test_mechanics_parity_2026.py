@@ -961,3 +961,26 @@ def test_codex_review_p2_fixes_flag_ahead_kindred_dr_summons_and_shuffles():
     assert lt2["mechanic_counters"]["me"]["starship"] == {
         "count": 1, "attack": 6, "health": 8, "pieces": ["GDB_100"],
     }
+
+    # 7) Late-recognized opponent Prepare preserves opponent's known deck_order!
+    # 8) Discounted minion whose COST resets after entering PLAY freezes its paid hand cost for Y'Shaarj!
+    adapter.counters.push_deck_order("opponent", "top", "EDR_000")
+    feed(
+        adapter,
+        *entity(210, "", CONTROLLER=2, ZONE="HAND", ZONE_POSITION=1),
+        record("BLOCK_START BlockType=DECK_ACTION Entity=210 EffectCardId= EffectIndex=-1 Target=0 SubOption=-1"),
+        change(210, "ZONE", "DECK"),
+        change(210, "PREPARED", 1),
+        change(210, "ZONE", "HAND"),
+        record("BLOCK_END"),
+        # Own 5-cost minion discounted to 2 in hand; COST resets back to 5 once it enters PLAY before BLOCK_END
+        *entity(120, "DISCOUNTED_M", CONTROLLER=1, ZONE="HAND", CARDTYPE="MINION", COST=2),
+        record("BLOCK_START BlockType=PLAY Entity=120 EffectCardId= EffectIndex=-1 Target=0 SubOption=-1"),
+        change(120, "ZONE", "PLAY"),
+        change(120, "COST", 5),
+        record("BLOCK_END"),
+    )
+    lt3 = state_snapshot(adapter, modes)["live_tracker"]
+    assert lt3["deck_order"]["opponent"]["top"] == ["EDR_000"]
+    # Prior minion_mana_spent was 4 (DR_MINION played twice at cost 2); DISCOUNTED_M adds 2 (not 5) -> 6!
+    assert lt3["mechanic_counters"]["me"]["minion_mana_spent"] == 6

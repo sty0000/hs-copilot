@@ -486,6 +486,7 @@ class _HandPlay:
     local_draw: bool = False
     resolved: bool = False
     controller_flipped: bool = False
+    cost: int | None = None
 
 
 @dataclass(slots=True)
@@ -598,7 +599,7 @@ class StreamingStateAdapter:
         self._last_active_turn_key: tuple[int | None, str] | None = None
         self._created_deck_shuffles: set[int] = set()
         self._pending_revealed_deck: dict[int, tuple[int, str]] = {}
-        self._prepare_saved_hand: dict[int, tuple[int, int | str | None, str | None, int | None, str]] = {}
+        self._prepare_saved_hand: dict[int, tuple[int, int | str | None, str | None, int | None, str, tuple[list[str], list[str]] | None]] = {}
         self._pending_starship_check: set[int] = set()
         self._active_inline_entity: int | None = None
         self._just_entered_play: set[int] = set()
@@ -1663,7 +1664,10 @@ class StreamingStateAdapter:
                         self._capture_rewind_checkpoint(packet.entity, confirmed_rewind=bool(tags.get(T.REWIND)))
                     else:
                         self._rewind_checkpoint = None
-                    self._hand_play = _HandPlay(packet, tags[T.CONTROLLER], self.counters.numbered_turn)
+                    self._hand_play = _HandPlay(
+                        packet, tags[T.CONTROLLER], self.counters.numbered_turn,
+                        cost=tags.get(T.COST),
+                    )
                     if self._hand_play.controller == self._my_player_id:
                         self._hand_play.secret = self.counters.single_secret()
                         self._hand_play.stable_secrets = self.counters.active_secret_ids()
@@ -2091,6 +2095,8 @@ class StreamingStateAdapter:
             self.draw_epoch += 1
         prev_launchpad = tags.get(T.LAUNCHPAD)
         tags[tag] = value
+        if tag == T.COST and not disputed and self._hand_play is not None and self._hand_play.block.entity == eid and self._hand_play.cost is None:
+            self._hand_play.cost = value
         if tag == T.REWIND and value and not disputed:
             if self._rewind_checkpoint and self._rewind_checkpoint.get("entity") == eid:
                 self._rewind_checkpoint["confirmed_rewind"] = True
@@ -2223,14 +2229,20 @@ class StreamingStateAdapter:
                 side_label = "me" if own_dest else "opponent"
                 if is_prepare_leave and previous_zone == Zone.HAND:
                     saved_idx: int | None = None
+                    saved_order: tuple[list[str], list[str]] | None = None
                     if not self._in_prepare_action(eid) and not mulligan_active and not tags.get(T.SUPPRESS_MILL_ANIMATION):
                         saved_idx = len(self.counters.shuffles)
+                        saved_order = (
+                            list(self.counters.deck_order[side_label]["top"]),
+                            list(self.counters.deck_order[side_label]["bottom"]),
+                        )
                     self._prepare_saved_hand[eid] = (
                         self._entered_turn.get(eid, self.state.turn),
                         self._hand_times.get(eid),
                         self._hand_arrivals.get(eid),
                         saved_idx,
                         side_label,
+                        saved_order,
                     )
                 if not mulligan_active and not tags.get(T.SUPPRESS_MILL_ANIMATION) and not self._in_prepare_action(eid):
                     insert_source = self._current_insert_source(eid, created_into_deck=False)
@@ -2271,7 +2283,7 @@ class StreamingStateAdapter:
                 self._before_loss.pop(eid, None)
                 self.graveyard.leave(eid)
             if is_prepare_return and eid in self._prepare_saved_hand:
-                saved_turn, saved_time, saved_arr, saved_idx, saved_side = self._prepare_saved_hand.pop(eid)
+                saved_turn, saved_time, saved_arr, saved_idx, saved_side, saved_order = self._prepare_saved_hand.pop(eid)
                 self._entered_turn[eid] = saved_turn
                 if saved_time is not None:
                     self._hand_times[eid] = saved_time
@@ -2280,6 +2292,9 @@ class StreamingStateAdapter:
                 if saved_idx is not None and 0 <= saved_idx < len(self.counters.shuffles):
                     self.counters.shuffles.pop(saved_idx)
                     self.counters.true_shuffles[saved_side] = max(0, self.counters.true_shuffles[saved_side] - 1)
+                    if saved_order is not None:
+                        self.counters.deck_order[saved_side]["top"] = list(saved_order[0])
+                        self.counters.deck_order[saved_side]["bottom"] = list(saved_order[1])
             elif previous_zone == Zone.HAND and value == Zone.DECK and self._in_prepare_action(eid):
                 pass  # Keep entered_turn / hand_times / hand_arrivals intact across Prepare.
             else:
@@ -2713,9 +2728,10 @@ class StreamingStateAdapter:
             if tags.get(T.CARDTYPE) == CardType.SPELL:
                 self.counters.record_spell(side, tags.get(T.SPELL_SCHOOL))
             elif tags.get(T.CARDTYPE) == CardType.MINION:
+                paid_cost = play.cost if play.cost is not None else tags.get(T.COST)
                 self.counters.record_minion_play(
                     side, eid, play.confirmed,
-                    tags.get(T.COST), tags.get(T.CARDRACE), bool(tags.get(T.DEATHRATTLE)),
+                    paid_cost, tags.get(T.CARDRACE), bool(tags.get(T.DEATHRATTLE)),
                 )
             elif play.confirmed in RAFAAM_CARD_IDS:
                 self.counters.rafaam_played[side].add(play.confirmed)
