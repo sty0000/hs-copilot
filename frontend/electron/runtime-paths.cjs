@@ -82,8 +82,8 @@ function getRuntimeDirectories({ isPackaged, userDataPath, projectRoot, env = {}
 }
 
 // Electron screen work areas and BrowserWindow bounds are already in DIPs.
-function overlayBounds(area, current, zoom = 1) {
-  const width = Math.min(Math.round(420 * zoom), area.width)
+function overlayBounds(area, current, zoom = 1, baseWidth = 420) {
+  const width = Math.min(Math.round(baseWidth * zoom), area.width)
   const height = Math.min(Math.round(720 * zoom), area.height)
   const right = area.x + area.width - width
   const bottom = area.y + area.height - height

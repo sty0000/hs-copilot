@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from app.deck.preview import version_key
 from app.game import StreamingStateAdapter, anti_lethal, monte_carlo_outs, plan_routes
+from app.game.secrets import load_secret_catalog, resolve_secret_slot
 from app.knowledge import DATABASE_PATH, KnowledgeStore, ensure_data_dir, get_database_path
 from app.knowledge.engine import public_card_label
 from app.knowledge.secrets import SecretEncryptionError
@@ -21,6 +22,7 @@ from app.llm import AsyncDAG, DAGNode, LLMEndpoint, LLMRequest, LLMRouter, sched
 from app.llm.llama_manager import LlamaServerManager
 from app.logs import HearthstoneLogWatcher, LogModeAdapter
 from app.logs.live import LiveLogs
+from app.logs.watcher import inspect_log_config
 from app.match_history import MatchHistory
 from app.coach_log import review_log
 from app.routes_phase3a import add_phase3a_routes, begin_analysis, coach_guard, remaining_deck, state_snapshot
@@ -62,8 +64,11 @@ async def lifespan(app: FastAPI):
     def record_result(key: str, outcome: str) -> None:
         # Capture now. A single poll can also contain the next game's start.
         logs = app.state.logs
-        app.state.history.record(key, outcome, adapter.matchup.result(adapter),
-                                 logs.finished_version(), logs.finished_time())
+        app.state.history.record(
+            key, outcome, adapter.matchup.result(adapter),
+            logs.finished_version(), logs.finished_time(),
+            format_type=adapter.format_type, game_type=adapter.game_type,
+        )
 
     app.state.logs = LiveLogs(HearthstoneLogWatcher(), adapter, mode_adapter, store.resolve_deck_ids,
                               on_finish=record_result)
@@ -136,6 +141,7 @@ async def diagnostics() -> dict[str, Any]:
     return {
         "version": app.version, "logs": app.state.logs.status(),
         "log_discovery": app.state.logs.watcher.discovery,
+        "log_config": inspect_log_config(),
         "catalog": summary.pop("catalog"),
         "deck": {
             **summary, "received": received, "complete": complete,
@@ -147,25 +153,147 @@ async def diagnostics() -> dict[str, Any]:
     }
 
 
+def _db_cache_version(db: KnowledgeStore) -> tuple[int, int]:
+    data_version = db.connection.execute("PRAGMA data_version").fetchone()[0]
+    return (db.connection.total_changes, int(data_version))
+
+
+def _cached_secret_catalog(db: KnowledgeStore):
+    ver = _db_cache_version(db)
+    cached = getattr(db, "_hs_secret_catalog_cache", None)
+    if cached is not None and cached[0] == ver:
+        return cached[1]
+    catalog = load_secret_catalog(db)
+    setattr(db, "_hs_secret_catalog_cache", (ver, catalog))
+    return catalog
+
+
+def _cached_card_labels(db: KnowledgeStore, ids: set[str]) -> dict[str, dict[str, Any]]:
+    if not ids:
+        return {}
+    frozen = frozenset(ids)
+    fn = db.get_card_labels
+    ver = _db_cache_version(db)
+    cached = getattr(db, "_hs_labels_cache", None)
+    if (fn == KnowledgeStore.get_card_labels.__get__(db, KnowledgeStore)
+            and cached is not None and cached[0] == ver and cached[1] == frozen):
+        return cached[2]
+    faces = fn(frozen)
+    labels = {
+        cid: public_card_label(row["name"], row["cost"], row.get("card_type"))
+        for cid, row in faces.items() if cid in frozen
+    }
+    setattr(db, "_hs_labels_cache", (ver, frozen, labels))
+    return labels
+
+
 @app.get("/api/state")
 async def current_state() -> dict[str, Any]:
     snapshot = state_snapshot(adapter, mode_adapter)
     snapshot.update(service_id=app.state.service_id, mode_epoch=adapter.mode_epoch)
     snapshot["log_status"] = app.state.logs.status()
     tracker = snapshot["live_tracker"]
+    db = _require_store()
+
+    # Resolve public DISPLAYED_CREATOR dbf_ids on opponent hand slots & secrets.
+    dbfs_needed: set[int] = set()
+    for slot in tracker.get("held_cards", ()):
+        if isinstance(slot.get("creator_dbf_id"), int):
+            dbfs_needed.add(slot["creator_dbf_id"])
+    for slot in tracker.get("secret_slots", ()):
+        if isinstance(slot.get("creator_dbf_id"), int):
+            dbfs_needed.add(slot["creator_dbf_id"])
+    sb_dbfs = mode_adapter.state.decks.sideboard_dbfs
+    for owner_dbf, card_dbf in sb_dbfs:
+        dbfs_needed.add(owner_dbf)
+        dbfs_needed.add(card_dbf)
+    dbf_map = db.deck_id_matches(dbfs_needed) if dbfs_needed else {}
+
+    def resolve_dbf(dbf: int | None) -> str | None:
+        if dbf is None:
+            return None
+        matches = dbf_map.get(dbf, ())
+        return matches[0] if len(matches) == 1 else None
+
+    for slot in tracker.get("held_cards", ()):
+        dbf = slot.pop("creator_dbf_id", None)
+        if not slot.get("creator_card_id") and dbf is not None:
+            if cid := resolve_dbf(dbf):
+                slot["creator_card_id"] = cid
+
+    # Resolve named secret candidates strictly from local catalog + public evidence.
+    fmt = tracker.get("format_type")
+    if not fmt or fmt == "unknown":
+        fallback_fmt = mode_adapter.state.decks.deck_format
+        if fallback_fmt:
+            fmt = fallback_fmt
+            tracker["format_type"] = fmt
+        else:
+            fmt = "unknown"
+    if tracker.get("secret_slots"):
+        secret_catalog = _cached_secret_catalog(db)
+        opp_class = tracker.get("opponent_class")
+        for slot in tracker["secret_slots"]:
+            dbf = slot.pop("creator_dbf_id", None)
+            creator_cid = slot.get("creator_card_id") or resolve_dbf(dbf)
+            if creator_cid:
+                slot["creator_card_id"] = creator_cid
+            resolved = resolve_secret_slot(
+                secret_catalog,
+                opponent_class=opp_class,
+                format_type=fmt,
+                creator_card_id=creator_cid,
+                probes=slot.get("probes") or (),
+            )
+            slot.update(resolved)
+
+    # Resolve E.T.C. / Zilliax sideboards when present in active queued deck.
+    if sb_dbfs and not adapter.manual_reference:
+        sb_counts: dict[tuple[str | None, str], int] = {}
+        for owner_dbf, card_dbf in sb_dbfs:
+            cid = resolve_dbf(card_dbf)
+            if cid:
+                key = (resolve_dbf(owner_dbf), cid)
+                sb_counts[key] = sb_counts.get(key, 0) + 1
+        if sb_counts:
+            tracker["sideboard"] = [
+                {"owner_card_id": owner_cid, "card_id": cid, "count": count}
+                for (owner_cid, cid), count in sorted(sb_counts.items(), key=lambda kv: (kv[0][0] or "", kv[0][1]))
+            ]
+
     remaining = tracker["remaining_deck"]["cards"]
     ids = {row["card_id"] for row in remaining}
     ids.update(tracker["remaining_deck"]["depleted"])
     ids.update(row["card_id"] for row in tracker["recent_draws"])
     ids.update(tracker["own_played_counts"])
     ids.update(tracker["opponent_played_counts"])
-    for history in ("death_history", "return_history", "graveyard_history"):
-        ids.update(row["card_id"] for row in tracker[history] if row["card_id"])
-    faces = _require_store().get_card_labels(ids) if ids else {}
-    tracker["faces"] = {
-        cid: public_card_label(row["name"], row["cost"], row.get("card_type"))
-        for cid, row in faces.items() if cid in ids
-    }
+    for history in ("death_history", "return_history", "graveyard_history", "shuffle_history"):
+        ids.update(row["card_id"] for row in tracker.get(history, ()) if row["card_id"])
+    for side in ("me", "opponent"):
+        for row in tracker.get("resurrect_pool", {}).get(side, {}).get("minions", ()):
+            if row.get("card_id"):
+                ids.add(row["card_id"])
+    for slot in tracker.get("held_cards", ()):
+        if slot.get("known_card_id"):
+            ids.add(slot["known_card_id"])
+        if slot.get("creator_card_id"):
+            ids.add(slot["creator_card_id"])
+    for slot in tracker.get("secret_slots", ()):
+        if slot.get("creator_card_id"):
+            ids.add(slot["creator_card_id"])
+        for row in slot.get("named_candidates", ()):
+            ids.add(row["card_id"])
+        for row in slot.get("eliminated_cards", ()):
+            ids.add(row["card_id"])
+    for weapon in tracker.get("weapons", ()):
+        if weapon and weapon.get("card_id"):
+            ids.add(weapon["card_id"])
+    for row in tracker.get("sideboard", ()):
+        if row.get("card_id"):
+            ids.add(row["card_id"])
+        if row.get("owner_card_id"):
+            ids.add(row["owner_card_id"])
+    tracker["faces"] = _cached_card_labels(db, ids)
     return snapshot
 
 

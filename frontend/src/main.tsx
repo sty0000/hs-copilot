@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Activity, AlertTriangle, BookOpen, BrainCircuit, Check, Copy, EyeOff, Gauge, Layers, Library, Minus, PackageOpen, PanelsTopLeft, Plus, Radio, RefreshCw, Settings2, ShieldCheck, SquareArrowUp, Trash2, Upload, X } from 'lucide-react'
 import { motion } from 'framer-motion'
-import { TrackerPanel, TurnStrip, type PublicTracker } from './TrackerPanel'
+import { hasReferenceList, TrackerPanel, TurnStrip, type PublicTracker } from './TrackerPanel'
 import { drawScope, useRecentDraws } from './recentDraws'
 import { CoachPanel } from './Coach'
 import { MatchHistory } from './MatchHistory'
@@ -31,6 +31,7 @@ declare global { interface Window { hsCopilot?: {
   importCards: (body: string) => Promise<{ ok: boolean; result: { imported?: number; detail?: string } }>
   openDashboard: () => void; toggleOverlay: () => void; minimizeOverlay: () => void; closeOverlay: () => void
   onAnalyze: (callback: () => void) => () => void; setIgnoreMouseEvents: (ignore: boolean) => void
+  setOverlayWide?: (wide: boolean) => void; onToggleRival?: (callback: () => void) => () => void
 } } }
 
 const API = 'http://127.0.0.1:8765'
@@ -314,7 +315,7 @@ export function TrackerRow({ tracker, live, ready, rival, selectRival, locked }:
   const snapshot = counts || tracker.own_played_count != null || tracker.opponent_played_count != null
   function side(name: string, hand?: number | null, deck?: number | null, played?: number | null) {
     const opponent = name === '对手'
-    const action = opponent ? '查看对手公开出牌' : '查看己方剩余牌表'
+    const action = opponent ? '查看对手公开出牌' : hasReferenceList(tracker) ? '查看己方参考牌表' : '查看己方剩余牌表'
     const interactive = live && !!selectRival
     return <section aria-label={name} data-active={interactive && !!rival === opponent || undefined}>
       <b>{name}</b>
@@ -461,11 +462,17 @@ export function Overlay() {
           heartbeatTimer = window.setTimeout(disconnect, 3000)
         }
         armWatchdog()
+        let lastRaw = ''
         ws.onmessage = event => {
           if (disposed || socket !== ws || reconnectTimer !== undefined) return
           try {
+            if (typeof event.data === 'string' && event.data === lastRaw && onlineRef.current) {
+              armWatchdog()
+              return
+            }
             const next = JSON.parse(event.data)
             trackerModeSnapshot(next)
+            lastRaw = typeof event.data === 'string' ? event.data : ''
             accept(next, true)
             armWatchdog()
           } catch { disconnect() }
@@ -529,12 +536,13 @@ export function Overlay() {
   const recordScan = () => recordPack(Array.from({ length: 5 }, (_, index) => ({ rarity: scanCandidates[index]?.rarity || 'common', golden: !!scanCandidates[index]?.golden })))
   const ready = online && !pure && canAnalyze(state)
   const now = Date.now()
-  const live = online && !state.game_over && logState(state.log_status, now) === 'live'
+  const gameOver = state.game_over ?? state.log_status?.ended
+  const live = online && !gameOver && logState(state.log_status, now) === 'live'
   useEffect(() => {
     window.hsCopilot?.setAnalysisEnabled?.(ready)
     return () => window.hsCopilot?.setAnalysisEnabled?.(false)
   }, [ready])
-  const pause = online && !pure && logState(state.log_status) === 'live' && turnPause(state)
+  const pause = online && !pure && live && turnPause(state)
   const tracker: OverlayTracker = state.live_tracker || {}
   const showTracker = hasTrackerSnapshot(tracker)
   const glance = live && showTracker && state.tracker_only === true && !switching
@@ -543,6 +551,22 @@ export function Overlay() {
   const [rivalScope, setRivalScope] = useState<string>()
   const rival = !!railScope && railScope === rivalScope
   useEffect(() => { setRivalScope(undefined) }, [railScope])
+  const [dualRail, setDualRail] = useState(() => {
+    try { return localStorage.getItem('hs-copilot.dual-rail.v1') === 'on' } catch { return false }
+  })
+  const toggleDualRail = () => setDualRail(prev => {
+    const next = !prev
+    try { localStorage.setItem('hs-copilot.dual-rail.v1', next ? 'on' : 'off') } catch { /* ignore */ }
+    return next
+  })
+  useEffect(() => {
+    window.hsCopilot?.setOverlayWide?.(Boolean(dualRail && glance))
+  }, [dualRail, glance])
+  useEffect(() => {
+    return window.hsCopilot?.onToggleRival?.(() => {
+      if (railScope) setRivalScope(prev => prev === railScope ? undefined : railScope)
+    })
+  }, [railScope])
   const draws = useRecentDraws(scope, tracker.recent_draws)
   const { reference, failed } = useReference(live && state.tracker_only && tracker.manual_reference, state)
   const packVisible = packOpen || state.game_mode === 'pack_opening', probabilities = pack?.golden_pack_policy === 'all_golden' ? pack?.probabilities?.golden : pack?.probabilities?.normal
@@ -559,12 +583,17 @@ export function Overlay() {
   </div>
   const overlayAnalysis = <>{state.completed_steps?.length > 0 && <section className="completed-steps"><span className="eyebrow">真机步序进度</span>{state.completed_steps.map((step: string, index: number) => <div key={`${step}-${index}`}><Check size={12} /> {step}</div>)}</section>}{mode === GATED_MODE && analysis.decision && <GateSummary decision={analysis.decision} />}{mode > 0 && analysis.analysis && <section className="llm-analysis"><ModelAdvice text={analysis.analysis} />{analysis.degraded && <Badge tone="gold">已降级为本地/纯算法</Badge>}</section>}</>
   return <main className="overlay" data-locked={preferences?.locked || undefined} data-glance={glance || undefined}
+    data-dual={Boolean(dualRail && glance) || undefined}
     style={{ '--tracker-size': (preferences?.font ?? 12) + 'px' } as React.CSSProperties}
     onMouseEnter={() => window.hsCopilot?.setIgnoreMouseEvents(false)}
     onMouseLeave={() => window.hsCopilot?.setIgnoreMouseEvents(true)}>
     <header className="overlay-titlebar">
       <div className="brand"><AppMark size={18} /><span>{preferences?.locked ? '穿透锁 · Alt+L' : 'HS Copilot'}</span></div>
       <div className="header-icons">
+        {glance && <button onClick={toggleDualRail} title={dualRail ? '切换单栏悬浮窗' : '切换双侧并排悬浮窗'}
+          aria-label={dualRail ? '切换单栏悬浮窗' : '切换双侧并排悬浮窗'} aria-pressed={dualRail}>
+          <PanelsTopLeft size={15} />
+        </button>}
         <button onClick={() => setPackOpen(value => !value)} title="开包保底" aria-label="开包保底"
           aria-expanded={packVisible}><PackageOpen size={15} /></button>
         <button onClick={() => window.hsCopilot?.openDashboard()} aria-label="打开控制台" title="打开控制台">
@@ -583,7 +612,7 @@ export function Overlay() {
         </div>
       </div>
       <div className="session-strip">
-        <LogHealth online={online} logs={state.log_status} pure={pure} compact={glance} now={now} />
+        <LogHealth online={online} logs={state.log_status} gameOver={gameOver} pure={pure} compact={glance} now={now} />
         <label className="tracker-switch" title="开启后停用模型、战术建议和自动复盘，仅本次服务有效">
           <input type="checkbox" checked={!!state.tracker_only} disabled={switching || !online}
             aria-label={glance ? '纯记牌模式' : undefined} onChange={e => void switchTracker(e.target.checked)} />
@@ -603,7 +632,7 @@ export function Overlay() {
     {ready && analysis !== fallback && <RouteRisk route={analysis.routes[0]} />}
     {!pure && modeSelector}
     {showTracker && <TrackerPanel tracker={tracker} turn={state.turn} live={live} reference={reference} referenceFailed={failed}
-      draws={draws} pinned={pure} glance={glance} rival={rival}
+      draws={draws} pinned={pure} glance={glance} rival={rival} dualRail={dualRail}
       playScope={JSON.stringify([state.service_id, state.match_id, tracker.draw_epoch])}
       snapshot={JSON.stringify([state.service_id, state.state_revision, preferences?.locked])} />}
     {!pure && <section className="state-row"><div className="mana"><span className="eyebrow">法力</span><strong>{live ? publicCount(state.mana) : '—'}</strong></div><div><span className="eyebrow">翻盘估计分（0–1）</span><strong>{ready ? estimateScore(analysis.play_to_outs?.win_probability)?.toFixed(2) ?? '未知' : '—'}</strong></div></section>}

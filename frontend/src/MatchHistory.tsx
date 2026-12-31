@@ -13,6 +13,8 @@ const classes = {
 const classKeys = Object.keys(classes) as (keyof typeof classes)[]
 const results = ['win', 'loss', 'tie', 'unknown'] as const
 const periods = { night: '凌晨 00–06', morning: '上午 06–12', afternoon: '下午 12–18', evening: '晚上 18–24' }
+const formats = { standard: '标准', wild: '狂野', classic: '经典', twist: '幻变' }
+const gameTypes = { ranked: '天梯排位', casual: '休闲', arena: '竞技场', brawl: '乱斗', vs_ai: '人机', friendly: '好友对战' }
 type Result = typeof results[number]
 type Matchup = { own: keyof typeof classes | null; opponent: keyof typeof classes | null; first: boolean | null }
 type Breakdown = {
@@ -160,6 +162,45 @@ export function watchHistory(api: string, update: (view: View) => void) {
 type Filters = Record<keyof Matchup, string>
 const all: Filters = { own: 'all', opponent: 'all', first: 'all' }
 const anyTime = { since: '', until: '', period: 'all' }
+const anyMode = { format: 'all', game_type: 'all' }
+
+export function opponentMatrix(groups: Breakdown['groups'], filters: Filters) {
+  const byOpp = new Map<string, { opponent: keyof typeof classes | null; win: number; loss: number; tie: number; unknown: number }>()
+  for (const group of groups) {
+    if (!matches(group, filters)) continue
+    const key = group.opponent ?? 'unknown'
+    const row = byOpp.get(key) ?? { opponent: group.opponent, win: 0, loss: 0, tie: 0, unknown: 0 }
+    row.win += group.win
+    row.loss += group.loss
+    row.tie += group.tie
+    row.unknown += group.unknown
+    byOpp.set(key, row)
+  }
+  return [...byOpp.values()]
+    .map(row => {
+      const decisions = row.win + row.loss
+      return { ...row, total: decisions + row.tie + row.unknown, decisions, rate: decisions ? row.win / decisions : null }
+    })
+    .filter(row => row.total > 0)
+    .sort((a, b) => b.total - a.total || (b.rate ?? -1) - (a.rate ?? -1))
+}
+
+export function buildHistoryCsv(groups: Breakdown['groups'], filters: Filters) {
+  const header = '己方职业,对方职业,先后手,胜,负,平,未知,胜率'
+  const lines = [header]
+  for (const group of groups) {
+    if (!matches(group, filters)) continue
+    const decisions = group.win + group.loss
+    const rate = decisions ? `${(group.win / decisions * 100).toFixed(1)}%` : ''
+    lines.push([
+      group.own ? classes[group.own] : '未知',
+      group.opponent ? classes[group.opponent] : '未知',
+      group.first === null ? '未知' : group.first ? '先手' : '后手',
+      group.win, group.loss, group.tie, group.unknown, rate,
+    ].join(','))
+  }
+  return '\ufeff' + lines.join('\n')
+}
 
 function matches(row: Matchup, filters: Partial<Filters>) {
   const order = row.first === null ? 'unknown' : row.first ? 'first' : 'second'
@@ -274,13 +315,17 @@ function VersionResults({ api, deckstring, counts, recorded, filters }: {
 function MatchupDetails({ api, history }: { api: string; history: History }) {
   const [filters, setFilters] = useState(all)
   const [time, setTime] = useState(anyTime)
+  const [mode, setMode] = useState(anyMode)
   const [dateReset, resetDates] = useState(0)
   const [open, setOpen] = useState(false)
   const [library, setLibrary] = useState<SavedDeck[] | null>([])
   const [selected, select] = useState<SavedDeck>()
   const { versions, matchups, times } = history
   const timed = times && (times.enabled || times.recorded > 0)
-  const query = Object.fromEntries(Object.entries({ ...filters, ...time })
+  const supportsModeFilter = Boolean(times)
+  const hasModeFilter = supportsModeFilter && (mode.game_type !== 'all' || mode.format !== 'all')
+  const useServerFilter = Boolean(timed || hasModeFilter)
+  const query = Object.fromEntries(Object.entries({ ...filters, ...time, ...mode })
     .filter(([, value]) => value && value !== 'all'))
   if (selected) query.deckstring = selected.code
   const dateError = [time.since, time.until].some(value => value && !validDay(value))
@@ -344,12 +389,28 @@ function MatchupDetails({ api, history }: { api: string; history: History }) {
             <option value="unknown">未知</option>
           </select>
         </label>)}
+      {supportsModeFilter && <>
+        <label>模式
+          <select name="game_type" value={mode.game_type} onChange={e => setMode({ ...mode, game_type: e.target.value })}>
+            <option value="all">全部</option>
+            {Object.entries(gameTypes).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            <option value="unknown">未知</option>
+          </select>
+        </label>
+        <label>赛制
+          <select name="format" value={mode.format} onChange={e => setMode({ ...mode, format: e.target.value })}>
+            <option value="all">全部</option>
+            {Object.entries(formats).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            <option value="unknown">未知</option>
+          </select>
+        </label>
+      </>}
     </div>
-    {timed && <button className="ghost-btn history-clear" disabled={!Object.keys(query).length}
-      onClick={() => { select(undefined); setFilters(all); setTime(anyTime); resetDates(n => n + 1) }}>清空筛选</button>}
-    {timed ? dateError
+    {useServerFilter && <button className="ghost-btn history-clear" disabled={!Object.keys(query).length}
+      onClick={() => { select(undefined); setFilters(all); setTime(anyTime); setMode(anyMode); resetDates(n => n + 1) }}>清空筛选</button>}
+    {useServerFilter ? dateError
       ? <p role="alert" className="notice">{dateError}</p>
-      : open && <FilteredResults key={JSON.stringify([api, query, history.counts, times.recorded, versions?.recorded])}
+      : open && <FilteredResults key={JSON.stringify([api, query, history.counts, times?.recorded, versions?.recorded])}
           api={api} query={query} history={history} />
       : versions && selected
       ? <VersionResults key={selected.code + '/' + versions.recorded} api={api} deckstring={selected.code}
@@ -362,12 +423,35 @@ function MatchupResults({ groups, recent, filters, version, timed }: Breakdown &
   filters: Filters; version?: boolean; timed?: boolean
 }) {
   const { totals, decisions, rate } = matchupStats(groups, filters)
+  const matrix = opponentMatrix(groups, filters)
+  function downloadCsv() {
+    const csv = buildHistoryCsv(groups, filters)
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'hs-copilot-matchups.csv'
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
   return <>
     <div role="status" className="matchup-stats">
       <strong>筛选胜率 {rate === null ? '—' : (rate * 100).toFixed(1) + '%'}</strong>
       <span>{timed && <>匹配 {decisions + totals.tie + totals.unknown} 局 · </>}胜负共 {decisions} 局</span>
       <span>{results.map(key => labels[key] + ' ' + totals[key]).join(' · ')}</span>
+      {matrix.length > 0 && <button type="button" className="ghost-btn export-csv" onClick={downloadCsv}>导出 CSV</button>}
     </div>
+    {matrix.length > 1 && <details className="matchup-matrix">
+      <summary>按对手职业胜率表（{matrix.length} 组）</summary>
+      <table>
+        <thead><tr><th>对手职业</th><th>胜 / 负</th><th>胜率</th></tr></thead>
+        <tbody>{matrix.map(row => <tr key={row.opponent ?? 'unknown'}>
+          <td>{row.opponent ? classes[row.opponent] : '未知'}</td>
+          <td>{row.win} / {row.loss}{row.tie > 0 ? ` (${row.tie}平)` : ''}</td>
+          <td>{row.rate === null ? '—' : `${(row.rate * 100).toFixed(1)}%`}</td>
+        </tr>)}</tbody>
+      </table>
+    </details>}
     {recent.length > 0
       ? <>
         <p className="muted">{timed ? <>最近匹配 {recent.length} 局 · 按保存顺序</>

@@ -276,9 +276,24 @@ def add_phase3a_routes(
         cloud_endpoint: str | None = None
 
     @app.get("/api/knowledge/cards")
-    async def search_cards(q: str = "", limit: int = 20) -> dict[str, Any]:
+    async def search_cards(
+        q: str = "",
+        limit: int = 20,
+        collectible: bool = False,
+        constructed_only: bool = False,
+        card_class: str | None = None,
+        card_type: str | None = None,
+        cost: int | None = Query(default=None, ge=0, le=7),
+    ) -> dict[str, Any]:
         db: KnowledgeStore = get_store()
-        cards = db.search_cards(q, limit)
+        cards = db.search_cards(
+            q, limit,
+            collectible=collectible,
+            constructed_only=constructed_only,
+            card_class=card_class,
+            card_type=card_type,
+            cost=cost,
+        )
         return {"cards": cards, "returned": len(cards), "total": db.connection.execute("SELECT COUNT(*) FROM cards").fetchone()[0]}
 
     @app.post("/api/knowledge/card-face")

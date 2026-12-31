@@ -7,9 +7,12 @@ from app.knowledge import DATABASE_PATH, KnowledgeStore, ensure_data_dir
 
 
 def import_local_cards(store: KnowledgeStore, payload: object) -> dict:
-    """Validate a whole HearthstoneJSON array before merging it by card ID."""
-    if not isinstance(payload, dict) or set(payload) - {"cards", "patch"}:
+    """Validate a whole HearthstoneJSON array before merging (or replacing) by card ID."""
+    if not isinstance(payload, dict) or set(payload) - {"cards", "patch", "replace"}:
         raise ValueError("仅接受卡表与版本")
+    replace = payload.get("replace", False)
+    if type(replace) is not bool:
+        raise ValueError("replace 必须为布尔值")
     cards = payload.get("cards")
     version = payload.get("patch", "")
     if not isinstance(version, str) or len(version) > 64:
@@ -36,15 +39,18 @@ def import_local_cards(store: KnowledgeStore, payload: object) -> dict:
         ids.add(key)
         by_dbf[dbf] = key
     db = store.connection
-    for row in db.execute("SELECT card_id, dbf_id FROM cards WHERE dbf_id IS NOT NULL"):
-        if ((row["dbf_id"] in by_dbf or row["card_id"] in ids)
-                and by_dbf.get(row["dbf_id"]) != row["card_id"]):
-            raise ValueError("dbfId 与现有卡库冲突，请检查文件版本")
+    if not replace:
+        for row in db.execute("SELECT card_id, dbf_id FROM cards WHERE dbf_id IS NOT NULL"):
+            if ((row["dbf_id"] in by_dbf or row["card_id"] in ids)
+                    and by_dbf.get(row["dbf_id"]) != row["card_id"]):
+                raise ValueError("dbfId 与现有卡库冲突，请检查文件版本或勾选清空重导")
     # REPLACE must run the deletion trigger for the external-content FTS index.
     previous = db.execute("PRAGMA recursive_triggers").fetchone()[0]
     try:
         db.execute("PRAGMA recursive_triggers = ON")
         with db:
+            if replace:
+                db.execute("DELETE FROM cards")
             count = store.import_cards({**card, "patch": version} for card in cards)
     finally:
         if not previous:

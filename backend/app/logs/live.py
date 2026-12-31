@@ -85,21 +85,32 @@ class LiveLogs:
         self._connected = False
         self._error = False
 
+    def _stale_threshold(self) -> int:
+        timeout = getattr(self.adapter, "turn_timeout", None)
+        if (timeout is not None and 1 <= timeout <= 180
+                and not self.adapter.state.game_over and self.adapter.has_zone_snapshot):
+            return max(STALE_AFTER_SECONDS, timeout + 30)
+        return STALE_AFTER_SECONDS
+
     def status(self) -> dict:
+        threshold = self._stale_threshold()
         if self._error or self.adapter.parse_error:
             status = "error"
         elif not self._connected:
             status = "disconnected"
         elif self.last_event_at is None:
             status = "waiting"
-        elif time.time() - self.last_event_at >= STALE_AFTER_SECONDS:
+        elif time.time() - self.last_event_at >= threshold:
             status = "stale"
         elif self.adapter.awaiting_player:
             status = "waiting"
         else:
             status = "live"
         result = {"connected": self._connected, "status": status,
-                  "last_event_at": self.last_event_at, "stale_after_seconds": STALE_AFTER_SECONDS}
+                  "last_event_at": self.last_event_at, "stale_after_seconds": threshold}
+        # Keep freshness independent of whether the game can still emit moves.
+        if status in {"live", "stale"} and self.adapter.state.game_over:
+            result["ended"] = True
         if status == "waiting" and self.last_event_at is not None and self.adapter.awaiting_perspective:
             result["wait_reason"] = "perspective"
         return result
@@ -395,7 +406,7 @@ class LiveLogs:
             self.adapter.log_health = self.status()["status"]
             self.adapter.deck_unavailable = self.adapter.log_health != "live"
             self.adapter.log_valid_until = (
-                self.last_event_at + STALE_AFTER_SECONDS if self.last_event_at is not None else None
+                self.last_event_at + self._stale_threshold() if self.last_event_at is not None else None
             )
             self.adapter.sync_revision()
             if self.adapter.log_health != "live" or self.adapter.state.game_over:

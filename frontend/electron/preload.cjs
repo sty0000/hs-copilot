@@ -22,6 +22,12 @@ contextBridge.exposeInMainWorld('hsCopilot', {
   minimizeOverlay: () => ipcRenderer.send('minimize-overlay'),
   closeOverlay: () => ipcRenderer.send('close-overlay'),
   setIgnoreMouseEvents: (ignore) => ipcRenderer.send('set-ignore-mouse-events', Boolean(ignore)),
+  setOverlayWide: (wide) => ipcRenderer.send('set-overlay-wide', Boolean(wide)),
+  onToggleRival: (callback) => {
+    const listener = () => callback()
+    ipcRenderer.on('toggle-rival', listener)
+    return () => { ipcRenderer.removeListener('toggle-rival', listener) }
+  },
   setAnalysisEnabled: (enabled) => ipcRenderer.send('set-analysis-enabled', enabled === true),
   onAnalyze: (callback) => {
     const listenerId = ++nextListenerId

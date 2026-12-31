@@ -36,6 +36,8 @@ class DeckLogState:
     dbf_ids: list[int] = field(default_factory=list)
     listing_open: bool = False
     expected_size: int | None = None
+    deck_format: str | None = None
+    sideboard_dbfs: list[tuple[int, int]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -121,7 +123,7 @@ class DecksLogParser:
                 self._deck_line = 3
             elif step == 3 and re.fullmatch(r"AA[A-Za-z0-9+/]{4,1024}={0,2}", body):
                 try:
-                    cards, heroes, _, _ = parse_deckstring(body)
+                    cards, heroes, fmt, sideboards = parse_deckstring(body)
                 except (TypeError, ValueError, EOFError, OverflowError):
                     return self.state
                 if (len(heroes) == 1 and sum(n for _, n in cards) in {30, 40}
@@ -130,6 +132,17 @@ class DecksLogParser:
                         self.state.ranked_deck_id = self._bare_id
                     self.state.dbf_ids = [dbf for dbf, n in cards for _ in range(n)]
                     self.state.expected_size = len(self.state.dbf_ids)
+                    self.state.deck_format = {1: "wild", 2: "standard", 3: "classic", 4: "twist"}.get(int(fmt))
+                    valid_sideboards = [
+                        (owner, dbf, n) for dbf, n, owner in sideboards
+                        if 0 < dbf < 2**31 and 0 < owner < 2**31 and 1 <= n <= 2
+                    ]
+                    if sum(n for _, _, n in valid_sideboards) <= 16:
+                        self.state.sideboard_dbfs = [
+                            (owner, dbf) for owner, dbf, n in valid_sideboards for _ in range(n)
+                        ]
+                    else:
+                        self.state.sideboard_dbfs = []
                     try:
                         self.version = version_key(body)
                     except ValueError:
@@ -229,7 +242,7 @@ class ArenaLogParser:
             self.state.draft_status = "drafting"
         elif any(token in lower for token in ("draft_complete", "draft complete", "deck complete", "选牌完成")):
             self.state.draft_status = "complete"
-            if self.state.redraft_available and self.state.arena.mode == MODE_UNKNOWN:
+            if self.state.redraft_available and self.state.mode == MODE_UNKNOWN:
                 self.state.mode = MODE_UNKNOWN
         if any(token in lower for token in ("legendary pack", "legendary_pack", "首抓传说", "传说包")):
             self.state.first_pick_legendary_pack = True
