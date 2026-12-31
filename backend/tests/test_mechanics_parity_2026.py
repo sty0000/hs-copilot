@@ -658,6 +658,7 @@ def test_rewind_opponent_keep_no_bogus_return_and_rewound_draw_exact():
     for idx in range(30):
         lines.extend(entity(200 + idx, "", CONTROLLER=2, ZONE="DECK"))
     lines.extend(local_ready())
+    epoch_before_rewind = adapter.draw_epoch
     # Draw TIME_003 (100), play it, draw C_0 (101) during initial timeline, then GAME_RESET rewinds both (101 hidden back to DECK)!
     lines.extend(show(100, "TIME_003", CONTROLLER=1, ZONE="HAND", CARDTYPE="MINION", COST=3, REWIND=1))
     lines.extend([
@@ -700,6 +701,7 @@ def test_rewind_opponent_keep_no_bogus_return_and_rewound_draw_exact():
     assert lt["remaining_deck"]["exact"] is True
     assert lt["remaining_deck"]["deck_size"] == 29
     assert lt["remaining_deck"]["depleted"] == ["TIME_003"]
+    assert adapter.draw_epoch > epoch_before_rewind
 
 
 @pytest.mark.asyncio
@@ -1020,3 +1022,9 @@ def test_codex_review_p2_fixes_flag_ahead_kindred_dr_summons_and_shuffles():
     assert state_snapshot(a2, modes)["live_tracker"]["deck_order"]["opponent"]["bottom"] == ["BOT_A", "BOT_B"]
     feed(a2, change(200, "ZONE", "HAND"))  # Opponent deck shrinks from 2 -> 1 -> BOT_A consumed, only BOT_B remains!
     assert state_snapshot(a2, modes)["live_tracker"]["deck_order"]["opponent"]["bottom"] == ["BOT_B"]
+
+    # 12) Bottom marker cap keeps the true bottommost 6 entries (last 6), not the oldest 6!
+    a2.counters.clear_deck_order("opponent")
+    for ch in "ABCDEFG":
+        a2.counters.push_deck_order("opponent", "bottom", f"BOT_{ch}")
+    assert a2.counters.deck_order["opponent"]["bottom"] == [f"BOT_{ch}" for ch in "BCDEFG"]

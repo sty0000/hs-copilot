@@ -405,7 +405,10 @@ class TrackerCounters:
         else:
             bucket.append(card_id)
         if len(bucket) > 6:
-            del bucket[6:]
+            if position == "top":
+                del bucket[6:]
+            else:
+                del bucket[:-6]
 
     def consume_deck_leave(self, side: str, card_id: str | None = None, *, is_top_draw: bool = False) -> None:
         top = self.deck_order[side]["top"]

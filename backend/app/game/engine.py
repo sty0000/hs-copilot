@@ -700,7 +700,7 @@ class StreamingStateAdapter:
                 (c.entity_id, c.original_id, c.origin, c.zone, c.controller, c.card_id)
                 for c in self.instances.cards.values() if c.original_owner == "me" or c.controller == "me"
             )) if self.manual_reference else None,
-            self.mode_epoch, self.parse_error, self.awaiting_player, self.action_player, self.log_health, self._loaded_ids,
+            self.mode_epoch, self.draw_epoch, self.parse_error, self.awaiting_player, self.action_player, self.log_health, self._loaded_ids,
             self.deck_unavailable, self.live_evidence.epoch,
             self._compact_snapshot_ready, self.counters.numbered_turn,
             self._zone_snapshot_ready, self._has_starting_size, self.waiting_first_options, self._opening_pass_confirmed,
@@ -1030,6 +1030,7 @@ class StreamingStateAdapter:
         self.state.own_drawn_cards = list(saved["own_drawn_cards"])
         self.completed_steps = list(saved["completed_steps"])
         self._recent_draws = deque(saved["recent_draws"], maxlen=10)
+        self.draw_epoch += 1
         self.graveyard.rows = [row.copy() for row in saved["graveyard_rows"]]
         self._opponent_plays = saved["opponent_plays"].copy()
         self._counted_play_dr = set(saved.get("counted_play_dr", ()))
