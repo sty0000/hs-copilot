@@ -151,8 +151,8 @@ def _mechanic_counters(adapter: StreamingStateAdapter, counters: TrackerCounters
             bucket["kindred_schools"] = sorted(counters.last_turn_schools[side])
         if counters.minion_mana_spent[side] > 0:
             bucket["minion_mana_spent"] = counters.minion_mana_spent[side]
-        if counters.deathrattle_entities[side]:
-            bucket["deathrattles_summoned"] = len(counters.deathrattle_entities[side])
+        if counters.deathrattles_summoned[side] > 0:
+            bucket["deathrattles_summoned"] = counters.deathrattles_summoned[side]
         if counters.rafaam_played[side]:
             bucket["rafaam_played"] = len(counters.rafaam_played[side])
         if counters.true_shuffles[side] > 0:
@@ -294,7 +294,7 @@ class TrackerCounters:
         self.spell_schools: dict[str, set[str]] = {"me": set(), "opponent": set()}
         self.spell_school_counts: dict[str, Counter[str]] = {"me": Counter(), "opponent": Counter()}
         self.minion_mana_spent: dict[str, int] = {"me": 0, "opponent": 0}
-        self.deathrattle_entities: dict[str, set[int]] = {"me": set(), "opponent": set()}
+        self.deathrattles_summoned: dict[str, int] = {"me": 0, "opponent": 0}
         self.rafaam_played: dict[str, set[str]] = {"me": set(), "opponent": set()}
         self.dark_gift_entities: dict[str, set[int]] = {"me": set(), "opponent": set()}
         self.last_turn_tribes: dict[str, set[str]] = {"me": set(), "opponent": set()}
@@ -326,7 +326,7 @@ class TrackerCounters:
             "spell_schools": {k: set(v) for k, v in self.spell_schools.items()},
             "spell_school_counts": {k: Counter(v) for k, v in self.spell_school_counts.items()},
             "minion_mana_spent": self.minion_mana_spent.copy(),
-            "deathrattle_entities": {k: set(v) for k, v in self.deathrattle_entities.items()},
+            "deathrattles_summoned": self.deathrattles_summoned.copy(),
             "rafaam_played": {k: set(v) for k, v in self.rafaam_played.items()},
             "dark_gift_entities": {k: set(v) for k, v in self.dark_gift_entities.items()},
             "last_turn_tribes": {k: set(v) for k, v in self.last_turn_tribes.items()},
@@ -353,7 +353,7 @@ class TrackerCounters:
         self.spell_schools = {k: set(v) for k, v in saved["spell_schools"].items()}
         self.spell_school_counts = {k: Counter(v) for k, v in saved["spell_school_counts"].items()}
         self.minion_mana_spent = saved["minion_mana_spent"].copy()
-        self.deathrattle_entities = {k: set(v) for k, v in saved["deathrattle_entities"].items()}
+        self.deathrattles_summoned = saved["deathrattles_summoned"].copy()
         self.rafaam_played = {k: set(v) for k, v in saved["rafaam_played"].items()}
         self.dark_gift_entities = {k: set(v) for k, v in saved["dark_gift_entities"].items()}
         self.last_turn_tribes = {k: set(v) for k, v in saved["last_turn_tribes"].items()}
@@ -379,8 +379,6 @@ class TrackerCounters:
                            race_val: int | None, has_deathrattle: bool) -> None:
         if cost is not None and cost > 0:
             self.minion_mana_spent[side] += int(cost)
-        if has_deathrattle:
-            self.deathrattle_entities[side].add(eid)
         if race_val and int(race_val) in CONSTRUCTED_RACES:
             self.current_turn_tribes[side].add(CONSTRUCTED_RACES[int(race_val)])
         if card_id and card_id in RAFAAM_CARD_IDS:

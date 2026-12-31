@@ -600,6 +600,8 @@ class StreamingStateAdapter:
         self._prepare_saved_hand: dict[int, tuple[int, int | str | None, str | None, int | None, str]] = {}
         self._pending_starship_check: set[int] = set()
         self._active_inline_entity: int | None = None
+        self._just_entered_play: set[int] = set()
+        self._counted_play_dr: set[int] = set()
         self._unassigned_plays: list[_BoardEvent] = []
         self._unassigned_departures: list[tuple[_BoardEvent, str | None]] = []
         self._death_waves: list[_DeathWave] = []
@@ -748,8 +750,9 @@ class StreamingStateAdapter:
             tuple((s, tuple(self.counters.deck_order[s]["top"]), tuple(self.counters.deck_order[s]["bottom"]))
                   for s in ("me", "opponent")),
             tuple((s, len(self.counters.starship_pieces[s]), len(self.counters.dark_gift_entities[s]),
-                   self.counters.minion_mana_spent[s], len(self.counters.deathrattle_entities[s]),
-                   len(self.counters.rafaam_played[s]), tuple(sorted(self.counters.last_turn_tribes[s])),
+                   self.counters.minion_mana_spent[s], self.counters.deathrattles_summoned[s],
+                   len(self.counters.rafaam_played[s]), self.counters.true_shuffles[s],
+                   tuple(sorted(self.counters.last_turn_tribes[s])),
                    tuple(sorted(self.counters.last_turn_schools[s])))
                   for s in ("me", "opponent")),
             tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn,
@@ -1013,6 +1016,7 @@ class StreamingStateAdapter:
             "recent_draws": list(self._recent_draws),
             "graveyard_rows": [row.copy() for row in self.graveyard.rows],
             "opponent_plays": self._opponent_plays.copy(),
+            "counted_play_dr": set(self._counted_play_dr),
         }
 
     def _restore_rewind_checkpoint(self) -> None:
@@ -1028,8 +1032,35 @@ class StreamingStateAdapter:
         self._recent_draws = deque(saved["recent_draws"], maxlen=10)
         self.graveyard.rows = [row.copy() for row in saved["graveyard_rows"]]
         self._opponent_plays = saved["opponent_plays"].copy()
+        self._counted_play_dr = set(saved.get("counted_play_dr", ()))
+        self._just_entered_play.clear()
         self._hand_play = None
         self._action_probe = None
+
+    def _current_insert_source(self, eid: int, *, created_into_deck: bool) -> str | None:
+        """Identify the card causing the current deck insertion rather than stale creation provenance."""
+        if self._hslog_parser is not None:
+            cur = self._hslog_parser._parsing_state.current_block
+            while isinstance(cur, (packets.Block, packets.SubSpell)):
+                if isinstance(cur, packets.Block) and cur.type in (BlockType.POWER, BlockType.TRIGGER, BlockType.PLAY):
+                    effect_cid = getattr(cur, "effect_card_id", None)
+                    if isinstance(effect_cid, str) and effect_cid.strip():
+                        return effect_cid.strip()
+                    if isinstance(cur.entity, int):
+                        ent_tags = self._entity_tags.get(cur.entity, {})
+                        is_public = (
+                            cur.entity not in self._concealed_ids
+                            or (self._my_player_id is not None and ent_tags.get(T.CONTROLLER) == self._my_player_id)
+                        )
+                        if is_public:
+                            cid = self._entity_cards.get(cur.entity)
+                            if cid and cid.strip().upper() not in {"", "?", "UNKNOWN", "UNKNOWN_CARD"}:
+                                return cid
+                cur = getattr(cur, "parent", None)
+        if created_into_deck:
+            creator_cid, _ = self.public_creator(eid)
+            return creator_cid
+        return None
 
     def _record_created_deck_entry(self, eid: int, packet, tags: dict, *, was_concealed: bool = False) -> None:
         """Record a created-into-deck shuffle/placement regardless of ZONE vs CREATOR tag order."""
@@ -1048,7 +1079,7 @@ class StreamingStateAdapter:
         self._created_deck_shuffles.add(eid)
         own_dest = tags[T.CONTROLLER] == self._my_player_id
         side_label = "me" if own_dest else "opponent"
-        creator_cid, _ = self.public_creator(eid)
+        insert_source = self._current_insert_source(eid, created_into_deck=True)
         if own_dest:
             if isinstance(packet, (packets.ShowEntity, packets.FullEntity)) and packet.card_id:
                 pub_cid = packet.card_id
@@ -1061,7 +1092,7 @@ class StreamingStateAdapter:
         if pub_cid and pub_cid.strip().upper() in {"", "?", "UNKNOWN", "UNKNOWN_CARD"}:
             pub_cid = None
         self.counters.shuffles.append((self.counters.numbered_turn, side_label, pub_cid, "CREATED"))
-        if not self._update_deck_order_on_insert(side_label, pub_cid, creator_cid, is_shuffle=True):
+        if not self._update_deck_order_on_insert(side_label, pub_cid, insert_source, is_shuffle=True):
             self.counters.true_shuffles[side_label] += 1
 
     def _update_deck_order_on_insert(
@@ -1374,6 +1405,7 @@ class StreamingStateAdapter:
         hidden_ref = packet.entity if destination in (Zone.HAND, Zone.DECK, Zone.SECRET) else None
         if method == "DebugPrintPower" and not body.startswith("tag="):
             self._active_inline_entity = None
+            self._just_entered_play.clear()
             if self._pending_starship_check:
                 self._flush_pending_starships()
         if self._pending_identity and method == "DebugPrintPower" and not body.startswith("tag="):
@@ -2137,6 +2169,12 @@ class StreamingStateAdapter:
                 self._public_hand_cards[eid] = cid
         is_prepare_move = False
         if tag == T.ZONE and previous_zone != value:
+            if value == Zone.PLAY:
+                if not self._in_block_type(BlockType.GAME_RESET):
+                    self._just_entered_play.add(eid)
+            elif previous_zone == Zone.PLAY:
+                self._just_entered_play.discard(eid)
+                self._counted_play_dr.discard(eid)
             in_game_reset = self._in_block_type(BlockType.GAME_RESET)
             deck_action_block = self._active_block_of_type(BlockType.DECK_ACTION)
             is_prepare_leave = (
@@ -2190,7 +2228,7 @@ class StreamingStateAdapter:
                         side_label,
                     )
                 if not mulligan_active and not tags.get(T.SUPPRESS_MILL_ANIMATION) and not self._in_prepare_action(eid):
-                    creator_cid, _ = self.public_creator(eid)
+                    insert_source = self._current_insert_source(eid, created_into_deck=False)
                     # Only attach a card_id from already-public evidence; never leak private deck IDs.
                     if previous_zone == Zone.HAND:
                         pub_cid = self._entity_cards.get(eid) if own_dest else self._public_hand_cards.get(eid)
@@ -2199,7 +2237,7 @@ class StreamingStateAdapter:
                         self.counters.shuffles.append((self.counters.numbered_turn, side_label, pub_cid, "HAND"))
                         if not own_dest and pub_cid:
                             self.counters.opponent_known_deck[eid] = pub_cid
-                        if not self._update_deck_order_on_insert(side_label, pub_cid, creator_cid, is_shuffle=True):
+                        if not self._update_deck_order_on_insert(side_label, pub_cid, insert_source, is_shuffle=True):
                             self.counters.true_shuffles[side_label] += 1
                     elif previous_zone == Zone.PLAY:
                         pub_cid = None if was_concealed else self._entity_cards.get(eid)
@@ -2207,7 +2245,8 @@ class StreamingStateAdapter:
                             pub_cid = None
                         if not own_dest and pub_cid:
                             self.counters.opponent_known_deck[eid] = pub_cid
-                        self._update_deck_order_on_insert(side_label, pub_cid, creator_cid, is_shuffle=True)
+                        if not self._update_deck_order_on_insert(side_label, pub_cid, insert_source, is_shuffle=True):
+                            self.counters.true_shuffles[side_label] += 1
                     elif (previous_zone in (None, Zone.SETASIDE) and tags.get(T.CREATOR)
                             and eid not in self._opening_deck_entities):
                         self._record_created_deck_entry(eid, packet, tags, was_concealed=was_concealed)
@@ -2331,7 +2370,12 @@ class StreamingStateAdapter:
             self._turn_evidence = "unknown"
             if active == [self._turn_entity]:
                 self._turn_evidence = "me" if self._player_entities[active[0]] == self._my_player_id else "opponent"
-                turn_key = (self.counters.numbered_turn, self._turn_evidence)
+                effective_turn = (
+                    self.counters.numbered_turn + 1
+                    if self._flag_ahead and self.counters.numbered_turn is not None
+                    else self.counters.numbered_turn
+                )
+                turn_key = (effective_turn, self._turn_evidence)
                 if turn_key != self._last_active_turn_key:
                     self._last_active_turn_key = turn_key
                     self.counters.begin_side_turn(self._turn_evidence)
@@ -2408,8 +2452,10 @@ class StreamingStateAdapter:
                 self.sync_deck_size()
         if zone == Zone.PLAY and kind == CardType.MINION and controller in self._player_entities.values():
             side = "me" if own else "opponent"
-            if tags.get(T.DEATHRATTLE):
-                self.counters.deathrattle_entities[side].add(eid)
+            if (tags.get(T.DEATHRATTLE) and eid in self._just_entered_play
+                    and eid not in self._counted_play_dr):
+                self._counted_play_dr.add(eid)
+                self.counters.deathrattles_summoned[side] += 1
         if zone == Zone.PLAY and kind == CardType.HERO and controller in self._player_entities.values():
             self.matchup.observe_hero(self, controller)
         destination = None

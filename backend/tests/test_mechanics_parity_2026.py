@@ -885,3 +885,58 @@ def test_opponent_disguised_cross_side_play_and_extra_turn_kindred(tmp_path):
     ])
     hints = store.get_card_mechanic_hints(["EN_KIN"])
     assert hints["EN_KIN"] == {"blood_runes": 0, "is_kindred": True}
+
+
+def test_codex_review_p2_fixes_flag_ahead_kindred_dr_summons_and_shuffles():
+    """Verify all 4 Codex PR #118 review findings:
+    1. Flag-ahead CURRENT_PLAYER before TURN does not double-rotate Kindred.
+    2. Deathrattle summons count replay after bounce, and ignore post-entry buff/steal.
+    3. Re-shuffling a card previously created by a top-deck creator does not misclassify as top-deck placement.
+    4. Board-to-deck (PLAY -> DECK) shuffles increment shuffles_in.
+    """
+    adapter = StreamingStateAdapter()
+    adapter.tracker_only = True
+    modes = make_mode_adapter([f"C_{i}" for i in range(30)])
+    feed(
+        adapter,
+        *opening(),
+        *entity(100, "DR_MINION", CONTROLLER=1, ZONE="HAND", CARDTYPE="MINION", COST=2, CARDRACE=24, DEATHRATTLE=1),
+        *entity(101, "VANILLA", CONTROLLER=1, ZONE="PLAY", CARDTYPE="MINION", COST=2),
+        *entity(200, "OPP_DR", CONTROLLER=2, ZONE="PLAY", CARDTYPE="MINION", COST=3, DEATHRATTLE=1),
+        *entity(340, "BE_150", CONTROLLER=1, ZONE="PLAY", CARDTYPE="MINION"),
+        *local_ready(),
+        # 1) Play DR_MINION (Dragon + Deathrattle) -> summons = 1; bounce to HAND & replay -> summons = 2!
+        record("BLOCK_START BlockType=PLAY Entity=100 EffectCardId= EffectIndex=-1 Target=0 SubOption=-1"),
+        change(100, "ZONE", "PLAY"),
+        record("BLOCK_END"),
+        change(100, "ZONE", "HAND"),
+        record("BLOCK_START BlockType=PLAY Entity=100 EffectCardId= EffectIndex=-1 Target=0 SubOption=-1"),
+        change(100, "ZONE", "PLAY"),
+        record("BLOCK_END"),
+        # Granting DEATHRATTLE to VANILLA already in PLAY & stealing OPP_DR already in PLAY must NOT count as summons!
+        change(101, "DEATHRATTLE", 1),
+        change(200, "CONTROLLER", 1),
+        # 2) BE_150 creates TLC_816 on top -> draw TLC_816 -> later randomly shuffle TLC_816 back HAND -> DECK!
+        *entity(341, "TLC_816", CONTROLLER=1, ZONE="DECK", CREATOR=340),
+        *show(341, "TLC_816", CONTROLLER=1, ZONE="HAND", CARDTYPE="SPELL"),
+        *entity(342, "OTHER_TOP", CONTROLLER=1, ZONE="DECK", CREATOR=340),
+        change(341, "ZONE", "DECK"),  # Random shuffle from HAND (not BE_150!) -> clears deck_order & increments shuffles_in!
+        # 3) Shuffle VANILLA directly PLAY -> DECK -> also increments shuffles_in!
+        change(101, "ZONE", "DECK"),
+        # 4) Flag-ahead turn transition: CURRENT_PLAYER flips BEFORE TURN increments -> Kindred must rotate ONLY ONCE!
+        # First switch to opponent (flag-ahead TURN 2), then back to me (flag-ahead TURN 3) so Dragon is in last_turn_tribes!
+        change(2, "CURRENT_PLAYER", 0),
+        change(3, "CURRENT_PLAYER", 1),
+        change(1, "TURN", 2),
+        change(3, "RESOURCES", 2),
+        change(3, "CURRENT_PLAYER", 0),
+        change(2, "CURRENT_PLAYER", 1),
+        change(1, "TURN", 3),
+        change(2, "RESOURCES", 3),  # Second player-entity update AFTER TURN must NOT double-rotate Kindred!
+    )
+    lt = state_snapshot(adapter, modes)["live_tracker"]
+    mc = lt["mechanic_counters"]["me"]
+    assert mc["deathrattles_summoned"] == 2
+    assert mc["shuffles_in"] == 2
+    assert lt["deck_order"]["me"]["top"] == []
+    assert "DRAGON" in mc["kindred_tribes"]
