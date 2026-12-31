@@ -142,6 +142,11 @@ function secretSummary(slot: SecretSlot, current?: number | null) {
   const candidates = [...new Set(slot.candidates)].filter(t => Object.keys(triggers).includes(t))
   const excluded = [...new Set(slot.excluded)].filter((t): t is 'spell' | 'minion' =>
     (t === 'spell' || t === 'minion') && !candidates.includes(t))
+  if (excluded.length === 0 && (slot.pool_scope === 'class_format' || slot.pool_scope === 'class_all') &&
+      Array.isArray(slot.named_candidates) && (slot.eliminated_cards?.length ?? 0) > 0) {
+    const active = (Object.keys(triggers) as (keyof typeof triggers)[]).filter(t => slot.named_candidates!.some(c => c.trigger === t))
+    return active.length > 0 ? active.map(t => triggers[t]).join(' / ') : '当前池无匹配候选'
+  }
   const evidence = excluded.map(t => {
     const at = slot.excluded_at?.[t]
     if (current == null || !Number.isSafeInteger(current) || typeof at !== 'number' ||

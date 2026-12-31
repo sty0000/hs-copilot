@@ -214,4 +214,36 @@ it('exposes mode/format history filters without time tracking, unreadable log.co
     },
   }))
   expect(emptySecret).toContain('剩余 0 种（可能来自衍生/跨职业）')
+
+  // 4. Multi-secret slot (excluded empty, named eliminated non-empty) derives active triggers without contradicting eliminations
+  const multiSecret = renderToStaticMarkup(React.createElement(TrackerPanel, {
+    turn: 5,
+    live: true,
+    tracker: {
+      has_snapshot: true,
+      turn_number: 5,
+      format_type: 'standard',
+      zone_counts: { own_hand: 3, own_deck: 20, opponent_hand: 3, opponent_deck: 20 },
+      faces: {
+        CORE_EX1_287: { name: '法术反制', cost: 3, card_type: 'SPELL' },
+        CORE_LOOT_101: { name: '爆炸符文', cost: 3, card_type: 'SPELL' },
+      },
+      remaining_deck: { exact: false, cards: [] },
+      held_cards: [],
+      secret_slots: [{
+        candidates: ['spell', 'minion', 'attack', 'other'],
+        excluded: [],
+        excluded_at: {},
+        pool_scope: 'class_format',
+        secret_class: 'MAGE',
+        named_candidates: [{ card_id: 'CORE_LOOT_101', trigger: 'minion' }],
+        eliminated_cards: [{ card_id: 'CORE_EX1_287', trigger: 'spell', turn: 5, reason: '施法未触发' }],
+      }],
+      own_played_counts: {},
+      opponent_played_counts: {},
+      play_history: [],
+    },
+  }))
+  expect(multiSecret).toContain('奥秘候选 1 · 下怪必触发')
+  expect(multiSecret).not.toContain('施法必触发')
 })

@@ -583,6 +583,7 @@ export function Overlay() {
   </div>
   const overlayAnalysis = <>{state.completed_steps?.length > 0 && <section className="completed-steps"><span className="eyebrow">真机步序进度</span>{state.completed_steps.map((step: string, index: number) => <div key={`${step}-${index}`}><Check size={12} /> {step}</div>)}</section>}{mode === GATED_MODE && analysis.decision && <GateSummary decision={analysis.decision} />}{mode > 0 && analysis.analysis && <section className="llm-analysis"><ModelAdvice text={analysis.analysis} />{analysis.degraded && <Badge tone="gold">已降级为本地/纯算法</Badge>}</section>}</>
   return <main className="overlay" data-locked={preferences?.locked || undefined} data-glance={glance || undefined}
+    data-dual={Boolean(dualRail && glance) || undefined}
     style={{ '--tracker-size': (preferences?.font ?? 12) + 'px' } as React.CSSProperties}
     onMouseEnter={() => window.hsCopilot?.setIgnoreMouseEvents(false)}
     onMouseLeave={() => window.hsCopilot?.setIgnoreMouseEvents(true)}>
