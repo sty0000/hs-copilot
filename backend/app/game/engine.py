@@ -522,6 +522,7 @@ class _BoardEvent:
     # Keep only the instance reference until we can establish ownership.
     local_copy: int | None = None
     entity_id: int | None = None
+    starship_stats: tuple[int, int] | None = None
 
 
 @dataclass(slots=True)
@@ -1102,10 +1103,14 @@ class StreamingStateAdapter:
         if creator_cid in TOP_DECK_CREATORS:
             if card_id:
                 self.counters.push_deck_order(side, "top", card_id)
+            else:
+                self.counters.deck_order[side]["top"].clear()
             return True
         if creator_cid in BOTTOM_DECK_CREATORS:
             if card_id:
                 self.counters.push_deck_order(side, "bottom", card_id)
+            else:
+                self.counters.deck_order[side]["bottom"].clear()
             return True
         if is_shuffle:
             self.counters.clear_deck_order(side)
@@ -2595,13 +2600,9 @@ class StreamingStateAdapter:
         side = "me" if row.controller == self._my_player_id else "opponent"
         if destination is None:
             self.counters.deaths.append((row.turn, side, name))
-            if row.entity_id is not None:
-                dtags = self._entity_tags.get(row.entity_id, {})
-                if dtags.get(T.STARSHIP_PIECE):
-                    self.counters.record_starship_piece_death(
-                        side, row.entity_id, name,
-                        int(dtags.get(T.ATK, 0)), int(dtags.get(T.HEALTH, 0)),
-                    )
+            if row.entity_id is not None and row.starship_stats is not None:
+                atk, hp = row.starship_stats
+                self.counters.record_starship_piece_death(side, row.entity_id, name, atk, hp)
         else:
             self.counters.returns.append((row.turn, side, name, destination))
 
@@ -2635,6 +2636,8 @@ class StreamingStateAdapter:
             card_id = card.card_id
         ev = _BoardEvent(self.counters.numbered_turn, controller, card_id)
         ev.entity_id = eid
+        if tags.get(T.STARSHIP_PIECE):
+            ev.starship_stats = (max(0, int(tags.get(T.ATK, 0))), max(0, int(tags.get(T.HEALTH, 0))))
         return ev
 
     def _observe_play(self, eid: int, block) -> None:

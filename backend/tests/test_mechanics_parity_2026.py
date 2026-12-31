@@ -940,3 +940,24 @@ def test_codex_review_p2_fixes_flag_ahead_kindred_dr_summons_and_shuffles():
     assert mc["shuffles_in"] == 2
     assert lt["deck_order"]["me"]["top"] == []
     assert "DRAGON" in mc["kindred_tribes"]
+
+    # 5) Unknown top-deck placement above a known top card invalidates known-top order (no false next-draw claim)
+    # 6) Buffed Starship piece stats frozen before graveyard cleanup inside DEATHS block!
+    feed(
+        adapter,
+        *entity(343, "KNOWN_TOP", CONTROLLER=1, ZONE="DECK", CREATOR=340),
+        *entity(344, "", CONTROLLER=1, ZONE="DECK", CREATOR=340),  # Hidden top placement -> invalidates top!
+        *entity(350, "GDB_100", CONTROLLER=1, ZONE="PLAY", CARDTYPE="MINION", ATK=6, HEALTH=8, STARSHIP_PIECE=1),
+        record("BLOCK_START BlockType=DEATHS Entity=1 EffectCardId= EffectIndex=-1 Target=0 SubOption=-1"),
+        change(350, "ZONE", "GRAVEYARD"),
+        # Server resets buffed stats & clears STARSHIP_PIECE in GRAVEYARD before DEATHS BLOCK_END!
+        change(350, "ATK", 3),
+        change(350, "HEALTH", 4),
+        change(350, "STARSHIP_PIECE", 0),
+        record("BLOCK_END"),
+    )
+    lt2 = state_snapshot(adapter, modes)["live_tracker"]
+    assert lt2["deck_order"]["me"]["top"] == []
+    assert lt2["mechanic_counters"]["me"]["starship"] == {
+        "count": 1, "attack": 6, "health": 8, "pieces": ["GDB_100"],
+    }
