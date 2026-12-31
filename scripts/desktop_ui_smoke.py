@@ -1,4 +1,16 @@
-"""Live Electron UI smoke verification — MUST be launched exclusively via scripts/isolated_desktop.py."""
+"""Live Electron UI smoke verification — MUST be launched exclusively via scripts/isolated_desktop.py.
+
+Verifies on a private non-interactive Windows desktop (0 pixels on user desktop):
+  1. Pure-tracker launch (--tracker-only), /api/analyze blocked, 127.0.0.1 loopback listener ownership.
+  2. Live named Standard Mage secrets, multi-secret probes, mechanic bar, weapon/attack, opponent Coin,
+     resurrect pool, shuffle history, E.T.C. sideboard, and zero PRIVATE leaks.
+  3. Multi-DPI screenshot & overflow matrix across 100% / 125% / 150% / 175% (1.0, 1.25, 1.5, 1.75)
+     for BOTH 420px single-rail and 680px dual-rail side-by-side layouts.
+  4. Borderless fullscreen dummy target window Z-order verification: HS Copilot overlay carries
+     WS_EX_TOPMOST above the fullscreen target without stealing focus, and toggles WS_EX_TRANSPARENT
+     when click-through lock is enabled.
+  5. Dashboard constructed card search ("火球术") with Battlegrounds noise excluded.
+"""
 from __future__ import annotations
 
 import base64
@@ -28,9 +40,10 @@ _GET_TCP_TABLE = _IPHLPAPI.GetExtendedTcpTable
 _GET_TCP_TABLE.restype = w.DWORD
 _GET_TCP_TABLE.argtypes = (w.LPVOID, c.POINTER(w.DWORD), w.BOOL, w.ULONG, c.c_int, w.ULONG)
 
-_LOOPBACK_ADDR = 0x0100007F  # 127.0.0.1 in network byte order (little-endian DWORD)
+_LOOPBACK_ADDR = 0x0100007F
 _ERROR_INSUFFICIENT_BUFFER = 122
 _ERROR_MORE_DATA = 234
+_DPI_FACTORS = (1.0, 1.25, 1.5, 1.75)
 
 
 def _record(body: str, method: str = "DebugPrintPower") -> str:
@@ -55,14 +68,13 @@ def _port_free(port: int = 8765) -> bool:
 
 
 def _job_pids(proc) -> set[int]:
-    """Return all PIDs currently belonging to the isolated JobObject (grows buffer on ERROR_MORE_DATA)."""
     if not proc.job:
         return {proc.pid}
     size = 4096
     for _ in range(4):
         buf = (c.c_ubyte * size)()
         ret = w.DWORD()
-        if _QUERY_JOB(proc.job, 3, c.byref(buf), size, c.byref(ret)):  # JobObjectBasicProcessIdList
+        if _QUERY_JOB(proc.job, 3, c.byref(buf), size, c.byref(ret)):
             count = c.c_uint32.from_buffer(buf, 4).value
             ptr_size = c.sizeof(c.c_void_p)
             pids = set()
@@ -78,12 +90,11 @@ def _job_pids(proc) -> set[int]:
 
 
 def _owns_listener(proc, port: int) -> bool:
-    """Confirm 127.0.0.1:<port> is actively listening and owned by a process inside our JobObject."""
     size = w.DWORD(4096)
     buf = None
     for _ in range(6):
         buf = (c.c_ubyte * max(size.value, 64))()
-        rc = _GET_TCP_TABLE(c.byref(buf), c.byref(size), False, 2, 3, 0)  # AF_INET, TCP_TABLE_OWNER_PID_LISTENER
+        rc = _GET_TCP_TABLE(c.byref(buf), c.byref(size), False, 2, 3, 0)
         if rc == 0:
             break
         if rc == _ERROR_INSUFFICIENT_BUFFER:
@@ -96,7 +107,7 @@ def _owns_listener(proc, port: int) -> bool:
     job_pids = _job_pids(proc)
     target_port = socket.htons(port)
     for i in range(num):
-        off = 4 + i * 24  # MIB_TCPROW_OWNER_PID: state, localAddr, localPort, remoteAddr, remotePort, owningPid
+        off = 4 + i * 24
         state = c.c_uint32.from_buffer(buf, off).value
         local_addr = c.c_uint32.from_buffer(buf, off + 4).value
         local_port = c.c_uint32.from_buffer(buf, off + 8).value & 0xFFFF
@@ -117,6 +128,27 @@ def _wait(label: str, check, seconds: float = 25):
             pass
         time.sleep(0.05)
     raise TimeoutError(label)
+
+
+def _run_topmost_probe(workspace: Path, tag: str, electron_pid: int) -> dict:
+    iso_script = Path(__file__).resolve().parent / "isolated_desktop.py"
+    out_json = workspace / f"topmost-{tag}.json"
+    probe = subprocess.Popen(
+        [sys.executable, "-B", str(iso_script), "--verify-topmost", str(out_json), str(electron_pid)],
+        cwd=workspace,
+        env=dict(os.environ),
+    )
+    try:
+        rc = probe.wait(15)
+    except subprocess.TimeoutExpired:
+        probe.terminate()
+        try:
+            probe.wait(5)
+        finally:
+            probe.close()
+        raise
+    assert rc == 0 and out_json.is_file(), f"topmost probe ({tag}) failed (rc={rc})"
+    return json.loads(out_json.read_text(encoding="utf-8"))
 
 
 class _CDPPage:
@@ -146,7 +178,6 @@ class _CDPPage:
 
 
 def _seed_synthetic_catalog(db_path: Path) -> None:
-    """Seed a complete synthetic catalog covering every dbfId in _deck_code() when production DB is absent."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
     from app.knowledge.engine import KnowledgeStore
 
@@ -329,6 +360,38 @@ def main() -> None:
             overlay = _wait("overlay page", lambda: find_page("overlay"), 25)
             _wait("overlay pure switch", lambda: overlay.js("document.querySelector('.overlay .tracker-switch input')?.checked===true"), 20)
 
+            # 1. Borderless fullscreen target Z-order + TopMost + Click-Through lock verification
+            # Simulate active hover first so unlocked overlay MUST NOT have WS_EX_TRANSPARENT.
+            overlay.js("window.hsCopilot.setIgnoreMouseEvents(false); true")
+            time.sleep(0.15)
+            topmost_unlocked = _run_topmost_probe(workspace, "unlocked", proc.pid)
+            assert (
+                topmost_unlocked["overlay_found"]
+                and topmost_unlocked["overlay_topmost"]
+                and not topmost_unlocked["overlay_transparent"]
+                and topmost_unlocked["above_borderless_fullscreen"]
+                and not topmost_unlocked["stole_focus"]
+            ), topmost_unlocked
+
+            # Enable click-through lock while still hovered -> verify WS_EX_TRANSPARENT turns ON!
+            locked_reply = dashboard.js("window.hsCopilot.overlayPreferences({ locked: true })")
+            assert locked_reply and locked_reply.get("locked") is True, locked_reply
+            time.sleep(0.15)
+            topmost_locked = _run_topmost_probe(workspace, "locked", proc.pid)
+            assert (
+                topmost_locked["overlay_found"]
+                and topmost_locked["overlay_topmost"]
+                and topmost_locked["overlay_transparent"]
+                and topmost_locked["above_borderless_fullscreen"]
+                and not topmost_locked["stole_focus"]
+            ), topmost_locked
+            unlocked_reply = dashboard.js("window.hsCopilot.overlayPreferences({ locked: false })")
+            assert unlocked_reply and unlocked_reply.get("locked") is False, unlocked_reply
+            time.sleep(0.15)
+            topmost_reunlocked = _run_topmost_probe(workspace, "reunlocked", proc.pid)
+            assert not topmost_reunlocked["overlay_transparent"], topmost_reunlocked
+
+            # 2. Feed live constructed match & measure /api/state latency
             code = _deck_code()
             (session / "Decks.log").write_text(
                 f"D 01:01:00.0000000 Finding Game With Deck:\n"
@@ -340,7 +403,6 @@ def main() -> None:
             (session / "Power.log").write_text(_power_scenario(), encoding="utf-8")
             req("/api/logs/poll", {}).raise_for_status()
 
-            # Warm up 1 request before timing p50/p95
             warm = req("/api/state").raise_for_status()
             assert "PRIVATE" not in warm.text
             latencies_ms: list[float] = []
@@ -373,29 +435,39 @@ def main() -> None:
                 15,
             )
 
-            overlay.call("Emulation.setDeviceMetricsOverride", width=420, height=720, deviceScaleFactor=1, mobile=False)
-            _wait("viewport 420", lambda: overlay.js("[innerWidth,innerHeight]") == [420, 720])
-            time.sleep(0.2)
-            single = overlay.js(f"""(() => {{
-                const root = document.querySelector('main.overlay');
-                const t = document.body.innerText;
-                return {{
-                    overflow: root.scrollWidth > root.clientWidth + 1,
-                    hasNamedSecret: t.includes('爆炸符文') && t.includes('绿洲盟军'),
-                    hasEliminatedSummary: t.includes('已排除 {elim_count} 种'),
-                    multiSecretAligned: !t.includes('奥秘候选 1 · 施法必触发'),
-                    hasMechanicBar: t.includes('尸体 5') && t.includes('法术 1'),
-                    hasWeapon: t.includes('武器 3/2'),
-                    hasCoin: t.includes('硬币'),
-                    hasResurrect: t.includes('可复活随从池'),
-                    hasShuffle: t.includes('洗入牌库'),
-                    hasSideboard: t.includes('备牌'),
-                    noPrivateLeak: !t.includes('PRIVATE'),
-                }};
-            }})()""")
-            overlay.capture("overlay-single-420")
-            assert not single["overflow"] and all(v for k, v in single.items() if k != "overflow"), single
+            # 3. Multi-DPI matrix (100% / 125% / 150% / 175%) for 420px single-rail
+            dpi_matrix: dict[str, dict] = {"single_420": {}, "dual_680": {}}
+            single_100 = None
+            for dpi in _DPI_FACTORS:
+                pct = int(round(dpi * 100))
+                overlay.call("Emulation.setDeviceMetricsOverride", width=420, height=720, deviceScaleFactor=dpi, mobile=False)
+                _wait(f"single viewport dpi {pct}", lambda d=dpi: overlay.js("[innerWidth,innerHeight,devicePixelRatio]") == [420, 720, d])
+                time.sleep(0.15)
+                check = overlay.js(f"""(() => {{
+                    const root = document.querySelector('main.overlay');
+                    const t = document.body.innerText;
+                    return {{
+                        dpr: window.devicePixelRatio,
+                        overflow: root.scrollWidth > root.clientWidth + 1,
+                        hasNamedSecret: t.includes('爆炸符文') && t.includes('绿洲盟军'),
+                        hasEliminatedSummary: t.includes('已排除 {elim_count} 种'),
+                        multiSecretAligned: !t.includes('奥秘候选 1 · 施法必触发'),
+                        hasMechanicBar: t.includes('尸体 5') && t.includes('法术 1'),
+                        hasWeapon: t.includes('武器 3/2'),
+                        hasCoin: t.includes('硬币'),
+                        hasResurrect: t.includes('可复活随从池'),
+                        hasShuffle: t.includes('洗入牌库'),
+                        hasSideboard: t.includes('备牌'),
+                        noPrivateLeak: !t.includes('PRIVATE'),
+                    }};
+                }})()""")
+                overlay.capture(f"overlay-420-dpi{pct}")
+                assert not check["overflow"] and all(v for k, v in check.items() if k not in ("overflow", "dpr")), (pct, check)
+                dpi_matrix["single_420"][f"{pct}%"] = check
+                if pct == 100:
+                    single_100 = check
 
+            # 4. Toggle Dual-Rail and run Multi-DPI matrix (100% / 125% / 150% / 175%) for 680px dual-rail
             assert overlay.js("""(() => {
                 const btn = document.querySelector('button[aria-label="切换双侧并排悬浮窗"]');
                 if (!btn) return false;
@@ -403,24 +475,32 @@ def main() -> None:
                 return true;
             })()"""), "Dual-rail toggle missing"
             _wait("dual-rail-grid", lambda: overlay.js("!!document.querySelector('.dual-rail-grid')"), 10)
-            overlay.call("Emulation.setDeviceMetricsOverride", width=680, height=720, deviceScaleFactor=1, mobile=False)
-            _wait("viewport 680", lambda: overlay.js("[innerWidth,innerHeight]") == [680, 720])
-            time.sleep(0.2)
-            dual = overlay.js("""(() => {
-                const root = document.querySelector('main.overlay');
-                const grid = document.querySelector('.dual-rail-grid');
-                const own = document.querySelector('.rail-own')?.getBoundingClientRect();
-                const opp = document.querySelector('.rail-opponent')?.getBoundingClientRect();
-                return {
-                    overflow: root.scrollWidth > root.clientWidth + 1,
-                    sideBySide: !!(own && opp && opp.left >= own.right - 2),
-                    gridWidth: Math.round(grid?.getBoundingClientRect().width || 0),
-                    noPrivateLeak: !document.body.innerText.includes('PRIVATE'),
-                };
-            })()""")
-            overlay.capture("overlay-dual-680")
-            assert not dual["overflow"] and dual["sideBySide"] and dual["gridWidth"] > 620 and dual["noPrivateLeak"], dual
+            dual_100 = None
+            for dpi in _DPI_FACTORS:
+                pct = int(round(dpi * 100))
+                overlay.call("Emulation.setDeviceMetricsOverride", width=680, height=720, deviceScaleFactor=dpi, mobile=False)
+                _wait(f"dual viewport dpi {pct}", lambda d=dpi: overlay.js("[innerWidth,innerHeight,devicePixelRatio]") == [680, 720, d])
+                time.sleep(0.15)
+                check = overlay.js("""(() => {
+                    const root = document.querySelector('main.overlay');
+                    const grid = document.querySelector('.dual-rail-grid');
+                    const own = document.querySelector('.rail-own')?.getBoundingClientRect();
+                    const opp = document.querySelector('.rail-opponent')?.getBoundingClientRect();
+                    return {
+                        dpr: window.devicePixelRatio,
+                        overflow: root.scrollWidth > root.clientWidth + 1,
+                        sideBySide: !!(own && opp && opp.left >= own.right - 2),
+                        gridWidth: Math.round(grid?.getBoundingClientRect().width || 0),
+                        noPrivateLeak: !document.body.innerText.includes('PRIVATE'),
+                    };
+                })()""")
+                overlay.capture(f"overlay-680-dpi{pct}")
+                assert not check["overflow"] and check["sideBySide"] and check["gridWidth"] > 620 and check["noPrivateLeak"], (pct, check)
+                dpi_matrix["dual_680"][f"{pct}%"] = check
+                if pct == 100:
+                    dual_100 = check
 
+            # 5. Dashboard Constructed Card Search
             dashboard.call("Emulation.setDeviceMetricsOverride", width=1280, height=820, deviceScaleFactor=1, mobile=False)
             _wait("dashboard viewport", lambda: dashboard.js("[innerWidth,innerHeight]") == [1280, 820])
             assert dashboard.js("""(() => {
@@ -454,8 +534,13 @@ def main() -> None:
                 "catalog_total": diag["catalog"]["total"],
                 "api_state_p50_ms": round(latencies_ms[len(latencies_ms) // 2], 2),
                 "api_state_p95_ms": round(latencies_ms[int(len(latencies_ms) * 0.95)], 2),
-                "single_rail_420": single,
-                "dual_rail_680": dual,
+                "borderless_topmost": {
+                    "unlocked": topmost_unlocked,
+                    "locked": topmost_locked,
+                },
+                "single_rail_420": single_100,
+                "dual_rail_680": dual_100,
+                "dpi_matrix": dpi_matrix,
                 "dashboard": dash,
             }
             assert metrics["api_state_p95_ms"] < 250, metrics

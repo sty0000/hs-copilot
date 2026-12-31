@@ -87,6 +87,60 @@ def test_explicit_missing_power_log_fails_instead_of_skipping(tmp_path):
     assert res.status == "FAIL"
 
 
+def test_batch_power_logs_gate_replays_multi_game_directory_and_rejects_missing(tmp_path):
+    runner = _load_runner()
+    py = runner._python_exe()
+    missing = runner.gate_batch_power_logs(py, [tmp_path / "no-such-dir"], auto_discover=False)
+    assert missing.status == "FAIL"
+
+    # Synthetic 2-game Power.log verifying multi-game splitting, continuous reset & zero parse errors
+    log_dir = tmp_path / "session_1"
+    log_dir.mkdir()
+    game_lines = (
+        "D 01:02:03.0000000 GameState.DebugPrintPower() - CREATE_GAME\n"
+        "D 01:02:03.0000001 GameState.DebugPrintGame() - FormatType=FT_STANDARD\n"
+        "D 01:02:03.0000002 GameState.DebugPrintGame() - GameType=GT_RANKED\n"
+        "D 01:02:03.0000003 GameState.DebugPrintPower() - GameEntity EntityID=1\n"
+        "D 01:02:03.0000004 GameState.DebugPrintPower() -     tag=TURN value=3\n"
+        "D 01:02:03.0000005 GameState.DebugPrintPower() - Player EntityID=2 PlayerID=1 GameAccountId=[hi=1 lo=1]\n"
+        "D 01:02:03.0000006 GameState.DebugPrintPower() - Player EntityID=3 PlayerID=2 GameAccountId=[hi=1 lo=2]\n"
+        "D 01:02:03.0000007 GameState.DebugPrintGame() - PlayerID=1, PlayerName=Hero#1111\n"
+        "D 01:02:03.0000008 GameState.DebugPrintGame() - PlayerID=2, PlayerName=Rival#2222\n"
+        "D 01:02:03.0000009 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=6 CardID=CS2_029\n"
+        "D 01:02:03.0000010 GameState.DebugPrintPower() -     tag=CONTROLLER value=1\n"
+        "D 01:02:03.0000011 GameState.DebugPrintPower() -     tag=ZONE value=HAND\n"
+        "D 01:02:03.0000012 GameState.DebugPrintOptions() - id=1\n"
+        "D 01:02:03.0000013 GameState.DebugPrintOptions() - option 1 type=POWER mainEntity=6\n"
+        "D 01:02:03.0000014 GameState.DebugPrintPower() - TAG_CHANGE Entity=Hero#1111 tag=PLAYSTATE value=WON\n"
+        "D 01:02:03.0000015 GameState.DebugPrintPower() - TAG_CHANGE Entity=Rival#2222 tag=PLAYSTATE value=LOST\n"
+        "D 01:02:03.0000016 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=STATE value=COMPLETE\n"
+    )
+    (log_dir / "Power.log").write_text(game_lines + game_lines, encoding="utf-8")
+    # Companion checkpoint file must actually execute asynchronously and pass!
+    cp = {
+        "lines": 34,
+        "checkpoints": [{"line": 14, "phase": "live", "has_snapshot": True, "turn": 3}],
+        "outcomes": ["win", "win"],
+    }
+    (log_dir / "demo.checkpoints.json").write_text(json.dumps(cp), encoding="utf-8")
+    res = runner.gate_batch_power_logs(py, [tmp_path], auto_discover=False)
+    assert res.status == "PASS", res
+    m = res.details["metrics"]
+    assert m["files_scanned"] == 1
+    assert m["total_segments"] == 2
+    assert m["parse_errors"] == 0
+    assert m["continuous_reset_ok"] is True
+    assert m["completed_games"] == 2 and m["resolved_outcomes"] == 2
+    assert m["checkpoint_runs"] == 1 and m["checkpoint_passed"] == 1
+    # Must never expose raw filesystem paths in anonymized segment IDs
+    assert str(tmp_path) not in json.dumps(m)
+    # Failing checkpoint must fail the batch gate (not false-green)
+    cp_bad = {**cp, "outcomes": ["loss", "win"]}
+    (log_dir / "demo.checkpoints.json").write_text(json.dumps(cp_bad), encoding="utf-8")
+    res_bad = runner.gate_batch_power_logs(py, [tmp_path], auto_discover=False)
+    assert res_bad.status == "FAIL" and res_bad.details["metrics"]["checkpoint_passed"] == 0
+
+
 def test_acceptance_runner_core_and_live_gates_pass_cleanly():
     runner = _load_runner()
     py = runner._python_exe()

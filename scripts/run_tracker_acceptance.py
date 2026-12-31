@@ -686,6 +686,158 @@ elif mode == "real":
     print(json.dumps(run_real(), ensure_ascii=False))
 elif mode == "live":
     print(json.dumps(run_live(), ensure_ascii=False))
+elif mode == "batch":
+    import tracemalloc
+    from app.logs.watcher import discover_logs_roots
+
+    raw_dirs = json.loads(real_log_arg) if real_log_arg else []
+    include_auto = (real_db_arg == "auto")
+    roots = []
+    seen_roots = set()
+    for d in raw_dirs:
+        p = Path(d).resolve()
+        if p not in seen_roots:
+            seen_roots.add(p)
+            roots.append(p)
+    if include_auto:
+        for r in [backend_dir.parent / ".local" / "power_logs", *discover_logs_roots()]:
+            try:
+                rp = r.resolve()
+            except OSError:
+                continue
+            if rp.is_dir() and rp not in seen_roots:
+                seen_roots.add(rp)
+                roots.append(rp)
+
+    log_files = []
+    seen_files = set()
+    for r in roots:
+        if r.is_file() and r.name.lower() == "power.log":
+            candidates = [r]
+        elif r.is_dir():
+            candidates = sorted(r.rglob("Power.log"))
+        else:
+            candidates = []
+        for lf in candidates:
+            rlf = lf.resolve()
+            if rlf not in seen_files:
+                seen_files.add(rlf)
+                log_files.append(rlf)
+
+    tracemalloc.start()
+    t_all = time.perf_counter()
+    segments = []
+    total_lines = 0
+    parse_errors = 0
+    zero_model_all = True
+    continuous_ok = True
+    completed_games = 0
+    resolved_outcomes = 0
+    opening_30_or_40 = 0
+    checkpoint_runs = 0
+    checkpoint_passed = 0
+    checkpoint_errors = []
+    scripts_dir = str(backend_dir / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+    for f_idx, lf in enumerate(log_files, 1):
+        lines = lf.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        total_lines += len(lines)
+        starts = [i for i, ln in enumerate(lines) if "GameState.DebugPrintPower() - CREATE_GAME" in ln]
+        if not starts:
+            continue
+        # Continuous cross-match stream on ONE adapter to catch state-bleeding regressions
+        a_cont = StreamingStateAdapter()
+        a_cont.tracker_only = True
+        for ln in lines:
+            a_cont.consume_power_line(ln)
+            if a_cont.parse_error:
+                continuous_ok = False
+                break
+        if state_snapshot(a_cont, LogModeAdapter())["live_tracker"].get("analysis_request_id") is not None:
+            zero_model_all = False
+
+        # Individual per-match segment replay
+        for s_idx, st in enumerate(starts, 1):
+            end = starts[s_idx] if s_idx < len(starts) else len(lines)
+            seg_lines = lines[st:end]
+            t_seg = time.perf_counter()
+            a = StreamingStateAdapter()
+            a.tracker_only = True
+            for ln in seg_lines:
+                a.consume_power_line(ln)
+            seg_ms = round((time.perf_counter() - t_seg) * 1000, 1)
+            lt = state_snapshot(a, LogModeAdapter())["live_tracker"]
+            orig_me = sum(1 for c in a.instances.cards.values() if c.original_owner == "me" and c.origin == "deck")
+            if a.parse_error:
+                parse_errors += 1
+            if lt.get("analysis_request_id") is not None:
+                zero_model_all = False
+            outcome = a.power_outcome()
+            is_trackable_finished = (
+                a.state.game_over
+                and not a._spectating
+                and a._my_player_id is not None
+                and len(a._player_entities) == 2
+            )
+            if is_trackable_finished:
+                completed_games += 1
+                if outcome in ("win", "loss", "tie"):
+                    resolved_outcomes += 1
+            if orig_me in (30, 40):
+                opening_30_or_40 += 1
+            segments.append({
+                "id": f"log_{f_idx:02d}/seg_{s_idx:02d}",
+                "lines": len(seg_lines),
+                "replay_ms": seg_ms,
+                "parse_error": a.parse_error,
+                "format_type": lt.get("format_type"),
+                "game_type": lt.get("game_type"),
+                "turn_number": lt.get("turn_number"),
+                "own_class": lt.get("own_class"),
+                "opponent_class": lt.get("opponent_class"),
+                "game_over": a.state.game_over,
+                "outcome": outcome,
+                "orig_deck_me": orig_me,
+                "deaths": len(lt.get("death_history") or []),
+            })
+
+        # Run companion checkpoint file if present beside Power.log
+        for cp in sorted(lf.parent.glob("*.checkpoints.json")):
+            checkpoint_runs += 1
+            try:
+                import verify_tracker_checkpoints as vtc
+                exp = vtc.labels(cp.read_text(encoding="utf-8-sig"))
+                with lf.open("rb") as fh:
+                    res = asyncio.run(vtc.verify(fh, exp))
+                if isinstance(res, dict) and res.get("status") == "pass":
+                    checkpoint_passed += 1
+                else:
+                    checkpoint_errors.append(f"log_{f_idx:02d}/{cp.name}: {res}")
+            except Exception as exc:
+                checkpoint_errors.append(f"log_{f_idx:02d}/{cp.name}: {type(exc).__name__}: {exc}")
+
+    elapsed_s = max(1e-6, time.perf_counter() - t_all)
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    print(json.dumps({
+        "files_scanned": len(log_files),
+        "total_segments": len(segments),
+        "total_lines": total_lines,
+        "parse_errors": parse_errors,
+        "continuous_reset_ok": continuous_ok,
+        "zero_model_all": zero_model_all,
+        "completed_games": completed_games,
+        "resolved_outcomes": resolved_outcomes,
+        "opening_30_or_40_games": opening_30_or_40,
+        "checkpoint_runs": checkpoint_runs,
+        "checkpoint_passed": checkpoint_passed,
+        "checkpoint_errors": checkpoint_errors,
+        "throughput_lines_per_sec": round(total_lines / elapsed_s, 1),
+        "peak_memory_mib": round(peak_bytes / (1024 * 1024), 2),
+        "segments": segments,
+    }, ensure_ascii=False))
 '''
 
 
@@ -875,6 +1027,59 @@ def gate_real_local_assets(python: Path, power_log: Path | None, *, explicit_pow
         duration_ms=ms,
         summary=f"{len(checks) - len(failed)}/{len(checks)} real-asset checks passed" + ("" if not failed else f" (failed: {', '.join(failed)})"),
         details={"checks": checks, "is_default_fixture": is_default_fixture, "metrics": data},
+    )
+
+
+def gate_batch_power_logs(python: Path, log_dirs: list[Path], *, auto_discover: bool = False) -> GateResult:
+    t0 = time.perf_counter()
+    for d in log_dirs:
+        if not d.exists():
+            return GateResult(
+                name="batch_power_logs",
+                status="FAIL",
+                duration_ms=0.0,
+                summary=f"Explicit --power-logs-dir does not exist: {d}",
+            )
+    proc = subprocess.run(
+        [
+            str(python), "-B", "-", str(ROOT / "backend"), "batch",
+            "auto" if auto_discover else "explicit",
+            json.dumps([str(d.resolve()) for d in log_dirs]),
+        ],
+        cwd=ROOT,
+        input=CORE_WORKER,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+        env=_clean_env(),
+    )
+    ms = round((time.perf_counter() - t0) * 1000, 1)
+    if proc.returncode != 0:
+        return GateResult("batch_power_logs", "FAIL", ms, f"Batch replay worker failed: {proc.stderr[-800:]}")
+    data = json.loads(proc.stdout)
+    if data["files_scanned"] == 0 or data["total_segments"] == 0:
+        if log_dirs:
+            return GateResult("batch_power_logs", "FAIL", ms, "No Power.log match segments found in explicit --power-logs-dir")
+        return GateResult("batch_power_logs", "SKIP", ms, "No local Power.log files discovered (clean checkout)")
+
+    checks = {
+        "zero_parse_errors": data["parse_errors"] == 0,
+        "continuous_cross_match_reset_ok": data["continuous_reset_ok"] is True,
+        "zero_model_all_segments": data["zero_model_all"] is True,
+        "completed_outcomes_resolved": data["completed_games"] == data["resolved_outcomes"],
+        "checkpoints_all_passed": data["checkpoint_runs"] == data["checkpoint_passed"],
+        "peak_memory_under_256mib": data["peak_memory_mib"] < 256.0,
+    }
+    failed = [k for k, v in checks.items() if not v]
+    return GateResult(
+        name="batch_power_logs",
+        status="PASS" if not failed else "FAIL",
+        duration_ms=ms,
+        summary=(
+            f"{data['files_scanned']} files / {data['total_segments']} games / {data['total_lines']} lines: "
+            f"{data['parse_errors']} parse errors, {data['resolved_outcomes']}/{data['completed_games']} finished outcomes resolved, "
+            f"{data['throughput_lines_per_sec']:.0f} lines/s, peak {data['peak_memory_mib']} MiB"
+            + ("" if not failed else f" (failed: {', '.join(failed)})")
+        ),
+        details={"checks": checks, "metrics": data},
     )
 
 
@@ -1091,7 +1296,8 @@ def gate_isolated_desktop(
             status="PASS",
             duration_ms=ms,
             summary=(
-                f"420px single & 680px dual (gridWidth={metrics['dual_rail_680']['gridWidth']}) passed, "
+                f"4-DPI (100%-175%) 420px & 680px (gridWidth={metrics['dual_rail_680']['gridWidth']}) + "
+                f"borderless topmost & passthrough lock passed, "
                 f"p50={metrics['api_state_p50_ms']}ms, p95={metrics['api_state_p95_ms']}ms, 0 leaks"
             ),
             details=metrics,
@@ -1144,6 +1350,21 @@ def _render_markdown(report: dict[str, Any]) -> str:
             lines.append(f"| 真实日志段 2 重连胜负 | `{b_real.get('real_log_seg2', {}).get('outcome')}` | `{a_real['real_log_seg2']['outcome']}` |")
         if "real_db" in a_real:
             lines.append(f"| 真实卡库查 `火球术` 非可收藏干扰 | `{b_real.get('real_db', {}).get('fireball_filtered_non_collectible')}` | `{a_real['real_db']['fireball_filtered_non_collectible']}` |")
+    batch_gate = next((g for g in report["gates"] if g["name"] == "batch_power_logs" and "metrics" in g.get("details", {})), None)
+    if batch_gate:
+        bm = batch_gate["details"]["metrics"]
+        lines.extend([
+            "",
+            f"## 批量真实 `Power.log` 回放汇总（{bm['files_scanned']} 文件 / {bm['total_segments']} 局 / {bm['total_lines']} 行）",
+            "",
+            "| 匿名段 | 行数 | 耗时 (ms) | 赛制 / 模式 | 职业对阵 | 回合 | 完局 / 胜负 | 原始套牌 | 错误 |",
+            "|---|---:|---:|---|---|---:|---|---:|---|",
+        ])
+        for seg in bm.get("segments", []):
+            matchup = f"{seg['own_class'] or '?'} vs {seg['opponent_class'] or '?'}"
+            mode_str = f"{seg['format_type'] or '?'} / {seg['game_type'] or '?'}"
+            fin_str = f"{'完局' if seg['game_over'] else '未完'} / `{seg['outcome']}`"
+            lines.append(f"| `{seg['id']}` | {seg['lines']} | {seg['replay_ms']} | {mode_str} | {matchup} | {seg['turn_number'] or '—'} | {fin_str} | {seg['orig_deck_me']} | `{seg['parse_error']}` |")
     lines.append("")
     return "\n".join(lines)
 
@@ -1162,6 +1383,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exe", type=Path, default=None, help="Optional pre-unpacked HS Copilot.exe for --desktop.")
     parser.add_argument("--compare-ref", type=str, default=None, help="Optional git ref (e.g. preview/tracker-1229) for Before vs After comparison.")
     parser.add_argument("--power-log", type=Path, default=None, help="Optional read-only local Power.log (defaults to repo local recording if present).")
+    parser.add_argument("--power-logs-dir", type=Path, action="append", default=[], help="Directory (repeatable) containing Power.log files for batch regression replay.")
+    parser.add_argument("--batch-logs", action="store_true", help="Auto-discover local Power.log sessions (read-only) and run batch multi-game regression.")
     parser.add_argument("--out-dir", type=Path, default=None, help="Output directory for JSON/Markdown reports and screenshots.")
     args = parser.parse_args(argv)
 
@@ -1191,6 +1414,11 @@ def main(argv: list[str] | None = None) -> int:
     run_gate("core_parity", lambda: gate_core_parity(python))
     run_gate("live_http_ws_service", lambda: gate_live_service(python))
     run_gate("real_local_assets", lambda: gate_real_local_assets(python, power_log, explicit_power_log=explicit_power_log))
+    if args.power_logs_dir or args.batch_logs or args.full:
+        run_gate(
+            "batch_power_logs",
+            lambda: gate_batch_power_logs(python, args.power_logs_dir, auto_discover=bool(args.batch_logs or args.full or not args.power_logs_dir)),
+        )
     dist_fresh = False
     if args.full or args.quick_tests:
         res_tests = run_gate("unit_and_build", lambda: gate_test_suites(python, full=args.full))
