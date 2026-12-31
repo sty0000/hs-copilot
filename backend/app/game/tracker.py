@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 from hearthstone.enums import CardType, GameTag as T, SpellSchool, Zone
 
+from .mechanics import CONSTRUCTED_RACES, DETERMINISTIC_CREATED_CARDS, RAFAAM_CARD_IDS
+
 if TYPE_CHECKING:
     from .engine import StreamingStateAdapter
 
@@ -17,6 +19,10 @@ _CONSTRUCTED_SCHOOLS = {
     SpellSchool.ARCANE, SpellSchool.FIRE, SpellSchool.FROST,
     SpellSchool.NATURE, SpellSchool.HOLY, SpellSchool.SHADOW, SpellSchool.FEL,
 }
+_QUEST_TAGS = (T.QUEST, T.SIDE_QUEST, T.QUESTLINE)
+_AURA_TAGS = (T.SIGIL, T.OBJECTIVE, T.OBJECTIVE_AURA, T.PALADIN_AURA, T.RITUAL)
+_TITAN_USED_TAGS = (T.TITAN_ABILITY_USED_1, T.TITAN_ABILITY_USED_2, T.TITAN_ABILITY_USED_3)
+_OLD_GOD_USED_TAGS = (*_TITAN_USED_TAGS, T.ACTIVATABLE_MINION_ABILITY_USED_4)
 
 
 def _attack_summary(adapter: StreamingStateAdapter) -> tuple[list[int], list[int], list[dict[str, Any] | None]]:
@@ -104,6 +110,28 @@ def _mechanic_counters(adapter: StreamingStateAdapter, counters: TrackerCounters
             bucket["hero_power_uses"] = hp_uses
         if tags.get(T.ELEMENTAL_POWERED_UP):
             bucket["elemental_active"] = True
+        herald = max(int(tags.get(T.HERALD, 0)), int(tags.get(T.HERALD_COLOSSAL_AMOUNT, 0)))
+        imbue = max(int(tags.get(T.IMBUE, 0)), int(tags.get(T.IMBUE_SUB_COUNTER, 0)))
+        # Also inspect public active hero power & player-owned PLAY/HAND entities for Herald/Imbue counters.
+        hp_eid = tags.get(T.HERO_POWER_ENTITY)
+        if isinstance(hp_eid, int):
+            hp_tags = adapter._entity_tags.get(hp_eid, {})
+            imbue = max(imbue, int(hp_tags.get(T.IMBUE, 0)), int(hp_tags.get(T.IMBUE_SUB_COUNTER, 0)))
+        for ent_id, ent_tags in adapter._entity_tags.items():
+            if ent_tags.get(T.CONTROLLER) != pid:
+                continue
+            ezone = ent_tags.get(T.ZONE)
+            if ezone == Zone.PLAY or (side == "me" and ezone == Zone.HAND):
+                herald = max(herald, int(ent_tags.get(T.HERALD_COLOSSAL_AMOUNT, 0)))
+                if ent_tags.get(T.CARDTYPE) == CardType.HERO_POWER:
+                    imbue = max(imbue, int(ent_tags.get(T.IMBUE, 0)), int(ent_tags.get(T.IMBUE_SUB_COUNTER, 0)))
+        if herald > 0:
+            bucket["herald"] = herald
+        if imbue > 0:
+            bucket["imbue"] = imbue
+        max_res = int(tags.get(T.MAXRESOURCES, 0))
+        if max_res > 0 and max_res != 10:
+            bucket["max_mana_cap"] = max_res
 
     for side in ("me", "opponent"):
         bucket = result[side]
@@ -112,7 +140,110 @@ def _mechanic_counters(adapter: StreamingStateAdapter, counters: TrackerCounters
         schools = sorted(counters.spell_schools[side])
         if schools:
             bucket["spell_schools"] = schools
+        school_counts = {k: v for k, v in sorted(counters.spell_school_counts[side].items()) if v > 0}
+        if school_counts:
+            bucket["spell_school_counts"] = school_counts
+        if counters.dark_gift_entities[side]:
+            bucket["dark_gifts"] = len(counters.dark_gift_entities[side])
+        if counters.last_turn_tribes[side]:
+            bucket["kindred_tribes"] = sorted(counters.last_turn_tribes[side])
+        if counters.last_turn_schools[side]:
+            bucket["kindred_schools"] = sorted(counters.last_turn_schools[side])
+        if counters.minion_mana_spent[side] > 0:
+            bucket["minion_mana_spent"] = counters.minion_mana_spent[side]
+        if counters.deathrattles_summoned[side] > 0:
+            bucket["deathrattles_summoned"] = counters.deathrattles_summoned[side]
+        if counters.rafaam_played[side]:
+            bucket["rafaam_played"] = len(counters.rafaam_played[side])
+        if counters.true_shuffles[side] > 0:
+            bucket["shuffles_in"] = counters.true_shuffles[side]
+        pieces = counters.starship_pieces[side]
+        if pieces:
+            bucket["starship"] = {
+                "count": len(pieces),
+                "attack": sum(max(0, int(p["attack"])) for p in pieces),
+                "health": sum(max(0, int(p["health"])) for p in pieces),
+                "pieces": [p["card_id"] for p in pieces if p.get("card_id")],
+            }
     return result
+
+
+def _active_effects(adapter: StreamingStateAdapter) -> dict[str, list[dict[str, Any]]]:
+    """Collect public active Quests, Auras/Rituals, Locations, Titans/Old Gods, and Dormant minions."""
+    out: dict[str, list[dict[str, Any]]] = {"me": [], "opponent": []}
+    if adapter._my_player_id is None:
+        return out
+    for eid, tags in sorted(adapter._entity_tags.items()):
+        controller = tags.get(T.CONTROLLER)
+        if controller not in adapter._player_entities.values():
+            continue
+        side = "me" if controller == adapter._my_player_id else "opponent"
+        zone = tags.get(T.ZONE)
+        kind = tags.get(T.CARDTYPE)
+        cid = adapter._entity_cards.get(eid) or None
+        if side == "opponent" and eid in adapter._concealed_ids:
+            cid = None
+        if cid and cid.strip().upper() in {"", "?", "UNKNOWN", "UNKNOWN_CARD"}:
+            cid = None
+
+        if zone == Zone.SECRET:
+            if any(tags.get(tag) for tag in _QUEST_TAGS):
+                if not cid:
+                    continue
+                row: dict[str, Any] = {
+                    "kind": "quest",
+                    "card_id": cid,
+                    "progress": max(0, int(tags.get(T.QUEST_PROGRESS, 0))),
+                    "total": max(0, int(tags.get(T.QUEST_PROGRESS_TOTAL, 0))),
+                }
+                reward_dbf = tags.get(T.QUEST_REWARD_DATABASE_ID)
+                if isinstance(reward_dbf, int) and 0 < reward_dbf < 2**31:
+                    row["reward_dbf_id"] = reward_dbf
+                elif cid in DETERMINISTIC_CREATED_CARDS:
+                    row["reward_card_id"] = DETERMINISTIC_CREATED_CARDS[cid]
+                out[side].append(row)
+            elif any(tags.get(tag) for tag in _AURA_TAGS):
+                if not cid:
+                    continue
+                turns_left = int(tags.get(T.OBJECTIVE_COUNTDOWN, 0))
+                if turns_left <= 0:
+                    raw_sd = int(tags.get(T.TAG_SCRIPT_DATA_NUM_1, 0))
+                    if 0 < raw_sd <= 10:
+                        turns_left = raw_sd
+                row = {"kind": "aura", "card_id": cid}
+                if turns_left > 0:
+                    row["turns_left"] = turns_left
+                out[side].append(row)
+            continue
+
+        if zone != Zone.PLAY or not cid:
+            continue
+        if kind == CardType.LOCATION:
+            dur_base = int(tags.get(T.DURABILITY) or tags.get(T.HEALTH) or 0)
+            dur = max(0, dur_base - int(tags.get(T.DAMAGE, 0)))
+            cd = max(0, int(tags.get(T.LOCATION_ACTION_COOLDOWN, 0)))
+            if dur > 0:
+                out[side].append({"kind": "location", "card_id": cid, "durability": dur, "cooldown": cd})
+        elif kind == CardType.MINION:
+            if tags.get(T.OLD_GOD):
+                used = sum(1 for tag in _OLD_GOD_USED_TAGS if tags.get(tag))
+                out[side].append({
+                    "kind": "old_god", "card_id": cid,
+                    "remaining_abilities": max(0, 4 - used), "total_abilities": 4,
+                })
+            elif tags.get(T.TITAN):
+                used = sum(1 for tag in _TITAN_USED_TAGS if tags.get(tag))
+                out[side].append({
+                    "kind": "titan", "card_id": cid,
+                    "remaining_abilities": max(0, 3 - used), "total_abilities": 3,
+                })
+            if tags.get(T.DORMANT):
+                raw_sd = int(tags.get(T.TAG_SCRIPT_DATA_NUM_1, 0))
+                row = {"kind": "dormant", "card_id": cid}
+                if 0 < raw_sd <= 10:
+                    row["turns_left"] = raw_sd
+                out[side].append(row)
+    return out
 
 
 def _resurrect_pool(deaths: list[tuple[int | None, str, str | None]]) -> dict[str, dict[str, Any]]:
@@ -158,13 +289,166 @@ class TrackerCounters:
         self.deaths: list[tuple[int | None, str, str | None]] = []
         self.returns: list[tuple[int | None, str, str | None, str]] = []
         self.shuffles: list[tuple[int | None, str, str | None, str]] = []
+        self.true_shuffles: dict[str, int] = {"me": 0, "opponent": 0}
         self.spells_played: dict[str, int] = {"me": 0, "opponent": 0}
         self.spell_schools: dict[str, set[str]] = {"me": set(), "opponent": set()}
+        self.spell_school_counts: dict[str, Counter[str]] = {"me": Counter(), "opponent": Counter()}
+        self.minion_mana_spent: dict[str, int] = {"me": 0, "opponent": 0}
+        self.deathrattles_summoned: dict[str, int] = {"me": 0, "opponent": 0}
+        self.rafaam_played: dict[str, set[str]] = {"me": set(), "opponent": set()}
+        self.dark_gift_entities: dict[str, set[int]] = {"me": set(), "opponent": set()}
+        self.last_turn_tribes: dict[str, set[str]] = {"me": set(), "opponent": set()}
+        self.current_turn_tribes: dict[str, set[str]] = {"me": set(), "opponent": set()}
+        self.last_turn_schools: dict[str, set[str]] = {"me": set(), "opponent": set()}
+        self.current_turn_schools: dict[str, set[str]] = {"me": set(), "opponent": set()}
+        self.starship_pieces: dict[str, list[dict[str, Any]]] = {"me": [], "opponent": []}
+        self.launched_starships: set[int] = set()
+        self.opponent_known_deck: dict[int, str] = {}
+        self.deck_order: dict[str, dict[str, list[tuple[int | None, str]]]] = {
+            "me": {"top": [], "bottom": []},
+            "opponent": {"top": [], "bottom": []},
+        }
         self.enemy_fatigue = 0
         # Keep non-quest effects in the existing analysis safety gate. None
         # means a public non-secret effect, {} an untested anonymous slot.
         self.secrets: dict[int, dict[str, int] | None] = {}
         self.secret_probes: dict[int, list[dict[str, Any]]] = {}
+
+    def checkpoint(self) -> dict[str, Any]:
+        """Take a lightweight rollback snapshot before a Rewind card resolves."""
+        return {
+            "plays": list(self.plays),
+            "deaths": list(self.deaths),
+            "returns": list(self.returns),
+            "shuffles": list(self.shuffles),
+            "true_shuffles": self.true_shuffles.copy(),
+            "spells_played": self.spells_played.copy(),
+            "spell_schools": {k: set(v) for k, v in self.spell_schools.items()},
+            "spell_school_counts": {k: Counter(v) for k, v in self.spell_school_counts.items()},
+            "minion_mana_spent": self.minion_mana_spent.copy(),
+            "deathrattles_summoned": self.deathrattles_summoned.copy(),
+            "rafaam_played": {k: set(v) for k, v in self.rafaam_played.items()},
+            "dark_gift_entities": {k: set(v) for k, v in self.dark_gift_entities.items()},
+            "last_turn_tribes": {k: set(v) for k, v in self.last_turn_tribes.items()},
+            "current_turn_tribes": {k: set(v) for k, v in self.current_turn_tribes.items()},
+            "last_turn_schools": {k: set(v) for k, v in self.last_turn_schools.items()},
+            "current_turn_schools": {k: set(v) for k, v in self.current_turn_schools.items()},
+            "starship_pieces": {k: [row.copy() for row in v] for k, v in self.starship_pieces.items()},
+            "launched_starships": set(self.launched_starships),
+            "opponent_known_deck": self.opponent_known_deck.copy(),
+            "deck_order": {s: {"top": list(d["top"]), "bottom": list(d["bottom"])} for s, d in self.deck_order.items()},
+            "enemy_fatigue": self.enemy_fatigue,
+            "secrets": {eid: (row.copy() if row is not None else None) for eid, row in self.secrets.items()},
+            "secret_probes": {eid: [p.copy() for p in rows] for eid, rows in self.secret_probes.items()},
+        }
+
+    def restore(self, saved: dict[str, Any]) -> None:
+        """Restore pre-Rewind counters so a rewound timeline branch never double-counts."""
+        self.plays = list(saved["plays"])
+        self.deaths = list(saved["deaths"])
+        self.returns = list(saved["returns"])
+        self.shuffles = list(saved["shuffles"])
+        self.true_shuffles = saved["true_shuffles"].copy()
+        self.spells_played = saved["spells_played"].copy()
+        self.spell_schools = {k: set(v) for k, v in saved["spell_schools"].items()}
+        self.spell_school_counts = {k: Counter(v) for k, v in saved["spell_school_counts"].items()}
+        self.minion_mana_spent = saved["minion_mana_spent"].copy()
+        self.deathrattles_summoned = saved["deathrattles_summoned"].copy()
+        self.rafaam_played = {k: set(v) for k, v in saved["rafaam_played"].items()}
+        self.dark_gift_entities = {k: set(v) for k, v in saved["dark_gift_entities"].items()}
+        self.last_turn_tribes = {k: set(v) for k, v in saved["last_turn_tribes"].items()}
+        self.current_turn_tribes = {k: set(v) for k, v in saved["current_turn_tribes"].items()}
+        self.last_turn_schools = {k: set(v) for k, v in saved["last_turn_schools"].items()}
+        self.current_turn_schools = {k: set(v) for k, v in saved["current_turn_schools"].items()}
+        self.starship_pieces = {k: [row.copy() for row in v] for k, v in saved["starship_pieces"].items()}
+        self.launched_starships = set(saved["launched_starships"])
+        self.opponent_known_deck = saved["opponent_known_deck"].copy()
+        self.deck_order = {s: {"top": list(d["top"]), "bottom": list(d["bottom"])} for s, d in saved["deck_order"].items()}
+        self.enemy_fatigue = saved["enemy_fatigue"]
+        self.secrets = {eid: (row.copy() if row is not None else None) for eid, row in saved["secrets"].items()}
+        self.secret_probes = {eid: [p.copy() for p in rows] for eid, rows in saved["secret_probes"].items()}
+
+    def begin_side_turn(self, side: str) -> None:
+        """Rotate current-turn tribes & spell schools into last-turn Kindred window."""
+        self.last_turn_tribes[side] = self.current_turn_tribes[side]
+        self.current_turn_tribes[side] = set()
+        self.last_turn_schools[side] = self.current_turn_schools[side]
+        self.current_turn_schools[side] = set()
+
+    def record_minion_play(self, side: str, eid: int, card_id: str | None, cost: int | None,
+                           race_val: int | None, has_deathrattle: bool) -> None:
+        if cost is not None and cost > 0:
+            self.minion_mana_spent[side] += int(cost)
+        if race_val and int(race_val) in CONSTRUCTED_RACES:
+            self.current_turn_tribes[side].add(CONSTRUCTED_RACES[int(race_val)])
+        if card_id and card_id in RAFAAM_CARD_IDS:
+            self.rafaam_played[side].add(card_id)
+
+    def record_starship_piece_death(self, side: str, eid: int, card_id: str | None, attack: int, health: int) -> None:
+        if not any(row["entity_id"] == eid for row in self.starship_pieces[side]):
+            self.starship_pieces[side].append({
+                "entity_id": eid, "card_id": card_id,
+                "attack": max(0, int(attack)), "health": max(0, int(health)),
+            })
+
+    def launch_starship(self, side: str, eid: int) -> None:
+        if eid not in self.launched_starships:
+            self.launched_starships.add(eid)
+            self.starship_pieces[side].clear()
+
+    def push_deck_order(self, side: str, position: str, card_id: str, entity_id: int | None = None) -> None:
+        if position not in ("top", "bottom") or not card_id:
+            return
+        if entity_id is not None:
+            for key in ("top", "bottom"):
+                self.deck_order[side][key] = [
+                    entry for entry in self.deck_order[side][key] if entry[0] != entity_id
+                ]
+        bucket = self.deck_order[side][position]
+        if position == "top":
+            bucket.insert(0, (entity_id, card_id))
+        else:
+            bucket.append((entity_id, card_id))
+        if len(bucket) > 6:
+            if position == "top":
+                del bucket[6:]
+            else:
+                del bucket[:-6]
+
+    def consume_deck_leave(self, side: str, entity_id: int | None = None, card_id: str | None = None) -> None:
+        top = self.deck_order[side]["top"]
+        bottom = self.deck_order[side]["bottom"]
+        if entity_id is not None:
+            for bucket in (top, bottom):
+                for idx, (eid, _) in enumerate(bucket):
+                    if eid == entity_id:
+                        bucket.pop(idx)
+                        return
+        cid = card_id or None
+        if cid:
+            for bucket in (top, bottom):
+                for idx, (eid, known_cid) in enumerate(bucket):
+                    if (entity_id is None or eid is None) and known_cid == cid:
+                        bucket.pop(idx)
+                        return
+
+    def trim_deck_order(self, side: str, remaining_size: int) -> None:
+        """Reconcile known top/bottom markers when remaining deck size shrinks below marker count."""
+        size = max(0, int(remaining_size))
+        if size == 0:
+            self.clear_deck_order(side)
+            return
+        top = self.deck_order[side]["top"]
+        bottom = self.deck_order[side]["bottom"]
+        if len(top) > size:
+            del top[size:]
+        overflow = len(top) + len(bottom) - size
+        if overflow > 0:
+            del bottom[:overflow]
+
+    def clear_deck_order(self, side: str) -> None:
+        self.deck_order[side]["top"].clear()
+        self.deck_order[side]["bottom"].clear()
 
     def start_turn(self, turn: int, *, numbered: bool = True) -> None:
         confirmed = turn if numbered and turn > 0 else None
@@ -227,6 +511,8 @@ class TrackerCounters:
                 return
             if school in _CONSTRUCTED_SCHOOLS:
                 self.spell_schools[side].add(school.name)
+                self.spell_school_counts[side][school.name] += 1
+                self.current_turn_schools[side].add(school.name)
 
     def secret_revision(self) -> tuple:
         return tuple(
@@ -239,6 +525,8 @@ class TrackerCounters:
         )
 
     def snapshot(self, adapter: StreamingStateAdapter) -> dict:
+        adapter._flush_pending_starships()
+        adapter._flush_staged_deck_reveals()
         state = adapter.state
         held, ordered = adapter.opponent_hand_slots()
         counts = adapter.zone_counts()
@@ -263,6 +551,15 @@ class TrackerCounters:
                 slot["creator_card_id"] = creator_cid
             elif creator_dbf:
                 slot["creator_dbf_id"] = creator_dbf
+            htags = adapter._entity_tags.get(card.entity_id, {})
+            if htags.get(T.PREPARED) or htags.get(T.PREPARE_REVEALED):
+                slot["prepared"] = True
+            if htags.get(T.ASSEMBLED_MINION):
+                slot["assembled"] = True
+            if htags.get(T.HAS_DARK_GIFT):
+                slot["dark_gift"] = True
+            if htags.get(T.SHATTERED):
+                slot["shattered"] = True
             held_cards.append(slot)
 
         eff_atk, hero_atk, weapons = _attack_summary(adapter)
@@ -292,6 +589,16 @@ class TrackerCounters:
             elif creator_dbf:
                 slot_data["creator_dbf_id"] = creator_dbf
             secret_slots.append(slot_data)
+
+        opp_known_counts = Counter(
+            cid for eid, cid in self.opponent_known_deck.items()
+            if cid and adapter._entity_tags.get(eid, {}).get(T.ZONE) == Zone.DECK
+            and adapter._entity_tags.get(eid, {}).get(T.CONTROLLER) != adapter._my_player_id
+        )
+        opponent_known_deck = [
+            {"card_id": cid, "count": count}
+            for cid, count in sorted(opp_known_counts.items())
+        ]
 
         return {
             "has_snapshot": visible,
@@ -324,6 +631,15 @@ class TrackerCounters:
             ],
             "resurrect_pool": _resurrect_pool(self.deaths),
             "mechanic_counters": _mechanic_counters(adapter, self) if visible else {"me": {}, "opponent": {}},
+            "active_effects": _active_effects(adapter) if visible else {"me": [], "opponent": []},
+            "opponent_known_deck": opponent_known_deck if visible else [],
+            "deck_order": {
+                side: {
+                    "top": [cid for _, cid in self.deck_order[side]["top"]],
+                    "bottom": [cid for _, cid in self.deck_order[side]["bottom"]],
+                }
+                for side in ("me", "opponent")
+            } if visible else {"me": {"top": [], "bottom": []}, "opponent": {"top": [], "bottom": []}},
             "board_attack": [sum(max(0, card.attack) for card in side)
                              for side in (state.board, state.opponent_board)],
             "effective_attack": eff_atk,

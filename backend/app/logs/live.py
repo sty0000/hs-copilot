@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from app.game import StreamingStateAdapter
+from app.game.mechanics import expand_effective_deck
 from app.game.powerlog import LOG_RECORD, SPECTATOR_EXITS, spectator_marker
 from .outcomes import OutcomeCursor
 from .parsers import DecksLogParser, LogModeAdapter, log_clock
@@ -115,13 +116,34 @@ class LiveLogs:
             result["wait_reason"] = "perspective"
         return result
 
+    def _sync_active_deck(self) -> None:
+        decks = self.modes.state.decks
+        active_cards = expand_effective_deck(
+            decks.card_ids if decks.complete else [],
+            decks.sideboard_dbfs,
+            decks.sideboard_cards,
+            live_deck_hint=self.adapter.opening_deck_count or None,
+        )
+        expected = len(active_cards) if active_cards else decks.expected_size
+        self.adapter.sync_deck_size(active_cards, expected_size=expected)
+
     def refresh_deck(self) -> None:
         """Reconcile a queued deck on either input change, without reading new logs."""
         decks = self.modes.state.decks
         if decks.dbf_ids and self._resolve_deck:
             decks.card_ids = self._resolve_deck(decks.dbf_ids)
             decks.complete = len(decks.card_ids) == len(decks.dbf_ids)
-        self.adapter.sync_deck_size(decks.card_ids if decks.complete else [], expected_size=decks.expected_size)
+        if decks.sideboard_dbfs and self._resolve_deck:
+            resolved_sb: dict[int, str] = {}
+            for _, card_dbf in decks.sideboard_dbfs:
+                if card_dbf not in resolved_sb:
+                    ids = self._resolve_deck([card_dbf])
+                    if len(ids) == 1:
+                        resolved_sb[card_dbf] = ids[0]
+            decks.sideboard_cards = resolved_sb
+        else:
+            decks.sideboard_cards = {}
+        self._sync_active_deck()
         self.adapter.sync_revision()
 
     def _selection_matches(self) -> bool:
@@ -394,12 +416,11 @@ class LiveLogs:
             deck_updated = any(name == "Decks.log" for name, _, _ in events)
             if deck_updated and not self.adapter.state.game_over and not self._selection_matches():
                 self._forget_deck()
-            decks = self.modes.state.decks
             if (self.watcher.deck_reset or self.watcher.power_reset or deck_updated
                     or self.modes.decks is not previous_parser):
                 self.refresh_deck()
             elif events:
-                self.adapter.sync_deck_size(decks.card_ids if decks.complete else [], expected_size=decks.expected_size)
+                self._sync_active_deck()
             if self.last_event_at is not None and (not self.adapter.state.game_over or not had_game):
                 self._deck_in_play = self.modes.state.decks
                 self.adapter.state.ranked_deck_id = self._deck_in_play.ranked_deck_id

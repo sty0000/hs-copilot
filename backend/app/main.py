@@ -14,6 +14,9 @@ from pydantic import BaseModel, Field
 
 from app.deck.preview import version_key
 from app.game import StreamingStateAdapter, anti_lethal, monte_carlo_outs, plan_routes
+from app.game.mechanics import (
+    DETERMINISTIC_CREATED_CARDS, GHUUN_CARD_ID, NZOTH_CARD_ID, SHUFFLE_PAYOFF_IDS, YSHAARJ_CARD_ID,
+)
 from app.game.secrets import load_secret_catalog, resolve_secret_slot
 from app.knowledge import DATABASE_PATH, KnowledgeStore, ensure_data_dir, get_database_path
 from app.knowledge.engine import public_card_label
@@ -195,7 +198,7 @@ async def current_state() -> dict[str, Any]:
     tracker = snapshot["live_tracker"]
     db = _require_store()
 
-    # Resolve public DISPLAYED_CREATOR dbf_ids on opponent hand slots & secrets.
+    # Resolve public DISPLAYED_CREATOR & reward dbf_ids on hand slots, secrets, unknown deck additions & quests.
     dbfs_needed: set[int] = set()
     for slot in tracker.get("held_cards", ()):
         if isinstance(slot.get("creator_dbf_id"), int):
@@ -203,6 +206,13 @@ async def current_state() -> dict[str, Any]:
     for slot in tracker.get("secret_slots", ()):
         if isinstance(slot.get("creator_dbf_id"), int):
             dbfs_needed.add(slot["creator_dbf_id"])
+    for row in tracker.get("remaining_deck", {}).get("unknown_additions", ()):
+        if isinstance(row.get("creator_dbf_id"), int):
+            dbfs_needed.add(row["creator_dbf_id"])
+    for side in ("me", "opponent"):
+        for eff in tracker.get("active_effects", {}).get(side, ()):
+            if isinstance(eff.get("reward_dbf_id"), int):
+                dbfs_needed.add(eff["reward_dbf_id"])
     sb_dbfs = mode_adapter.state.decks.sideboard_dbfs
     for owner_dbf, card_dbf in sb_dbfs:
         dbfs_needed.add(owner_dbf)
@@ -220,6 +230,21 @@ async def current_state() -> dict[str, Any]:
         if not slot.get("creator_card_id") and dbf is not None:
             if cid := resolve_dbf(dbf):
                 slot["creator_card_id"] = cid
+        if not slot.get("known_card_id") and slot.get("creator_card_id") in DETERMINISTIC_CREATED_CARDS:
+            slot["known_card_id"] = DETERMINISTIC_CREATED_CARDS[slot["creator_card_id"]]
+
+    for row in tracker.get("remaining_deck", {}).get("unknown_additions", ()):
+        dbf = row.pop("creator_dbf_id", None)
+        if not row.get("creator_card_id") and dbf is not None:
+            if cid := resolve_dbf(dbf):
+                row["creator_card_id"] = cid
+
+    for side in ("me", "opponent"):
+        for eff in tracker.get("active_effects", {}).get(side, ()):
+            dbf = eff.pop("reward_dbf_id", None)
+            if not eff.get("reward_card_id") and dbf is not None:
+                if cid := resolve_dbf(dbf):
+                    eff["reward_card_id"] = cid
 
     # Resolve named secret candidates strictly from local catalog + public evidence.
     fmt = tracker.get("format_type")
@@ -264,6 +289,9 @@ async def current_state() -> dict[str, Any]:
     remaining = tracker["remaining_deck"]["cards"]
     ids = {row["card_id"] for row in remaining}
     ids.update(tracker["remaining_deck"]["depleted"])
+    for row in tracker["remaining_deck"].get("unknown_additions", ()):
+        if row.get("creator_card_id"):
+            ids.add(row["creator_card_id"])
     ids.update(row["card_id"] for row in tracker["recent_draws"])
     ids.update(tracker["own_played_counts"])
     ids.update(tracker["opponent_played_counts"])
@@ -273,6 +301,19 @@ async def current_state() -> dict[str, Any]:
         for row in tracker.get("resurrect_pool", {}).get(side, {}).get("minions", ()):
             if row.get("card_id"):
                 ids.add(row["card_id"])
+        for eff in tracker.get("active_effects", {}).get(side, ()):
+            if eff.get("card_id"):
+                ids.add(eff["card_id"])
+            if eff.get("reward_card_id"):
+                ids.add(eff["reward_card_id"])
+        starship = tracker.get("mechanic_counters", {}).get(side, {}).get("starship")
+        if isinstance(starship, dict):
+            ids.update(cid for cid in starship.get("pieces", ()) if cid)
+        for pos in ("top", "bottom"):
+            ids.update(cid for cid in tracker.get("deck_order", {}).get(side, {}).get(pos, ()) if cid)
+    for row in tracker.get("opponent_known_deck", ()):
+        if row.get("card_id"):
+            ids.add(row["card_id"])
     for slot in tracker.get("held_cards", ()):
         if slot.get("known_card_id"):
             ids.add(slot["known_card_id"])
@@ -293,6 +334,56 @@ async def current_state() -> dict[str, Any]:
             ids.add(row["card_id"])
         if row.get("owner_card_id"):
             ids.add(row["owner_card_id"])
+
+    # Enrich contextual payoff counters strictly from already-public card lists.
+    own_public_pool = (
+        {row["card_id"] for row in remaining}
+        | set(tracker["remaining_deck"]["depleted"])
+        | set(tracker["own_played_counts"])
+        | set(snapshot.get("hand") or ())
+        | set(snapshot.get("board") or ())
+    )
+    opp_public_pool = (
+        set(tracker["opponent_played_counts"])
+        | set(snapshot.get("opponent_board") or ())
+        | {row["card_id"] for row in tracker.get("opponent_known_deck", ())}
+    )
+    mc = tracker.get("mechanic_counters") or {}
+    if isinstance(mc.get("me"), dict):
+        own_hints = db.get_card_mechanic_hints(own_public_pool) if own_public_pool else {}
+        own_blood_runes = sum(
+            own_hints.get(cid, {}).get("blood_runes", 0) * count
+            for cid, count in tracker.get("own_played_counts", {}).items()
+        )
+        if own_blood_runes > 0 and GHUUN_CARD_ID in own_public_pool:
+            mc["me"]["blood_runes_played"] = own_blood_runes
+        payoffs: list[str] = []
+        if YSHAARJ_CARD_ID in own_public_pool:
+            payoffs.append("yshaarj")
+        if NZOTH_CARD_ID in own_public_pool:
+            payoffs.append("nzoth")
+        if GHUUN_CARD_ID in own_public_pool:
+            payoffs.append("ghuun")
+        if own_public_pool & SHUFFLE_PAYOFF_IDS:
+            payoffs.append("shuffle")
+        if any(h.get("is_kindred") for h in own_hints.values()):
+            payoffs.append("kindred")
+        if payoffs:
+            mc["me"]["active_payoffs"] = payoffs
+    if isinstance(mc.get("opponent"), dict):
+        opp_hints = db.get_card_mechanic_hints(opp_public_pool) if opp_public_pool else {}
+        opp_payoffs: list[str] = []
+        if YSHAARJ_CARD_ID in opp_public_pool:
+            opp_payoffs.append("yshaarj")
+        if NZOTH_CARD_ID in opp_public_pool:
+            opp_payoffs.append("nzoth")
+        if opp_public_pool & SHUFFLE_PAYOFF_IDS:
+            opp_payoffs.append("shuffle")
+        if any(h.get("is_kindred") for h in opp_hints.values()):
+            opp_payoffs.append("kindred")
+        if opp_payoffs:
+            mc["opponent"]["active_payoffs"] = opp_payoffs
+
     tracker["faces"] = _cached_card_labels(db, ids)
     return snapshot
 

@@ -30,13 +30,22 @@ STANDARD_SETS = frozenset({
     "BE",
 })
 
-# Creators known to generate secrets from outside the opponent's hero class.
+# Creators known to generate secrets from outside the opponent's hero class or from past sets.
 OFF_CLASS_SECRET_CREATORS = frozenset({
     "MAW_018", "CORE_MAW_018",  # Perjury
     "BT_188",                   # Shadowjeweler Hanar
     "REV_945",                  # Sketchy Stranger
     "ULD_003",                  # Zephrys the Great
+    "TOY_520",                  # Observer of Mysteries (random secrets from any class)
+    "WON_040",                  # Disco at the End of Time (5 secrets from the past)
 })
+
+# Creators that always cast a specific class's secret regardless of the player's hero class.
+FIXED_CLASS_SECRET_CREATORS: dict[str, str] = {
+    "JAIL_321": "MAGE",         # 机灵的即兴舞者 (casts 2 Mage secrets)
+    "WW_432": "MAGE",           # 神圣遗物学会研究员 (casts 2 Mage secrets)
+    "DAL_141": "PALADIN",       # 孤注一掷 (casts a Paladin secret)
+}
 
 # Trigger rule keys:
 # - play_spell: unconditional on opponent casting a spell
@@ -295,14 +304,26 @@ def resolve_secret_slot(
         return {"pool_scope": "no_catalog", "secret_class": opponent_class, "named_candidates": [], "eliminated_cards": []}
     if creator_card_id and _canonical_id(creator_card_id) in {_canonical_id(c) for c in OFF_CLASS_SECRET_CREATORS}:
         return {"pool_scope": "unknown_pool", "secret_class": None, "named_candidates": [], "eliminated_cards": []}
-    if opponent_class not in SECRET_CLASSES:
-        return {"pool_scope": "unknown_pool", "secret_class": opponent_class, "named_candidates": [], "eliminated_cards": []}
+    target_class = opponent_class
+    if creator_card_id:
+        fixed = FIXED_CLASS_SECRET_CREATORS.get(_canonical_id(creator_card_id))
+        if fixed:
+            target_class = fixed
+    if target_class not in SECRET_CLASSES:
+        return {"pool_scope": "unknown_pool", "secret_class": target_class, "named_candidates": [], "eliminated_cards": []}
 
-    class_cards = [c for c in catalog if c.card_class == opponent_class]
+    class_cards = [c for c in catalog if c.card_class == target_class]
     if format_type == "standard":
+        catalog_has_standard = any(c.card_set in STANDARD_SETS for c in catalog)
         pool = [c for c in class_cards if c.card_set in STANDARD_SETS]
-        scope = "class_format" if pool else "class_all"
-        if not pool:
+        if pool:
+            scope = "class_format"
+        elif catalog_has_standard:
+            # In a real Standard catalog where this class has 0 Standard secrets
+            # (e.g. Paladin / Rogue in 2026 Standard), do not fall back to Wild secrets.
+            return {"pool_scope": "unknown_pool", "secret_class": target_class, "named_candidates": [], "eliminated_cards": []}
+        else:
+            scope = "class_all"
             pool = class_cards
     elif format_type == "wild":
         pool = class_cards
@@ -359,7 +380,7 @@ def resolve_secret_slot(
 
     return {
         "pool_scope": scope,
-        "secret_class": opponent_class,
+        "secret_class": target_class,
         "named_candidates": candidates,
         "eliminated_cards": eliminated,
     }

@@ -112,9 +112,16 @@ class CardInstances:
                    - int(c.original_owner == owner and c.origin == "deck")
                    for c in self.cards.values())
 
-    def remaining(self, initial: list[str]) -> tuple[Counter[str], bool]:
+    def remaining_detailed(self, initial: list[str]) -> tuple[Counter[str], list[int], bool]:
+        """Compute exact remaining known deck counts while isolating hidden generated additions.
+
+        When a generated card (e.g. Deathwing's 5 random Legendary Dragons or Azalina's
+        20 enemy-deck copies) is created into our own DECK without a public CardID,
+        the original starting deck counts remain mathematically exact as long as no
+        original card has an unknown identity or unresolved control transfer.
+        """
         if self.unknown_original or self.unknown_transfer:
-            return Counter(), False
+            return Counter(), [], False
         counts = Counter(initial)
         reliable = not self.ambiguous and bool(initial) and all(
             cid and cid.upper() not in {"UNKNOWN", "?", "UNKNOWN_CARD"} for cid in initial
@@ -125,13 +132,14 @@ class CardInstances:
         )
         reliable &= known_originals <= counts
         additions: Counter[str] = Counter()
+        unknown_generated: list[int] = []
         for item in self.cards.values():
             original = item.original_owner == "me" and item.origin == "deck"
             in_deck = item.controller == "me" and item.zone == "DECK"
-            # Control can return without a fresh reveal. An unchanged original
-            # is still in the list. Do not restore its name to a hidden zone.
+            # Control can return (or Rewind can hide an original back into deck)
+            # without a fresh reveal. An unchanged original is still in the list.
             if original and in_deck and (item.original_id == item.card_id or (
-                    item.transferred and not item.transformed and not item.card_id)):
+                    not item.transformed and not item.card_id)):
                 continue
             if original:
                 if item.original_id:
@@ -141,7 +149,13 @@ class CardInstances:
             if in_deck:
                 if item.card_id:
                     additions[item.card_id] += 1
+                elif not original and not item.transferred and item.original_owner == "me" and item.origin == "generated":
+                    unknown_generated.append(item.entity_id)
                 else:
                     reliable = False
         reliable &= all(n >= 0 for n in counts.values())
-        return counts + additions, reliable
+        return counts + additions, unknown_generated, reliable
+
+    def remaining(self, initial: list[str]) -> tuple[Counter[str], bool]:
+        counts, unknown_generated, reliable = self.remaining_detailed(initial)
+        return counts, reliable and not unknown_generated

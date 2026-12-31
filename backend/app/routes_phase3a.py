@@ -16,6 +16,7 @@ from app.deck.preview import preview_deck
 from app.deck.reference import add_reference_routes
 from app.arena import tiered_arena_picks
 from app.game import Card, GameState, StreamingStateAdapter, anti_lethal, can_act, card_from_json, card_from_payload, hand_probability, plan_routes
+from app.game.mechanics import expand_effective_deck
 from app.game.bayesian_threats import ThreatProfile, build_threat_matrix
 from app.game.public_threats import assess_threats, explain_threats
 from app.knowledge.paths import get_database_path
@@ -46,16 +47,36 @@ def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter,
     if adapter.manual_reference or adapter.instances.unknown_original or transfer:
         # A measured zone size is still useful when we cannot attribute copies.
         return {"deck_size": adapter.public_deck_size, "draws": draws, "exact": False,
-                "known_remaining": None, "cards": [], "depleted": [],
+                "known_remaining": None, "cards": [], "depleted": [], "unknown_additions": [],
                 "unknown_original": adapter.instances.unknown_original,
                 **({"unknown_transfer": True} if transfer else {})}
     deck = mode_adapter.state.decks
-    counts, exact = adapter.instances.remaining(deck.card_ids)
     size = adapter.public_deck_size
+    effective_ids = expand_effective_deck(
+        deck.card_ids,
+        deck.sideboard_dbfs,
+        deck.sideboard_cards,
+        live_deck_hint=adapter.opening_deck_count or size,
+    )
+    counts, unknown_eids, exact = adapter.instances.remaining_detailed(effective_ids)
     fresh = (adapter.log_health in (None, "live") and not adapter.deck_unavailable
              and (adapter.log_valid_until is None or time.time() < adapter.log_valid_until))
-    exact = (exact and size is not None and bool(deck.card_ids) and deck.complete and fresh
-             and sum(counts.values()) == size and adapter.tracker_ready)
+    exact = (exact and size is not None and bool(effective_ids) and deck.complete and fresh
+             and sum(counts.values()) + len(unknown_eids) == size and adapter.tracker_ready)
+    # Group hidden generated cards in our own deck strictly by public creator.
+    unknown_groups: dict[tuple[str | None, int | None], int] = {}
+    if exact and unknown_eids:
+        for eid in unknown_eids:
+            key = adapter.public_creator(eid)
+            unknown_groups[key] = unknown_groups.get(key, 0) + 1
+    unknown_additions = [
+        {
+            **({"creator_card_id": cid} if cid else {}),
+            **({"creator_dbf_id": dbf} if dbf is not None else {}),
+            "count": count,
+        }
+        for (cid, dbf), count in sorted(unknown_groups.items(), key=lambda kv: (kv[0][0] or "", kv[0][1] or 0))
+    ]
     # Uniform draws depend on the number of copies, not on card identity.
     odds = {
         copies: (hand_probability(copies, size, 1), hand_probability(copies, size, draws))
@@ -63,15 +84,16 @@ def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter,
     } if exact else {}
     return {
         "deck_size": size, "draws": draws, "exact": exact,
-        "known_remaining": sum(counts.values()) if deck.card_ids else None,
+        "known_remaining": sum(counts.values()) if effective_ids else None,
         # Only the initial list defines what can be exhausted. Keep zero rows
         # separate from live copies and their probability groups.
-        "depleted": sorted(set(deck.card_ids) - counts.keys()) if exact else [],
+        "depleted": sorted(set(effective_ids) - counts.keys()) if exact else [],
+        "unknown_additions": unknown_additions,
         "cards": [
             {"card_id": cid, "remaining": copies,
              "next_draw": odds[copies][0] if exact else None,
              "within_draws": odds[copies][1] if exact else None}
-            for cid, copies in sorted(counts.items()) if deck.card_ids
+            for cid, copies in sorted(counts.items()) if effective_ids
         ],
     }
 

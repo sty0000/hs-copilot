@@ -8,6 +8,7 @@ from typing import Any
 from hearthstone.deckstrings import parse_deckstring
 
 from app.deck.preview import version_key
+from app.game.mechanics import AZALINA_CARD_ID, AZALINA_DBF_ID
 
 
 MODE_RANKED = "ranked"
@@ -38,6 +39,7 @@ class DeckLogState:
     expected_size: int | None = None
     deck_format: str | None = None
     sideboard_dbfs: list[tuple[int, int]] = field(default_factory=list)
+    sideboard_cards: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -126,7 +128,11 @@ class DecksLogParser:
                     cards, heroes, fmt, sideboards = parse_deckstring(body)
                 except (TypeError, ValueError, EOFError, OverflowError):
                     return self.state
-                if (len(heroes) == 1 and sum(n for _, n in cards) in {30, 40}
+                total_cards = sum(n for _, n in cards)
+                valid_size = total_cards in {30, 40} or (
+                    total_cards == 20 and any(dbf == AZALINA_DBF_ID for dbf, _ in cards)
+                )
+                if (len(heroes) == 1 and valid_size
                         and all(0 < dbf < 2**31 and n > 0 for dbf, n in cards)):
                     if self._bare_queue:
                         self.state.ranked_deck_id = self._bare_id
@@ -175,7 +181,9 @@ class DecksLogParser:
                 self.state.dbf_ids = []
                 self.state.listing_open = False
                 self.state.card_ids = ids
-                self.state.expected_size = len(ids) if len(ids) in (30, 40) else None
+                self.state.expected_size = (
+                    len(ids) if len(ids) in (30, 40) or (len(ids) == 20 and AZALINA_CARD_ID in ids) else None
+                )
                 self.state.complete = bool(ids)
             return self.state
         match = re.search(r"(?:selected|active|current)[_ ]?deck(?:id)?\s*[=:]\s*[\"']?([\w-]+)", text, re.I)
@@ -183,7 +191,7 @@ class DecksLogParser:
             self.state = DeckLogState(ranked_deck_id=match.group(1), complete=False, listing_open=True)
             sizes = re.findall(r"\bDeckSize\s*[=:]\s*(\S*)", body, re.I)
             if sizes:
-                if len(sizes) != 1 or sizes[0] not in {"30", "40"}:
+                if len(sizes) != 1 or sizes[0] not in {"20", "30", "40"}:
                     self.state.listing_open = False
                 else:
                     self.state.expected_size = int(sizes[0])
@@ -195,14 +203,17 @@ class DecksLogParser:
         if body == "EndDeck":
             self.state.listing_open = False
             size = len(self.state.card_ids)
-            self.state.complete = size in {30, 40} and expected in (None, size)
+            valid_size = size in {30, 40} or (size == 20 and AZALINA_CARD_ID in self.state.card_ids)
+            self.state.complete = valid_size and expected in (None, size)
         elif tokens := re.findall(r"\bCardID=(\S*)", body):
             valid_row = len(tokens) == 1 and re.fullmatch(r"[A-Za-z0-9_]+", tokens[0])
             if not valid_row or len(self.state.card_ids) >= (expected or 40):
                 self.state.listing_open = self.state.complete = False
             else:
                 self.state.card_ids.append(tokens[0])
-                self.state.complete = len(self.state.card_ids) == expected
+                size = len(self.state.card_ids)
+                valid_expected = expected in {30, 40} or (expected == 20 and AZALINA_CARD_ID in self.state.card_ids)
+                self.state.complete = valid_expected and size == expected
         return self.state
 
 
