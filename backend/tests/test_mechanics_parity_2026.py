@@ -984,3 +984,14 @@ def test_codex_review_p2_fixes_flag_ahead_kindred_dr_summons_and_shuffles():
     assert lt3["deck_order"]["opponent"]["top"] == ["EDR_000"]
     # Prior minion_mana_spent was 4 (DR_MINION played twice at cost 2); DISCOUNTED_M adds 2 (not 5) -> 6!
     assert lt3["mechanic_counters"]["me"]["minion_mana_spent"] == 6
+
+    # 9) Generated FULL_ENTITY with inline tags arriving ZONE=DECK, CREATOR=..., CONTROLLER=... (controller last!)
+    adapter.counters.push_deck_order("me", "top", "SHOULD_CLEAR")
+    feed(
+        adapter,
+        *entity(360, "TIME_025t", ZONE="DECK", CREATOR=120, CONTROLLER=1),
+    )
+    lt4 = state_snapshot(adapter, modes)["live_tracker"]
+    assert lt4["deck_order"]["me"]["top"] == []
+    assert lt4["mechanic_counters"]["me"]["shuffles_in"] == 3
+    assert any(s["card_id"] == "TIME_025t" and s["source"] == "CREATED" for s in lt4["shuffle_history"])

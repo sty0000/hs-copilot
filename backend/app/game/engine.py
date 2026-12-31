@@ -2132,6 +2132,9 @@ class StreamingStateAdapter:
                             self._public_creators[eid] = creator_cid
                 if inline and tags.get(T.ZONE) == Zone.DECK:
                     self._record_created_deck_entry(eid, packet, tags, was_concealed=was_concealed)
+            elif (tag == T.CONTROLLER and inline and tags.get(T.ZONE) == Zone.DECK
+                    and tags.get(T.CREATOR) and eid not in self._opening_deck_entities):
+                self._record_created_deck_entry(eid, packet, tags, was_concealed=was_concealed)
         if tag in (T.ZONE, T.CONTROLLER, T.DISGUISED, T.IS_USING_DISGUISED_OPTION):
             self._observe_play(eid, self._hslog_parser._parsing_state.current_block)
         if (not self._zone_snapshot_ready and tags.get(T.ZONE) == Zone.DECK
