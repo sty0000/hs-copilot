@@ -995,3 +995,28 @@ def test_codex_review_p2_fixes_flag_ahead_kindred_dr_summons_and_shuffles():
     assert lt4["deck_order"]["me"]["top"] == []
     assert lt4["mechanic_counters"]["me"]["shuffles_in"] == 3
     assert any(s["card_id"] == "TIME_025t" and s["source"] == "CREATED" for s in lt4["shuffle_history"])
+
+    # 10) Transforming a card while in DECK invalidates stale deck_order markers!
+    feed(
+        adapter,
+        *entity(361, "TLC_816", CONTROLLER=1, ZONE="DECK", CREATOR=340),
+    )
+    assert state_snapshot(adapter, modes)["live_tracker"]["deck_order"]["me"]["top"] == ["TLC_816"]
+    feed(adapter, record("CHANGE_ENTITY - Updating Entity=361 CardID=TRANSFORMED_SPELL"))
+    assert state_snapshot(adapter, modes)["live_tracker"]["deck_order"]["me"]["top"] == []
+
+    # 11) Anonymous draws reaching known bottom entries trim bottom to remaining deck size!
+    a2 = StreamingStateAdapter()
+    a2.tracker_only = True
+    feed(
+        a2,
+        *opening(),
+        *entity(200, "", CONTROLLER=2, ZONE="DECK"),
+        *entity(201, "", CONTROLLER=2, ZONE="DECK"),
+        *local_ready(),
+    )
+    a2.counters.push_deck_order("opponent", "bottom", "BOT_A")
+    a2.counters.push_deck_order("opponent", "bottom", "BOT_B")
+    assert state_snapshot(a2, modes)["live_tracker"]["deck_order"]["opponent"]["bottom"] == ["BOT_A", "BOT_B"]
+    feed(a2, change(200, "ZONE", "HAND"))  # Opponent deck shrinks from 2 -> 1 -> BOT_A consumed, only BOT_B remains!
+    assert state_snapshot(a2, modes)["live_tracker"]["deck_order"]["opponent"]["bottom"] == ["BOT_B"]

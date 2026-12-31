@@ -424,6 +424,20 @@ class TrackerCounters:
         elif is_top_draw and top:
             top.pop(0)
 
+    def trim_deck_order(self, side: str, remaining_size: int) -> None:
+        """Reconcile known top/bottom markers when remaining deck size shrinks below marker count."""
+        size = max(0, int(remaining_size))
+        if size == 0:
+            self.clear_deck_order(side)
+            return
+        top = self.deck_order[side]["top"]
+        bottom = self.deck_order[side]["bottom"]
+        if len(top) > size:
+            del top[size:]
+        overflow = len(top) + len(bottom) - size
+        if overflow > 0:
+            del bottom[:overflow]
+
     def clear_deck_order(self, side: str) -> None:
         self.deck_order[side]["top"].clear()
         self.deck_order[side]["bottom"].clear()

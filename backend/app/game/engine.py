@@ -866,15 +866,13 @@ class StreamingStateAdapter:
             # the opening entity dump only count current friendly deck slots.
             self.state.deck_size = sum(c.controller == "me" and c.zone == "DECK"
                                        for c in self.instances.cards.values())
-            if self.state.deck_size == 0:
-                self.counters.clear_deck_order("me")
+            self.counters.trim_deck_order("me", self.state.deck_size)
         else:
             self.state.deck_size = max(0, self._starting_size + self.instances.deck_delta("me"))
         if self._opponent_snapshot:
             self.state.opponent_deck_size = sum(c.controller == "opponent" and c.zone == "DECK"
                                                 for c in self.instances.cards.values())
-            if self.state.opponent_deck_size == 0:
-                self.counters.clear_deck_order("opponent")
+            self.counters.trim_deck_order("opponent", self.state.opponent_deck_size)
         else:
             # Compact fixtures assume 30. Do not publish that assumption for Power.log.
             self.state.opponent_deck_size = max(0, 30 + self.instances.deck_delta("opponent"))
@@ -1096,6 +1094,17 @@ class StreamingStateAdapter:
         self.counters.shuffles.append((self.counters.numbered_turn, side_label, pub_cid, "CREATED"))
         if not self._update_deck_order_on_insert(side_label, pub_cid, insert_source, is_shuffle=True):
             self.counters.true_shuffles[side_label] += 1
+
+    def _invalidate_deck_order_for_entity(self, eid: int) -> None:
+        tags = self._entity_tags.get(eid, {})
+        if tags.get(T.ZONE) != Zone.DECK:
+            return
+        ctrl = tags.get(T.CONTROLLER)
+        if self._my_player_id is not None and ctrl in self._player_entities.values():
+            self.counters.clear_deck_order("me" if ctrl == self._my_player_id else "opponent")
+        else:
+            self.counters.clear_deck_order("me")
+            self.counters.clear_deck_order("opponent")
 
     def _update_deck_order_on_insert(
         self, side: str, card_id: str | None, creator_cid: str | None, *, is_shuffle: bool
@@ -1535,6 +1544,7 @@ class StreamingStateAdapter:
                 self._public_creator_dbfs.pop(eid, None)
                 self.counters.opponent_known_deck.pop(eid, None)
                 self._pending_revealed_deck.pop(eid, None)
+                self._invalidate_deck_order_for_entity(eid)
                 if eid == self._opponent_coin_entity:
                     self._opponent_coin_entity = None
                 self.live_evidence.stale_instances.add(eid)
@@ -2060,6 +2070,7 @@ class StreamingStateAdapter:
                 self._public_hand_cards.pop(eid, None)
                 self.counters.opponent_known_deck.pop(eid, None)
                 self._pending_revealed_deck.pop(eid, None)
+                self._invalidate_deck_order_for_entity(eid)
                 self.live_evidence.stale_instances.add(eid)
                 previous = self._before_packet if inline else self._original_identity(eid)
                 if tag == T.TIMES_BEEN_TRANSFORMED:
