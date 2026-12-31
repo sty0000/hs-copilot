@@ -20,7 +20,22 @@ type HeldCard = {
   arrival?: 'opening' | number
   known_card_id?: string
   creator_card_id?: string
+  prepared?: boolean
+  assembled?: boolean
+  dark_gift?: boolean
+  shattered?: boolean
 }
+type UnknownAddition = { creator_card_id?: string; count: number }
+type StarshipInfo = { count: number; attack: number; health: number; pieces: string[] }
+type ActiveEffect =
+  | { kind: 'quest'; card_id: string; progress: number; total: number; reward_card_id?: string }
+  | { kind: 'aura'; card_id: string; turns_left?: number }
+  | { kind: 'location'; card_id: string; durability: number; cooldown: number }
+  | { kind: 'old_god'; card_id: string; remaining_abilities: number; total_abilities: number }
+  | { kind: 'titan'; card_id: string; remaining_abilities: number; total_abilities: number }
+  | { kind: 'dormant'; card_id: string; turns_left?: number }
+type KnownDeckCard = { card_id: string; count: number }
+type DeckOrderSide = { top: string[]; bottom: string[] }
 const triggers = { spell: '施法必触发', minion: '下怪必触发', attack: '攻击相关', other: '其他' }
 type Trigger = keyof typeof triggers
 type SecretProbe = { action: string; turn: number | null }
@@ -42,11 +57,25 @@ type MechanicSide = {
   cards_played_this_turn?: number
   spells_played?: number
   spell_schools?: string[]
+  spell_school_counts?: Record<string, number>
   excavate?: number
   jade_golem?: number
   cthun?: [number, number]
   hero_power_uses?: number
   elemental_active?: boolean
+  herald?: number
+  imbue?: number
+  dark_gifts?: number
+  max_mana_cap?: number
+  kindred_tribes?: string[]
+  kindred_schools?: string[]
+  minion_mana_spent?: number
+  deathrattles_summoned?: number
+  rafaam_played?: number
+  shuffles_in?: number
+  blood_runes_played?: number
+  active_payoffs?: string[]
+  starship?: StarshipInfo
 }
 type ResurrectMinion = { card_id: string; count: number; chance: number; distinct_chance: number | null }
 type ResurrectSide = {
@@ -65,6 +94,11 @@ const formatNames: Record<string, string> = {
 }
 const schoolNames: Record<string, string> = {
   ARCANE: '奥', FIRE: '火', FROST: '冰', NATURE: '自', HOLY: '圣', SHADOW: '暗', FEL: '邪',
+}
+const raceNames: Record<string, string> = {
+  UNDEAD: '亡灵', MURLOC: '鱼人', DEMON: '恶魔', MECHANICAL: '机械', ELEMENTAL: '元素',
+  BEAST: '野兽', TOTEM: '图腾', PIRATE: '海盗', DRAGON: '龙', NAGA: '纳迦',
+  QUILBOAR: '野猪人', DRAENEI: '德莱尼', ALL: '全部',
 }
 
 export type PublicTracker = {
@@ -94,6 +128,7 @@ export type PublicTracker = {
   faces?: Record<string, { name: string; cost: number | null; card_type?: string }>
   remaining_deck?: {
     cards: Odds[]; exact: boolean; draws: number; depleted?: string[]
+    unknown_additions?: UnknownAddition[]
     unknown_original?: boolean; unknown_transfer?: boolean
   }
   sideboard?: SideboardRow[]
@@ -101,6 +136,8 @@ export type PublicTracker = {
   draw_epoch?: number | null
   recent_draws?: DrawEvent[]
   held_cards?: HeldCard[]
+  opponent_known_deck?: KnownDeckCard[]
+  deck_order?: { me: DeckOrderSide; opponent: DeckOrderSide }
   own_played_counts?: Record<string, number>
   opponent_played_counts?: Record<string, number>
   play_history?: PublicPlay[]
@@ -110,6 +147,7 @@ export type PublicTracker = {
   shuffle_history?: ShuffleMove[]
   resurrect_pool?: { me: ResurrectSide; opponent: ResurrectSide }
   mechanic_counters?: { me: MechanicSide; opponent: MechanicSide }
+  active_effects?: { me: ActiveEffect[]; opponent: ActiveEffect[] }
   secret_slots?: SecretSlot[]
 }
 
@@ -384,12 +422,45 @@ function HistoryList({ kind, entries, name, inspector, totals }: {
 
 function formatCounterPills(side: MechanicSide): string[] {
   const pills: string[] = []
+  const payoffs = new Set(side.active_payoffs ?? [])
   if (side.corpses != null) pills.push(`尸体 ${side.corpses}`)
+  if (side.max_mana_cap) pills.push(`蓝↑ ${side.max_mana_cap}`)
   if (side.cards_played_this_turn) pills.push(`本回 ${side.cards_played_this_turn} 牌`)
   if (side.spells_played) {
-    const schools = side.spell_schools?.length
-      ? ` (${side.spell_schools.map(s => schoolNames[s] || s).join('/')})` : ''
+    const counts = side.spell_school_counts
+    const schoolEntries = counts ? Object.entries(counts).filter(([, v]) => v > 0) : []
+    const schools = schoolEntries.length
+      ? ` (${schoolEntries.map(([s, v]) => `${schoolNames[s] || s}${v}`).join('/')})`
+      : side.spell_schools?.length
+        ? ` (${side.spell_schools.map(s => schoolNames[s] || s).join('/')})` : ''
     pills.push(`法术 ${side.spells_played}${schools}`)
+  }
+  if (side.herald) {
+    const tier = side.herald >= 4 ? ' (4×)' : side.herald >= 2 ? ' (2×)' : ''
+    pills.push(`兆示 ${side.herald}${tier}`)
+  }
+  if (side.imbue) pills.push(`灌注 ${side.imbue}`)
+  if (side.dark_gifts) pills.push(`黑暗之赐 ${side.dark_gifts}`)
+  if (side.rafaam_played) pills.push(`拉法姆 ${side.rafaam_played}/10`)
+  if (side.blood_runes_played) pills.push(`戈霍恩 +${side.blood_runes_played}`)
+  if (payoffs.has('yshaarj') && side.minion_mana_spent) {
+    pills.push(side.minion_mana_spent >= 30 ? '亚煞极 已就绪' : `亚煞极 ${side.minion_mana_spent}/30`)
+  }
+  if (payoffs.has('nzoth') && side.deathrattles_summoned) {
+    pills.push(`恩佐斯亡语 ${side.deathrattles_summoned}`)
+  }
+  if (payoffs.has('shuffle') && side.shuffles_in) {
+    pills.push(`洗牌 ${side.shuffles_in}`)
+  }
+  if (payoffs.has('kindred') && ((side.kindred_tribes?.length ?? 0) > 0 || (side.kindred_schools?.length ?? 0) > 0)) {
+    const tags = [
+      ...(side.kindred_tribes ?? []).map(r => raceNames[r] || r),
+      ...(side.kindred_schools ?? []).map(s => schoolNames[s] || s),
+    ]
+    pills.push(`延系 ${tags.join('/')}`)
+  }
+  if (side.starship && side.starship.count > 0) {
+    pills.push(`星舰 ${side.starship.count}件 (${side.starship.attack}/${side.starship.health})`)
   }
   if (side.excavate) pills.push(`发掘 ${side.excavate}`)
   if (side.jade_golem) pills.push(`青玉 ${side.jade_golem}/${side.jade_golem}`)
@@ -397,6 +468,54 @@ function formatCounterPills(side: MechanicSide): string[] {
   if (side.hero_power_uses) pills.push(`技能 ${side.hero_power_uses}`)
   if (side.elemental_active) pills.push('元素连击')
   return pills
+}
+
+function ActiveEffectsBar({ effects, name, inspector }: {
+  effects?: PublicTracker['active_effects']
+  name: (id: string) => string
+  inspector: ReturnType<typeof useCardInspector>
+}) {
+  if (!effects) return null
+  const own = effects.me ?? []
+  const opp = effects.opponent ?? []
+  if (!own.length && !opp.length) return null
+  const renderEffect = (eff: ActiveEffect, side: string, index: number) => {
+    const key = `${side}-${eff.kind}-${eff.card_id}-${index}`
+    const label = inspector.label(eff.card_id, name(eff.card_id), `eff-${side}-${index}`)
+    if (eff.kind === 'quest') {
+      return <span key={key} className="effect-pill" data-kind="quest">
+        <em>任务</em> {label} <b>{eff.total > 0 ? `${eff.progress}/${eff.total}` : `${eff.progress}`}</b>
+        {eff.reward_card_id && <small> → {name(eff.reward_card_id)}</small>}
+      </span>
+    }
+    if (eff.kind === 'aura') {
+      return <span key={key} className="effect-pill" data-kind="aura">
+        <em>效果</em> {label}{eff.turns_left ? <b> 剩{eff.turns_left}回</b> : null}
+      </span>
+    }
+    if (eff.kind === 'location') {
+      return <span key={key} className="effect-pill" data-kind="location">
+        <em>地标</em> {label} <b>{eff.durability}耐</b>
+        <small>{eff.cooldown > 0 ? `冷${eff.cooldown}` : '可点'}</small>
+      </span>
+    }
+    if (eff.kind === 'old_god' || eff.kind === 'titan') {
+      return <span key={key} className="effect-pill" data-kind={eff.kind}>
+        <em>{eff.kind === 'old_god' ? '古神' : '泰坦'}</em> {label} <b>剩{eff.remaining_abilities}/{eff.total_abilities}技</b>
+      </span>
+    }
+    return <span key={key} className="effect-pill" data-kind="dormant">
+      <em>休眠</em> {label}{eff.turns_left ? <b> 剩{eff.turns_left}回</b> : null}
+    </span>
+  }
+  return <div className="active-effects-bar" aria-label="当前效果与场上持续对象">
+    {own.length > 0 && <div className="effect-side" data-side="me">
+      <b>己</b>{own.map((e, i) => renderEffect(e, 'me', i))}
+    </div>}
+    {opp.length > 0 && <div className="effect-side" data-side="opponent">
+      <b>对</b>{opp.map((e, i) => renderEffect(e, 'opponent', i))}
+    </div>}
+  </div>
 }
 
 function MechanicBar({ counters }: { counters?: PublicTracker['mechanic_counters'] }) {
@@ -601,8 +720,15 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   const showEntry = arrivals.some(Boolean)
   const latest = plays.opponent[0]
   const sideboard = tracker.sideboard ?? []
+  const unknownAdditions = live && deck?.exact ? deck.unknown_additions ?? [] : []
+  const ownOrder = tracker.deck_order?.me
+  const oppOrder = tracker.deck_order?.opponent
+  const opponentKnownDeck = tracker.opponent_known_deck ?? []
   const resurrect = tracker.resurrect_pool
   const hasResurrect = !!resurrect && (resurrect.me.total > 0 || resurrect.opponent.total > 0)
+  const ownStarship = tracker.mechanic_counters?.me?.starship
+  const oppStarship = tracker.mechanic_counters?.opponent?.starship
+  const hasStarship = Boolean((ownStarship?.pieces?.length ?? 0) > 0 || (oppStarship?.pieces?.length ?? 0) > 0)
   // Only the validated public timeline can supply a shortcut to an opponent card.
   const event = live && (drawText || latest) && <div className="draw-tools" role="status">
     {drawText ? <span title={drawText}><strong>刚抽到 · {drawText}</strong>{drawCount && <small> {drawCount}</small>}</span>
@@ -616,7 +742,9 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
     onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
     <summary>{referenceOnly ? '参考牌表' : '剩余牌表'}{!referenceOnly && cards.length > 0 && ` · ${cards.length} 种`}{' '}
       {!visibleOdds && <small>{manual ? '本局手选 · 仅估算' : !live ? '上次快照'
-        : referenceOnly ? '逐牌数量待核实' : deck?.exact && !cards.length ? '牌库已空' : '牌表待核实'}</small>}</summary>
+        : referenceOnly ? '逐牌数量待核实'
+        : deck?.exact && !cards.length && !unknownAdditions.length ? '牌库已空'
+        : deck?.exact && !cards.length ? '仅余未知衍生牌' : '牌表待核实'}</small>}</summary>
     <details className="deck-controls" key={playScope}>
       <summary title="牌表设置" aria-label="牌表设置"><SlidersHorizontal size={15} /></summary>
       <div className="deck-options">
@@ -640,17 +768,17 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
         {visibleOdds && <button type="button" className="odds-help" aria-expanded={explain}
           aria-label="抽牌概率说明" onClick={() => setExplain(!explain)}>均匀抽取 ?</button>}
       </div>
-      {visibleOdds && explain && <p>从剩余 {cards.reduce((n, row) => n + row.remaining, 0)} 张中均匀抽取且不放回。
+      {visibleOdds && explain && <p>从剩余 {cards.reduce((n, row) => n + row.remaining, 0) + unknownAdditions.reduce((n, a) => n + a.count, 0)} 张中均匀抽取且不放回。
         下抽和未来 {count} 抽内分别表示下一张命中、从下一张起至少抽到一张该牌的概率。
         抽空为止，不计检索、置顶或洗入等效果。</p>}
       <p><small>悬停查牌 · 点击展开{referenceOnly ? ' · ? 表示余量未知，核实后恢复数量和概率。'
         : compact && rows.length > 0 && ' · 未标数量为 1 张'}</small></p>
     </details>
     {(temporary || unsaved || sessionOnly || volatileArt) && <p role="status">牌表设置仅本次生效。</p>}
-    {rows.length > 0 && compact ? <>
+    {(rows.length > 0 || unknownAdditions.length > 0) && compact ? <>
       <ol className="deck-grid" data-single={single || undefined} tabIndex={0}
         aria-label={single ? '按费用从低到高' : '按费用从低到高，先左栏后右栏'}
-        style={{ '--deck-rows': single ? rows.length : Math.ceil(rows.length / 2),
+        style={{ '--deck-rows': single ? rows.length + unknownAdditions.length : Math.ceil((rows.length + unknownAdditions.length) / 2),
           '--reserved-height': `${reserved}px`, '--min-row': `${minRow}px`,
           '--preferred-height': `${pinned && layout === 'auto' ? reserved + handHeight : reserved}px` } as React.CSSProperties}>
         {rows.map((row, index) => <li key={row.card_id} {...rowStyle(row, index)}>
@@ -659,6 +787,14 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
           {referenceOnly ? <b role="img" aria-label="余量未知">?</b>
             : <b className={row.remaining === 1 ? 'single-copy' : undefined}>×{row.remaining}</b>}
         </li>)}
+        {unknownAdditions.map((item, idx) => <li key={`unk-${item.creator_card_id ?? idx}`} className="deck-unknown-add"
+          data-multiple={item.count > 1 || undefined}>
+          <span className="mana-cost">?</span>
+          {item.creator_card_id
+            ? <span className="unknown-creator-label">由 {inspector.label(item.creator_card_id, name(item.creator_card_id), `unk-${idx}`)} 创建</span>
+            : <span className="unknown-creator-label">未知衍生牌</span>}
+          <b>×{item.count}</b>
+        </li>)}
       </ol>
       {visibleOdds && <div className="copy-odds" title="按每种牌的剩余张数，显示均匀不放回抽取时至少抽中一张的概率">
         下抽 / {count} 抽内
@@ -666,21 +802,33 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
           <b>余 {row.remaining}</b> {odds(row.next_draw)} / {odds(within(row))}
         </span>)}
       </div>}
-    </> : rows.length > 0 ? <div className="deck-scroll">
+    </> : (rows.length > 0 || unknownAdditions.length > 0) ? <div className="deck-scroll">
       <table><thead><tr><th>费用</th><th>卡牌</th><th>余</th>{oddsColumns && <><th>下抽</th><th>{count} 抽内</th></>}</tr></thead>
-        <tbody>{rows.map((row, index) => <tr key={row.card_id} {...rowStyle(row, index)}>
-          <td>{faces[row.card_id]?.cost ?? '—'}</td><td>{inspector.label(row.card_id, name(row.card_id))}</td>
-          {referenceOnly ? <td aria-label="余量未知">?</td> : <td>×{row.remaining}</td>}
-          {oddsColumns && <><td>{visibleOdds ? odds(row.next_draw) : '—'}</td>
-          <td>{visibleOdds ? odds(within(row)) : '—'}</td></>}
-        </tr>)}</tbody>
+        <tbody>
+          {rows.map((row, index) => <tr key={row.card_id} {...rowStyle(row, index)}>
+            <td>{faces[row.card_id]?.cost ?? '—'}</td><td>{inspector.label(row.card_id, name(row.card_id))}</td>
+            {referenceOnly ? <td aria-label="余量未知">?</td> : <td>×{row.remaining}</td>}
+            {oddsColumns && <><td>{visibleOdds ? odds(row.next_draw) : '—'}</td>
+            <td>{visibleOdds ? odds(within(row)) : '—'}</td></>}
+          </tr>)}
+          {unknownAdditions.map((item, idx) => <tr key={`unk-${item.creator_card_id ?? idx}`} className="deck-unknown-add">
+            <td>?</td>
+            <td>{item.creator_card_id ? <>由 {inspector.label(item.creator_card_id, name(item.creator_card_id), `unk-t-${idx}`)} 创建</> : '未知衍生牌'}</td>
+            <td>×{item.count}</td>
+            {oddsColumns && <><td>—</td><td>—</td></>}
+          </tr>)}
+        </tbody>
       </table>
     </div> : <p>{manual ? referenceNotice : deck?.exact ? '牌库已空'
       : deck?.unknown_original ? '变形前的牌名未知，暂停逐牌计数和概率。'
       : deck?.unknown_transfer ? (live ? '转手的牌尚未确认，暂停逐牌计数和概率。核实后自动恢复。' : '等待日志恢复同步')
       : '等待可识别的己方牌表'}</p>}
+    {ownOrder && (ownOrder.top.length > 0 || ownOrder.bottom.length > 0) && <div className="deck-order-bar" aria-label="己方已知牌序">
+      {ownOrder.top.length > 0 && <span><b>置顶</b> {ownOrder.top.map((cid, i) => <React.Fragment key={`${cid}-${i}`}>{i > 0 && '、'}{inspector.label(cid, name(cid), `top-me-${i}`)}</React.Fragment>)}</span>}
+      {ownOrder.bottom.length > 0 && <span><b>置底</b> {ownOrder.bottom.map((cid, i) => <React.Fragment key={`${cid}-${i}`}>{i > 0 && '、'}{inspector.label(cid, name(cid), `bot-me-${i}`)}</React.Fragment>)}</span>}
+    </div>}
     {sideboard.length > 0 && <div className="live-sideboard" aria-label="套牌备牌">
-      <small>备牌（牛头人 / 奇利亚斯）</small>
+      <small>备牌</small>
       <ul>{sideboard.map(row => <li key={`${row.owner_card_id ?? ''}-${row.card_id}`}>
         {inspector.label(row.card_id, name(row.card_id), 'sideboard', row.count)}
         {row.owner_card_id && <small>属 {name(row.owner_card_id)}</small>}
@@ -705,7 +853,21 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
       {!slot.known_card_id && slot.creator_card_id && <small className="held-creator" title={`由 ${name(slot.creator_card_id)} 生成`}>
         ← {name(slot.creator_card_id)}
       </small>}
+      {(slot.prepared || slot.assembled || slot.dark_gift || slot.shattered) && <small className="held-flags">
+        {[slot.prepared && '已预备', slot.assembled && '已拼装', slot.dark_gift && '黑暗之赐', slot.shattered && '裂变'].filter(Boolean).join('·')}
+      </small>}
     </li>)}</ol>
+  </div>
+
+  const opponentKnownDeckSection = (opponentKnownDeck.length > 0 || (oppOrder && (oppOrder.top.length > 0 || oppOrder.bottom.length > 0))) && <div className="opp-known-deck" aria-label="对方已知牌库">
+    <small>对方已知牌库 · {opponentKnownDeck.reduce((s, r) => s + r.count, 0)} 张</small>
+    {opponentKnownDeck.length > 0 && <ul>{opponentKnownDeck.map(row => <li key={row.card_id}>
+      {inspector.label(row.card_id, name(row.card_id), 'opp-deck', row.count)}
+    </li>)}</ul>}
+    {oppOrder && (oppOrder.top.length > 0 || oppOrder.bottom.length > 0) && <div className="deck-order-bar">
+      {oppOrder.top.length > 0 && <span><b>置顶</b> {oppOrder.top.map((cid, i) => <React.Fragment key={`${cid}-${i}`}>{i > 0 && '、'}{inspector.label(cid, name(cid), `top-opp-${i}`)}</React.Fragment>)}</span>}
+      {oppOrder.bottom.length > 0 && <span><b>置底</b> {oppOrder.bottom.map((cid, i) => <React.Fragment key={`${cid}-${i}`}>{i > 0 && '、'}{inspector.label(cid, name(cid), `bot-opp-${i}`)}</React.Fragment>)}</span>}
+    </div>}
   </div>
 
   const secretSection = secret_slots.length > 0 && <div className="secret-section">
@@ -718,17 +880,20 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
   return <section className="tracker-panel" data-dual={sideBySide || undefined} aria-label="公开记牌" onFocusCapture={e => revealTrackerFocus(e.target)}>
     {!pinned && <TurnStrip turn={turn} live={live} tracker={tracker} />}
     {live && <MechanicBar counters={tracker.mechanic_counters} />}
+    {live && <ActiveEffectsBar effects={tracker.active_effects} name={name} inspector={inspector} />}
     {(!opponentView || drawText) && event}
     {sideBySide ? <div className="dual-rail-grid">
       <div className="rail-own">{ownDeckSection}</div>
       <div className="rail-opponent">
         {opponentHandSection}
+        {opponentKnownDeckSection}
         {secretSection}
         <OpponentPlays plays={plays.opponent} faces={tracker.faces} inspector={inspector} />
       </div>
     </div> : <>
       {!opponentView && ownDeckSection}
       {opponentHandSection}
+      {opponentKnownDeckSection}
       {secretSection}
       {opponentView && <OpponentPlays plays={plays.opponent} faces={tracker.faces} inspector={inspector} />}
     </>}
@@ -754,6 +919,15 @@ export function TrackerPanel({ tracker, turn, live, reference, referenceFailed, 
         : <HistoryList kind="death" key={playScope} entries={deaths} name={name} inspector={inspector} />}
     </details>}
     {hasResurrect && <ResurrectPoolPanel key={playScope} pool={resurrect!} name={name} inspector={inspector} />}
+    {hasStarship && <details className="starship-pool" onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
+      <summary>星舰组件池 · 己 {ownStarship?.count ?? 0} / 对 {oppStarship?.count ?? 0}</summary>
+      {ownStarship && ownStarship.pieces.length > 0 && <p><b>己方 ({ownStarship.attack}/{ownStarship.health})</b> · {ownStarship.pieces.map((cid, i) =>
+        <React.Fragment key={`${cid}-${i}`}>{i > 0 && '、'}{inspector.label(cid, name(cid), `ss-me-${i}`)}</React.Fragment>
+      )}</p>}
+      {oppStarship && oppStarship.pieces.length > 0 && <p><b>对方 ({oppStarship.attack}/{oppStarship.health})</b> · {oppStarship.pieces.map((cid, i) =>
+        <React.Fragment key={`${cid}-${i}`}>{i > 0 && '、'}{inspector.label(cid, name(cid), `ss-opp-${i}`)}</React.Fragment>
+      )}</p>}
+    </details>}
     {tracker.return_history !== undefined && returns?.all.length !== 0 && <details className="return-records"
       onToggle={e => { if (!e.currentTarget.open) inspector.dismiss() }}>
       <summary>回手与回牌库{returns && ` · ${returns.all.length}`}

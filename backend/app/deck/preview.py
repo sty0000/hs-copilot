@@ -9,6 +9,8 @@ from collections import Counter
 from hearthstone import deckstrings
 from hearthstone.enums import FormatType
 
+from app.game.mechanics import AZALINA_DBF_ID
+
 
 _FORMATS = {FormatType.FT_STANDARD: "standard", FormatType.FT_WILD: "wild"}
 
@@ -34,8 +36,9 @@ def _parse(code: str):
         main[dbf] += count
         if not 0 < dbf < 2**31 or count < 1 or main[dbf] > 2:
             raise ValueError("主牌编号或副本数无效，每种牌仅支持一至两张")
-    if sum(main.values()) not in (30, 40):
-        raise ValueError("主牌必须有 30 或 40 张")
+    total = sum(main.values())
+    if total not in (30, 40) and not (total == 20 and AZALINA_DBF_ID in main):
+        raise ValueError("主牌必须有 30 或 40 张（含裂魂者阿扎莉娜时为 20 张）")
 
     reserve = Counter()
     for dbf, count, owner in sideboards:

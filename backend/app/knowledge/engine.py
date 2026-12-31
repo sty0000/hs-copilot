@@ -281,6 +281,34 @@ class KnowledgeStore:
                 labels[row["card_id"]] = public_card_label(row["name"] or "", cost, row["card_type"])
         return labels
 
+    def get_card_mechanic_hints(self, card_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """Read strictly public printed mechanic hints (blood runes, kindred) for known cards."""
+        ids = sorted({str(cid) for cid in card_ids if cid})
+        hints: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(ids), 900):
+            batch = ids[start:start + 900]
+            placeholders = ",".join("?" for _ in batch)
+            for row in self.connection.execute(
+                f"SELECT card_id, text, mechanics, source_data FROM cards WHERE card_id IN ({placeholders})", batch
+            ):
+                blood_runes = 0
+                try:
+                    sd = json.loads(row["source_data"] or "null")
+                except (ValueError, TypeError, RecursionError):
+                    sd = None
+                if isinstance(sd, dict):
+                    runes = sd.get("runeCost")
+                    if isinstance(runes, dict):
+                        try:
+                            blood_runes = max(0, int(runes.get("blood", 0) or 0))
+                        except (TypeError, ValueError):
+                            blood_runes = 0
+                txt = row["text"] or ""
+                mechs = row["mechanics"] or ""
+                is_kindred = "<b>延系" in txt or "<b>kindred" in txt.lower() or "KINDRED" in mechs
+                hints[row["card_id"]] = {"blood_runes": blood_runes, "is_kindred": is_kindred}
+        return hints
+
     def get_card_face(self, card_id: str) -> dict[str, Any] | None:
         """Read one printed face, independent of the current game and user notes."""
         row = self.connection.execute(
