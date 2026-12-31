@@ -19,6 +19,16 @@
 .deck-result li { display: grid; grid-template-columns: 22px 1fr auto; gap: 6px; align-items: center; padding: 6px 8px; border-bottom: 1px solid var(--line); font-size: 13px; overflow-wrap: anywhere; }
 .deck-result li > :first-child { text-align: center; color: var(--secondary); }
 .deck-result li b { color: var(--primary); }
+.mana-curve {
+  display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px; align-items: end;
+  margin: 8px 0 10px; padding: 6px 8px; border-radius: 7px; background: var(--canvas);
+  font-variant-numeric: tabular-nums;
+}
+.curve-col { display: grid; justify-items: center; gap: 2px; }
+.curve-col small { font-size: 10px; color: var(--secondary); min-height: 14px; }
+.curve-bar { width: 100%; height: 34px; display: flex; align-items: flex-end; justify-content: center; }
+.curve-bar i { display: block; width: 65%; border-radius: 3px 3px 0 0; background: var(--selected); }
+.curve-col span { font-size: 11px; color: var(--muted); }
 @media (max-width: 960px) {
   .deck-preview-body { grid-template-columns: 1fr; }
 }

@@ -307,3 +307,98 @@ main.overlay { padding-top: 0; }
 .tracker-panel [data-drawn] > :is(td, span):first-child { box-shadow: inset 3px 0 var(--draw); }
 .copy-odds { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 6px 4px; color: var(--secondary); font-size: calc(var(--tracker-size, 12px) - 1px); }
 .copy-odds span { white-space: nowrap; color: var(--ink); }
+
+/* Turn owner, rope countdown, weapons & mechanic counters */
+.turn-strip .turn-owner {
+  font-style: normal; font-size: 10px; font-weight: 650; margin-left: 5px;
+  padding: 1px 5px; border-radius: 4px; vertical-align: 1px;
+}
+.turn-strip .turn-owner[data-side=me] { color: var(--self); background: var(--self-bg); }
+.turn-strip .turn-owner[data-side=opponent] { color: var(--opponent); background: var(--opponent-bg); }
+.turn-strip .turn-rem { font-weight: 600; color: var(--secondary); }
+.turn-strip .turn-rem[data-rope] { color: var(--problem); }
+.turn-strip[data-rope] { box-shadow: inset 0 -2px var(--problem); }
+.turn-strip .eff-atk { color: var(--copies); }
+.turn-strip .weapon-badge { color: var(--opponent); font-weight: 600; }
+
+.mechanic-bar {
+  display: flex; flex-wrap: wrap; gap: 4px 8px; padding: 4px 2px;
+  border-top: 1px solid var(--line); font-size: 11px;
+}
+.mechanic-side { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.mechanic-side b { font-size: 10px; padding: 1px 4px; border-radius: 3px; }
+.mechanic-side[data-side=me] b { color: var(--self); background: var(--self-bg); }
+.mechanic-side[data-side=opponent] b { color: var(--opponent); background: var(--opponent-bg); }
+.mechanic-side span {
+  padding: 1px 6px; border-radius: 4px; background: var(--surface); color: var(--ink);
+  white-space: nowrap;
+}
+
+/* Named secret helper */
+.secret-section { border-top: 1px solid var(--line); padding: 4px 0; }
+.secret-card { padding: 4px; border-radius: 6px; background: var(--surface); margin: 4px 0; }
+.secret-card > p { margin: 2px 2px 4px; color: var(--ink); font-weight: 500; }
+.secret-named { padding: 2px; }
+.secret-scope { display: block; color: var(--attention); margin-bottom: 4px; }
+.secret-chips {
+  display: flex; flex-wrap: wrap; gap: 4px; list-style: none; margin: 0 0 4px; padding: 0;
+}
+.secret-chips li {
+  background: var(--raised); border: 1px solid var(--line); border-radius: 5px;
+  padding: 2px 6px; max-width: 100%;
+}
+.secret-chips .card-label { width: auto; color: var(--ink); font-size: 11px; font-weight: 500; }
+.secret-eliminated summary {
+  border-top: 0; padding: 2px 0; font-size: 11px; font-weight: 400; color: var(--muted);
+}
+.secret-eliminated ul { list-style: none; margin: 3px 0 0; padding: 0; display: grid; gap: 2px; }
+.secret-eliminated li {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 6px;
+  font-size: 11px; opacity: 0.78;
+}
+.secret-eliminated .card-label { width: auto; text-decoration: line-through; color: var(--muted); }
+
+/* Enriched opponent hand slots */
+.held-row li[data-coin] { box-shadow: inset 0 0 0 1px var(--copies); }
+.held-row .held-known { width: 100%; text-align: center; margin-top: 1px; }
+.held-row .held-known .card-label { text-align: center; font-size: 11px; color: var(--link); }
+.held-row .held-creator {
+  width: 100%; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 10px; color: var(--subtle);
+}
+
+/* Live sideboard, resurrect pool & shuffle history */
+.live-sideboard {
+  margin-top: 6px; padding: 6px 4px 2px; border-top: 1px dashed var(--line);
+}
+.live-sideboard ul {
+  list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px;
+}
+.live-sideboard li {
+  display: flex; align-items: baseline; gap: 4px; padding: 2px 6px;
+  border-radius: 5px; background: var(--surface);
+}
+.live-sideboard .card-label { width: auto; }
+
+.resurrect-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin: 4px 4px 6px; }
+.resurrect-tabs button {
+  border: 0; border-radius: 5px; padding: 4px 6px; background: var(--surface);
+  color: var(--secondary); font: inherit; font-size: 11px; cursor: pointer;
+}
+.resurrect-tabs button[aria-selected=true] {
+  background: var(--raised); color: var(--selected); font-weight: 650;
+}
+.resurrect-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.resurrect-list li {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: baseline;
+  gap: 6px; padding: 3px 4px; background: var(--surface); border-radius: 4px;
+}
+.resurrect-list b { color: var(--copies); }
+.shuffle-history li { grid-template-columns: 5em 2.25em 4.25em minmax(0, 1fr); gap: 4px; }
+
+/* Dual-rail side-by-side layout */
+.dual-rail-grid {
+  display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 10px; align-items: start;
+}
+.dual-rail-grid > div { min-width: 0; }
+.dual-rail-grid .opponent-plays header { padding-top: 2px; }

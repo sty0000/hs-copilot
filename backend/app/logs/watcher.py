@@ -1,26 +1,83 @@
 from __future__ import annotations
 
 import asyncio
+import configparser
 import hashlib
 import os
 import re
 import sys
+import time
 from collections.abc import Awaitable, Callable, Iterable
 from typing import BinaryIO
 from pathlib import Path
 
-LOG_NAMES = ("Power.log", "Zone.log", "LoadingScreen.log", "Decks.log", "Arena.log")
+LOG_NAMES = ("Power.log", "LoadingScreen.log", "Decks.log", "Arena.log")
 SESSION_PATTERN = re.compile(r"^Hearthstone_(\d{4}_\d{2}_\d{2}_\d{2}_\d{2}_\d{2})$")
 _REGISTRY_UNINSTALL_KEYS = (
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Hearthstone",
     r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Hearthstone",
 )
+_REGISTRY_CACHE: tuple[float, tuple[Path, ...]] = (0.0, ())
+_REGISTRY_TTL_SECONDS = 30.0
+
+LOG_CONFIG_SNIPPET = (
+    "[Power]\n"
+    "LogLevel=1\n"
+    "FilePrinting=True\n"
+    "ConsolePrinting=False\n"
+    "ScreenPrinting=False\n"
+    "Verbose=True\n\n"
+    "[Decks]\n"
+    "LogLevel=1\n"
+    "FilePrinting=True\n"
+    "ConsolePrinting=False\n"
+    "ScreenPrinting=False\n"
+)
+
+
+def inspect_log_config() -> dict:
+    """Read-only check of %LOCALAPPDATA%\\Blizzard\\Hearthstone\\log.config without exposing paths."""
+    if "HS_LOGS_DIR" in os.environ:
+        return {"status": "override", "missing": []}
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not local_app_data:
+        return {"status": "unknown", "missing": []}
+    config_path = Path(local_app_data) / "Blizzard" / "Hearthstone" / "log.config"
+    if not config_path.is_file():
+        return {"status": "missing", "missing": ["Power.FilePrinting", "Power.Verbose", "Decks.FilePrinting"]}
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        with config_path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+            parser.read_file(handle)
+
+        def enabled(section: str, key: str) -> bool:
+            for name in parser.sections():
+                if name.strip().lower() == section:
+                    raw = parser.get(name, key, fallback="").strip().lower()
+                    return raw in {"true", "1", "yes"}
+            return False
+
+        missing: list[str] = []
+        if not enabled("power", "fileprinting"):
+            missing.append("Power.FilePrinting")
+        if not enabled("power", "verbose"):
+            missing.append("Power.Verbose")
+        if not enabled("decks", "fileprinting"):
+            missing.append("Decks.FilePrinting")
+        return {"status": "incomplete" if missing else "ok", "missing": missing}
+    except (OSError, configparser.Error):
+        return {"status": "unreadable", "missing": []}
 
 
 def _registry_logs_roots() -> Iterable[Path]:
-    """从已知 Hearthstone 卸载项只读推导 Logs 目录。"""
+    """从已知 Hearthstone 卸载项只读推导 Logs 目录（带 30 秒缓存）。"""
+    global _REGISTRY_CACHE
     if sys.platform != "win32":
         return ()
+    now = time.monotonic()
+    cached_at, cached_roots = _REGISTRY_CACHE
+    if cached_at and now - cached_at < _REGISTRY_TTL_SECONDS:
+        return cached_roots
     try:
         import winreg
     except ImportError:
@@ -35,7 +92,8 @@ def _registry_logs_roots() -> Iterable[Path]:
             continue
         if isinstance(install_location, str) and install_location.strip():
             roots.append(Path(install_location) / "Logs")
-    return roots
+    _REGISTRY_CACHE = (now, tuple(roots))
+    return _REGISTRY_CACHE[1]
 
 
 def _candidate_logs_roots() -> Iterable[Path]:

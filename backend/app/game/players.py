@@ -14,6 +14,11 @@ _DESCRIPTOR_PLAYER = re.compile(r"(?:^|\s)player=(\d+)(?=\s|$)")
 _SLOT_FIELDS = re.compile(r"(?:^|\s)(id|player|zone)=(\S*)")
 
 
+_SELF_PLACEHOLDERS = frozenset({
+    "你", "you", "あなた", "당신", "вы", "vous", "du", "tú", "você", "tu", "ty",
+})
+
+
 class LivePlayers(PlayerManager):
     """Keep hslog's numeric registry, without its two-player name guesses."""
 
@@ -32,8 +37,19 @@ class LivePlayers(PlayerManager):
     @staticmethod
     def _remember(names: set[str], name: str) -> None:
         name = name.strip().casefold()
+        # Localized bare self-placeholders (e.g. zhCN "你" or enUS "You" on reconnect)
+        # carry no BattleTag discriminator and must not poison a later verified BattleTag.
+        if "#" not in name and name in _SELF_PLACEHOLDERS:
+            return
         if name.partition("#")[0] not in ("", tokens.UNKNOWN_HUMAN_PLAYER.casefold(), "unknown", "player"):
             names.add(name)
+
+    def action_claim(self, player_id: int, name: str) -> None:
+        """Bind a full BattleTag proven by a root PLAY/ATTACK actor-owned tag."""
+        raw = name.strip()
+        if "#" not in raw or player_id not in self.players.values():
+            return
+        self._remember(self.names.setdefault(player_id, set()), raw)
 
     def metadata(self, body: str) -> bool:
         match = _METADATA.fullmatch(body.strip())

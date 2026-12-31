@@ -295,27 +295,72 @@ class KnowledgeStore:
             **self._printed_stats(row, "cost", "attack", "health", "durability"),
         }
 
-    def search_cards(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
+    def search_cards(
+        self,
+        query: str,
+        limit: int = 20,
+        *,
+        collectible: bool = False,
+        constructed_only: bool = False,
+        card_class: str | None = None,
+        card_type: str | None = None,
+        cost: int | None = None,
+    ) -> list[dict[str, Any]]:
         bounded_limit = max(1, min(limit, 100))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if collectible:
+            clauses.append("cards.collectible = 1")
+        if constructed_only:
+            clauses.append(
+                "UPPER(COALESCE(cards.card_set, '')) NOT IN "
+                "('BATTLEGROUNDS','LETTUCE','TB','HERO_SKINS','MISSIONS','CREDITS','TUTORIAL','VANILLA','CORE_HIDDEN')"
+            )
+            clauses.append(
+                "UPPER(COALESCE(cards.card_type, '')) IN ('MINION','SPELL','WEAPON','HERO','LOCATION')"
+            )
+        if card_class and card_class.strip():
+            clauses.append("UPPER(COALESCE(cards.card_class, '')) = ?")
+            params.append(card_class.strip().upper())
+        if card_type and card_type.strip():
+            clauses.append("UPPER(COALESCE(cards.card_type, '')) = ?")
+            params.append(card_type.strip().upper())
+        if cost is not None:
+            if cost >= 7:
+                clauses.append("cards.cost >= 7")
+            elif cost >= 0:
+                clauses.append("cards.cost = ?")
+                params.append(int(cost))
+        extra_where = (" AND " + " AND ".join(clauses)) if clauses else ""
+        order = " ORDER BY cards.collectible DESC, cards.cost ASC, cards.name ASC" if (collectible or constructed_only or clauses) else ""
         if not query.strip():
+            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            order_sql = order or " ORDER BY cards.name"
             return [dict(row) for row in self.connection.execute(
-                "SELECT * FROM cards ORDER BY name LIMIT ?", (bounded_limit,)
+                f"SELECT cards.* FROM cards{where}{order_sql} LIMIT ?", (*params, bounded_limit)
             ).fetchall()]
         rows = []
         try:
             rows = self.connection.execute(
-                "SELECT cards.* FROM cards_fts JOIN cards ON cards.rowid = cards_fts.rowid WHERE cards_fts MATCH ? LIMIT ?",
-                (query, bounded_limit),
+                f"SELECT cards.* FROM cards_fts JOIN cards ON cards.rowid = cards_fts.rowid "
+                f"WHERE cards_fts MATCH ?{extra_where}{order} LIMIT ?",
+                (query, *params, bounded_limit),
             ).fetchall()
         except sqlite3.OperationalError:
             pass
         if not rows:
             pattern = f"%{query}%"
             try:
-                rows = self.connection.execute(
-                    "SELECT * FROM cards WHERE name LIKE ? OR text LIKE ? LIMIT ?",
-                    (pattern, pattern, bounded_limit),
-                ).fetchall()
+                if clauses:
+                    rows = self.connection.execute(
+                        f"SELECT cards.* FROM cards WHERE (cards.name LIKE ? OR cards.text LIKE ?){extra_where}{order} LIMIT ?",
+                        (pattern, pattern, *params, bounded_limit),
+                    ).fetchall()
+                else:
+                    rows = self.connection.execute(
+                        "SELECT * FROM cards WHERE name LIKE ? OR text LIKE ? LIMIT ?",
+                        (pattern, pattern, bounded_limit),
+                    ).fetchall()
             except sqlite3.OperationalError:
                 return []
         return [dict(row) for row in rows]

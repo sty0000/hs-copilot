@@ -10,12 +10,26 @@ type Diagnostics = {
   log_discovery?: {
     source: 'auto' | 'override'; root_count: number | null; session_found: boolean; power_found: boolean
   }
+  log_config?: { status: 'ok' | 'missing' | 'incomplete' | 'unreadable' | 'override' | 'unknown'; missing?: string[] }
   catalog: { total: number; patch: string | null; mixed: boolean }
   deck: {
     received: number; expected: number | null; mapped: number; missing: number
     ambiguous: number; complete: boolean; exact: boolean; manual_reference?: boolean; unknown_transfer?: boolean
   }
 }
+
+export const LOG_CONFIG_SNIPPET = `[Power]
+LogLevel=1
+FilePrinting=True
+ConsolePrinting=False
+ScreenPrinting=False
+Verbose=True
+
+[Decks]
+LogLevel=1
+FilePrinting=True
+ConsolePrinting=False
+ScreenPrinting=False`
 
 const logHints = {
   disconnected: '请检查日志目录和读取权限。',
@@ -66,6 +80,7 @@ function logGuide(discovery: Diagnostics['log_discovery'], phase: keyof typeof l
 type SetupProps = { data: Diagnostics | null | undefined; refresh?: () => void }
 
 function LogSetup({ data, refresh }: SetupProps) {
+  const [copied, setCopied] = useState(false)
   if (!data) return <>
     <h2>游戏日志</h2>
     {data === undefined ? <p>正在连接本机服务…</p> : <>
@@ -73,12 +88,19 @@ function LogSetup({ data, refresh }: SetupProps) {
       <div className="setup-tools"><button onClick={refresh}>重新连接</button></div>
     </>}
   </>
-  const { logs, log_discovery: discovery } = data
+  const { logs, log_discovery: discovery, log_config: logConfig } = data
   const phase = logState(logs)
   const opening = perspectiveWait(phase, logs)
   const ended = showGameEnd(phase, logs)
   const time = logs.last_event_at ? new Date(logs.last_event_at * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—'
   const source = discovery?.source === 'override' ? '指定目录' : '自动发现'
+  const needsConfig = logConfig?.status === 'missing' || logConfig?.status === 'incomplete' || logConfig?.status === 'unreadable'
+  function copySnippet() {
+    navigator.clipboard?.writeText(LOG_CONFIG_SNIPPET).then(() => {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    }).catch(() => {})
+  }
   return <>
     <h2>游戏日志 <span data-warning={!ended && phase !== 'live' && phase !== 'waiting'}>
       {ended ? endedLabel : opening ? '等待确认己方' : logLabels[phase]}
@@ -87,11 +109,21 @@ function LogSetup({ data, refresh }: SetupProps) {
     {!ended && phase !== 'live' && <p>{opening
       ? '已收到对局日志。提交换牌或出现可用操作后，记牌器会自动核对己方。'
       : logGuide(discovery, phase)}</p>}
+    {needsConfig && <div className="log-config-guide" role="status">
+      <strong>{logConfig.status === 'missing' ? '未检测到炉石 log.config'
+        : logConfig.status === 'unreadable' ? '无法读取炉石 log.config'
+        : 'log.config 缺少必要日志项'}</strong>
+      <p>记牌器只读本地日志，不会修改游戏文件。请创建或补全 <code>%LOCALAPPDATA%\Blizzard\Hearthstone\log.config</code> 后重启炉石传说。</p>
+      {!!logConfig.missing?.length && <p>缺少：{logConfig.missing.join('、')}</p>}
+      <pre>{LOG_CONFIG_SNIPPET}</pre>
+      <button type="button" onClick={copySnippet}>{copied ? '已复制配置' : '复制 log.config 配置'}</button>
+    </div>}
     <div className="setup-tools">
       <details>
         <summary>日志目录设置</summary>
         <p>本机服务版本 · v{data.version}</p>
         {discovery && <p>当前来源 · {source}</p>}
+        {logConfig && <p>log.config · {logConfig.status === 'ok' ? '已启用 Power 与 Decks' : logConfig.status === 'override' ? '使用自定义日志目录' : logConfig.status}</p>}
         <p>使用游戏安装目录下的 <code>Logs</code>，里面应有以 <code>Hearthstone_</code> 开头的会话目录。不要选单个会话或文件。</p>
         <p>若自动发现失败，在 PowerShell 中运行下方命令，按提示粘贴 Logs 完整路径，再从同一窗口启动记牌器。</p>
         <code>$env:HS_LOGS_DIR = Read-Host 'Logs 目录'</code>

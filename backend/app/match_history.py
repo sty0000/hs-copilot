@@ -10,6 +10,8 @@ from app.game.matchup import PLAYABLE_CLASSES, OpeningMatchup
 
 OUTCOMES = ("win", "loss", "tie", "unknown", "spectator")
 PERIODS = ("night", "morning", "afternoon", "evening")
+FORMATS = frozenset({"standard", "wild", "classic", "twist"})
+GAME_TYPES = frozenset({"ranked", "casual", "arena", "brawl", "vs_ai", "friendly"})
 
 
 def _valid_day(value: str) -> bool:
@@ -63,6 +65,11 @@ class MatchHistory:
                 session_day TEXT NOT NULL, period INTEGER NOT NULL CHECK(period BETWEEN 0 AND 3)
             );
             CREATE INDEX IF NOT EXISTS tracker_by_day ON tracker_times(session_day);
+            CREATE TABLE IF NOT EXISTS tracker_modes(
+                game_key TEXT PRIMARY KEY NOT NULL REFERENCES tracker_results(game_key),
+                format_type TEXT, game_type TEXT
+            );
+            CREATE INDEX IF NOT EXISTS tracker_by_mode ON tracker_modes(format_type, game_type);
         """)
 
     def enabled(self) -> bool:
@@ -104,7 +111,8 @@ class MatchHistory:
                                 "ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled", (times,))
 
     def record(self, key: str, outcome: str, matchup: OpeningMatchup | None = None,
-               version: str | None = None, timing: tuple[str, int] | None = None) -> None:
+               version: str | None = None, timing: tuple[str, int] | None = None,
+               *, format_type: str | None = None, game_type: str | None = None) -> None:
         if type(key) is not str or not re.fullmatch("[0-9a-f]{64}", key) or outcome not in OUTCOMES:
             return
         try:
@@ -115,7 +123,13 @@ class MatchHistory:
                     "INSERT INTO tracker_results VALUES(?, ?) ON CONFLICT(game_key) DO NOTHING", (key, outcome)
                 )
                 # Never backfill details for a result recorded before consent.
-                if (inserted.rowcount != 1 or outcome == "spectator" or not isinstance(matchup, OpeningMatchup)
+                if inserted.rowcount != 1 or outcome == "spectator":
+                    return
+                fmt = format_type if format_type in FORMATS else None
+                gtype = game_type if game_type in GAME_TYPES else None
+                if fmt or gtype:
+                    self.db.execute("INSERT INTO tracker_modes VALUES(?, ?, ?)", (key, fmt, gtype))
+                if (not isinstance(matchup, OpeningMatchup)
                         or not _valid_class(matchup.own) or not _valid_class(matchup.opponent)
                         or (matchup.first is not None and type(matchup.first) is not bool)):
                     return
@@ -132,12 +146,13 @@ class MatchHistory:
 
     def filtered(self, filters: dict) -> dict:
         """Apply all predicates before grouping and limiting the matching recent games."""
-        allowed = {"deckstring", "since", "until", "period", "own", "opponent", "first"}
+        allowed = {"deckstring", "since", "until", "period", "own", "opponent", "first", "format", "game_type"}
         if (not isinstance(filters, dict) or not filters.keys() <= allowed
                 or any(type(v) is not str for v in filters.values())):
             raise ValueError("Invalid history filters")
         source = ("tracker_results LEFT JOIN tracker_matchups USING(game_key) "
-                  "LEFT JOIN tracker_times USING(game_key)")
+                  "LEFT JOIN tracker_times USING(game_key) "
+                  "LEFT JOIN tracker_modes USING(game_key)")
         params = []
         where = ["outcome IN ('win','loss','tie','unknown')"]
         if "deckstring" in filters:
@@ -173,6 +188,17 @@ class MatchHistory:
                     raise ValueError("Invalid class")
                 where.append(f"{column}=?")
                 params.append(value)
+        for key, column, valid in (("format", "format_type", FORMATS), ("game_type", "game_type", GAME_TYPES)):
+            if key not in filters:
+                continue
+            value = filters[key]
+            if value == "unknown":
+                where.append(f"{column} IS NULL")
+            elif value in valid:
+                where.append(f"{column}=?")
+                params.append(value)
+            else:
+                raise ValueError(f"Invalid {key}")
         return self._breakdown(source + " WHERE " + " AND ".join(where), tuple(params), include_time=True)
 
     def breakdown(self, version: str | None = None) -> dict:

@@ -51,7 +51,8 @@ class CardInstances:
         return self._synthetic_id
 
     def move(self, eid: int, card_id: str | None, owner: str, zone: str, turn: int,
-             *, origin: str = "deck", transformed: bool = False) -> CardInstance:
+             *, origin: str = "deck", transformed: bool = False,
+             allow_origin_upgrade: bool = True) -> CardInstance:
         item = self.cards.get(eid)
         visible = owner == "me" or (owner == "opponent" and zone in {"PLAY", "GRAVEYARD"})
         known = card_id if visible and card_id and card_id.upper() not in {"?", "UNKNOWN", "UNKNOWN_CARD"} else None
@@ -63,8 +64,9 @@ class CardInstances:
             item.source = {"PLAY": "returned", "DECK": "deck"}.get(item.zone, item.origin)
             item.entered_turn = turn
             item.zone, item.controller = zone, owner
-        # CREATOR may arrive after ZONE in the same FULL_ENTITY packet.
-        if origin == "generated" and item.origin != "generated":
+        # CREATOR may arrive after ZONE in the same FULL_ENTITY packet or on a hand
+        # entity, but must not reclassify an opening starting-deck card on a later draw.
+        if origin == "generated" and item.origin != "generated" and allow_origin_upgrade:
             item.origin = item.source = "generated"
         if not visible or (transformed and not known):
             item.card_id = None

@@ -31,10 +31,10 @@ function updatePreferences(prefs, patch) {
   return valid(next) ? next : null
 }
 
-function overlayPlacement(area, prefs) {
+function overlayPlacement(area, prefs, baseWidth = 420) {
   // The OS has already applied display scaling. Keep 320 CSS pixels on narrow work areas.
   const zoom = Math.min(prefs.scale / 100, area.width / 320)
-  return { bounds: overlayBounds(area, prefs.position, zoom), zoom }
+  return { bounds: overlayBounds(area, prefs.position, zoom, baseWidth), zoom }
 }
 
 function watchOverlayMoves(window, save) {

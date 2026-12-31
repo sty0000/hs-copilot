@@ -45,6 +45,7 @@ def _hero_class(adapter: StreamingStateAdapter, hero: int, owner: int) -> str | 
 class MatchupEvidence:
     def __init__(self) -> None:
         self._classes: dict[int, str | None] | None = None
+        self._observed_play_classes: dict[int, str] = {}
         self._turn_one = False
         self._closed = False
         self._early_offer = False
@@ -81,6 +82,39 @@ class MatchupEvidence:
     def confirms_opening_starter(self, entity: int) -> bool:
         """Require an explicit first turn and an unrevoked first-player tag."""
         return self.opening_turn and not self._conflict and self._first == {entity}
+
+    def confirmed_first_player(self, entity: int) -> bool:
+        """Unrevoked FIRST_PLAYER evidence for the game (even after turn 1 closes)."""
+        return not self._conflict and self._first == {entity}
+
+    def observe_hero(self, adapter: StreamingStateAdapter, player_id: int) -> str | None:
+        """Record a player's currently public active hero class in Zone.PLAY without mutating opening matchup."""
+        entities = [eid for eid, pid in adapter._player_entities.items() if pid == player_id]
+        if len(entities) != 1:
+            return None
+        peid = entities[0]
+        hero = adapter._entity_tags.get(peid, {}).get(T.HERO_ENTITY)
+        if hero:
+            cls = _hero_class(adapter, hero, player_id)
+            if cls:
+                self._observed_play_classes[peid] = cls
+                return cls
+        return None
+
+    def public_class(self, adapter: StreamingStateAdapter, player_id: int) -> str | None:
+        """Read a player's currently public active hero class in Zone.PLAY without guessing."""
+        cls = self.observe_hero(adapter, player_id)
+        if cls:
+            return cls
+        entities = [eid for eid, pid in adapter._player_entities.items() if pid == player_id]
+        if len(entities) != 1:
+            return None
+        peid = entities[0]
+        if peid in self._observed_play_classes:
+            return self._observed_play_classes[peid]
+        if self._classes:
+            return self._classes.get(peid)
+        return None
 
     def mulligan(self, adapter: StreamingStateAdapter) -> None:
         # Freeze before local perspective is necessarily known. Hero swaps,

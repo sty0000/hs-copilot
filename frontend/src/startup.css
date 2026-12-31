@@ -150,3 +150,31 @@
   main.dashboard { padding: 14px 16px; }
   .tracker-settings > details > summary { padding: 12px 14px; }
 }
+.log-config-guide {
+  margin: 8px 0; padding: 10px 12px; border-radius: 8px;
+  background: var(--alert-bg); border: 1px solid var(--problem); font-size: 12px;
+}
+.log-config-guide strong { display: block; color: var(--problem); margin-bottom: 4px; }
+.log-config-guide pre {
+  margin: 6px 0; padding: 8px; border-radius: 6px; background: var(--canvas);
+  color: var(--ink); font-size: 11px; line-height: 1.45; overflow-x: auto;
+}
+.log-config-guide button {
+  padding: 5px 10px; border: 0; border-radius: 6px; background: var(--selected);
+  color: var(--on-selected); font: inherit; font-weight: 600; cursor: pointer;
+}
+.replace-catalog {
+  display: flex; align-items: center; gap: 6px; margin: 6px 0;
+  font-size: 12px; color: var(--secondary); cursor: pointer;
+}
+.matchup-matrix { margin: 8px 0; }
+.matchup-matrix summary { cursor: pointer; font-size: 13px; color: var(--link); }
+.matchup-matrix table {
+  width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.matchup-matrix th, .matchup-matrix td {
+  padding: 5px 8px; text-align: left; border-bottom: 1px solid var(--line);
+}
+.matchup-matrix th:last-child, .matchup-matrix td:last-child { text-align: right; }
+.matchup-stats .export-csv { margin-left: auto; padding: 3px 9px; font-size: 12px; }

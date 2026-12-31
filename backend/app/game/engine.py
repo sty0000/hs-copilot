@@ -30,6 +30,27 @@ _OTHER_SECRET_ZONE_EFFECTS = (T.SIGIL, T.OBJECTIVE, T.OBJECTIVE_AURA, T.PALADIN_
 _SECRET_ROLES = _QUEST_TAGS + _OTHER_SECRET_ZONE_EFFECTS
 _SECRET_TAGS = _SECRET_ROLES + (T.SECRET_LOCKED,)
 _PROBE_TAGS = frozenset((*_SECRET_TAGS, T.ZONE, T.CONTROLLER, T.CARDTYPE, T.CURRENT_PLAYER, T.TURN, T.COUNTER))
+_COIN_CARD_RE = re.compile(r"^[A-Z0-9]+(?:_[A-Z0-9]+)*_COIN\d*$")
+_GAME_META_RE = re.compile(r"^(BuildNumber|GameType|FormatType)=([A-Za-z0-9_]+)$")
+_FORMAT_NAMES = {"FT_STANDARD": "standard", "FT_WILD": "wild", "FT_CLASSIC": "classic", "FT_TWIST": "twist"}
+_GAME_TYPE_NAMES = {
+    "GT_RANKED": "ranked", "GT_CASUAL": "casual", "GT_ARENA": "arena",
+    "GT_UNDERGROUND_ARENA": "arena",
+    "GT_TAVERNBRAWL": "brawl", "GT_TB_1P_VS_AI": "brawl", "GT_TB_2P_COOP": "brawl",
+    "GT_VS_AI": "vs_ai", "GT_VS_FRIEND": "friendly",
+    "GT_BATTLEGROUNDS": "battlegrounds", "GT_BATTLEGROUNDS_FRIENDLY": "battlegrounds",
+}
+_ACTOR_OWNER_TAGS = frozenset({
+    T.RESOURCES_USED, T.NUM_CARDS_PLAYED_THIS_TURN,
+    T.HEROPOWER_ACTIVATIONS_THIS_TURN, T.NUM_FRIENDLY_MINIONS_THAT_ATTACKED_THIS_TURN,
+})
+
+
+def is_coin_card_id(card_id: str | None) -> bool:
+    if not card_id:
+        return False
+    cid = card_id.strip().upper()
+    return cid == "GAME_005" or bool(_COIN_CARD_RE.fullmatch(cid))
 
 try:
     from app.core.contracts import CandidateLine, CardCoverage
@@ -457,11 +478,24 @@ class _HandPlay:
     confirmed: str | None = None
     # Object identity distinguishes a replacement even if it has the same ID.
     secret: dict[str, int] | None = None
+    stable_secrets: frozenset[int] = frozenset()
     kind: CardType | None = None
     drawn_original: str | None = None
     on_board: bool = False
     local_draw: bool = False
     resolved: bool = False
+
+
+@dataclass(slots=True)
+class _ActionProbe:
+    block: packets.Block
+    action: str
+    turn: int | None
+    stable_secrets: frozenset[int]
+    attacker_is_minion: bool = True
+    opp_board_space: bool = True
+    own_has_minion: bool = False
+    any_minion_on_board: bool = False
 
 
 @dataclass(slots=True)
@@ -555,6 +589,7 @@ class StreamingStateAdapter:
         self._identified_changes: dict[int, int] = {}
         self._opponent_plays: dict[int, str] = {}
         self._hand_play: _HandPlay | None = None
+        self._action_probe: _ActionProbe | None = None
         self._unassigned_plays: list[_BoardEvent] = []
         self._unassigned_departures: list[tuple[_BoardEvent, str | None]] = []
         self._death_waves: list[_DeathWave] = []
@@ -575,6 +610,17 @@ class StreamingStateAdapter:
         # completed opening hand. A reconnect snapshot supplies neither.
         self._hand_times: dict[int, int | str] = {}
         self._opening_deck_owners: set[int] = set()
+        self._opening_deck_entities: set[int] = set()
+        self._opening_direct_hand: set[int] = set()
+        self._opponent_coin_entity: int | None = None
+        self._public_hand_cards: dict[int, str] = {}
+        self._public_creators: dict[int, str] = {}
+        self._public_creator_dbfs: dict[int, int] = {}
+        self._reconnect_hand_turns: dict[int, int] = {}
+        self.build_number: int | None = None
+        self.game_type: str = "unknown"
+        self.format_type: str = "unknown"
+        self.turn_timeout: int | None = None
         self._entity_cards: dict[int, str] = {}
         self._entity_tags: dict[int, dict] = {}
         self._visible_cards: dict[int, Card] = {}
@@ -644,9 +690,28 @@ class StreamingStateAdapter:
             self._compact_snapshot_ready, self.counters.numbered_turn,
             self._zone_snapshot_ready, self._has_starting_size, self.waiting_first_options, self._opening_pass_confirmed,
             self.counters.enemy_fatigue, len(self.counters.plays), len(self.counters.deaths),
-            len(self.counters.returns), len(self.graveyard.rows), self.graveyard.redactions,
+            len(self.counters.returns), len(self.counters.shuffles), len(self.graveyard.rows), self.graveyard.redactions,
             tuple(self.completed_steps[-20:]), self.opponent_evidence(),
             self.counters.secret_revision(),
+            self.format_type, self.game_type, self.build_number, self.turn_timeout,
+            self._opponent_coin_entity, frozenset(self._public_hand_cards.items()),
+            frozenset(self._public_creators.items()), frozenset(self._public_creator_dbfs.items()),
+            tuple(sorted(self.matchup._observed_play_classes.items())),
+            tuple(sorted((eid, tags.get(T.CORPSES, 0), tags.get(T.CORPSES_SPENT_THIS_GAME, 0),
+                          tags.get(T.NUM_CARDS_PLAYED_THIS_TURN, 0), tags.get(T.EXCAVATE_COUNTER, 0),
+                          tags.get(T.CURRENT_EXCAVATE_TIER, 0), tags.get(T.JADE_GOLEM, 0),
+                          tags.get(T.CTHUN_ATTACK_BUFF, 0), tags.get(T.CTHUN_HEALTH_BUFF, 0),
+                          tags.get(T.ELEMENTAL_POWERED_UP, 0),
+                          tags.get(T.NUM_TIMES_HERO_POWER_USED_THIS_GAME, 0))
+                         for eid, tags in self._entity_tags.items() if eid in self._player_entities)),
+            tuple(sorted((eid, tags.get(T.CONTROLLER), tags.get(T.CARDTYPE), tags.get(T.ATK, 0),
+                          tags.get(T.DURABILITY, 0), tags.get(T.HEALTH, 0), tags.get(T.DAMAGE, 0),
+                          tags.get(T.FROZEN, 0), tags.get(T.DORMANT, 0), tags.get(T.CANT_ATTACK, 0),
+                          tags.get(T.WINDFURY, 0), tags.get(T.MEGA_WINDFURY, 0),
+                          tags.get(T.NUM_ATTACKS_THIS_TURN, 0), tags.get(T.EXHAUSTED, 0))
+                         for eid, tags in self._entity_tags.items()
+                         if tags.get(T.ZONE) == Zone.PLAY
+                         and tags.get(T.CARDTYPE) in (CardType.MINION, CardType.HERO, CardType.WEAPON))),
             tuple((c.entity_id, c.zone, c.controller, c.card_id, c.source, c.entered_turn,
                    self.hand_arrival(c.entity_id) if c.zone == "HAND" else None,
                    self._entity_tags.get(c.entity_id, {}).get(T.ZONE_POSITION) if c.zone == "HAND" else None)
@@ -819,6 +884,20 @@ class StreamingStateAdapter:
         if arrival == "opening" and not self._mulligan_bound:
             return None
         return arrival
+
+    def hand_turns(self, card: CardInstance) -> int:
+        base = self._reconnect_hand_turns.get(card.entity_id, 0)
+        return max(0, base + max(0, self.state.turn - card.entered_turn))
+
+    def public_creator(self, eid: int) -> tuple[str | None, int | None]:
+        """Return (card_id, dbf_id) of a strictly public creator frozen at creation, never reading hidden zones."""
+        dbf = self._public_creator_dbfs.get(eid)
+        if dbf is not None:
+            return None, dbf
+        cid = self._public_creators.get(eid)
+        if cid:
+            return cid, None
+        return None, None
 
     def opponent_hand_slots(self) -> tuple[list[CardInstance], bool]:
         cards = [c for c in self.instances.cards.values()
@@ -1028,6 +1107,8 @@ class StreamingStateAdapter:
         # The unknown target could be a player or the slot under test.
         if self._hand_play:
             self._hand_play.secret = None
+            self._hand_play.stable_secrets = frozenset()
+        self._action_probe = None
         self.live_evidence.invalidate()
         return False
 
@@ -1048,8 +1129,17 @@ class StreamingStateAdapter:
             # from a single card, then assumes every later receipt is named.
             self._players.finish_offer(self._entity_tags)
             ps.choice_packet = None
-        if method == "DebugPrintGame" and self._players.metadata(body):
-            return False
+        if method == "DebugPrintGame":
+            if self._players.metadata(body):
+                return False
+            if meta := _GAME_META_RE.fullmatch(body.strip()):
+                key, value = meta[1], meta[2]
+                if key == "BuildNumber" and value.isdecimal():
+                    self.build_number = int(value)
+                elif key == "GameType":
+                    self.game_type = _GAME_TYPE_NAMES.get(value, "unknown")
+                elif key == "FormatType":
+                    self.format_type = _FORMAT_NAMES.get(value, "unknown")
         if method == "DebugPrintPower" and body.startswith("TAG_CHANGE "):
             change = tokens.TAG_CHANGE_RE.match(body)
             if change and change[2] in _STARTER_TAGS and (
@@ -1111,6 +1201,10 @@ class StreamingStateAdapter:
         if isinstance(hidden_ref, int) and destination in (Zone.HAND, Zone.DECK):
             if row := self._board_departure(hidden_ref):
                 self._record_departure(row, Zone(destination).name)
+                if (destination == Zone.HAND and row.name and self._my_player_id is not None
+                        and hidden_ref not in self._concealed_ids
+                        and not isinstance(packet, packets.HideEntity)):
+                    self._public_hand_cards[hidden_ref] = row.name
         explicit_end = (ps.current_block is not previous_block and method == "DebugPrintPower"
                         and body in {"BLOCK_END", "ACTION_END"})
         if ps.current_block is not previous_block:
@@ -1197,6 +1291,11 @@ class StreamingStateAdapter:
                 self._untyped_changes.add(eid)
                 self._pending_draws.discard(eid)
                 self._non_original.add(eid)
+                self._public_hand_cards.pop(eid, None)
+                self._public_creators.pop(eid, None)
+                self._public_creator_dbfs.pop(eid, None)
+                if eid == self._opponent_coin_entity:
+                    self._opponent_coin_entity = None
                 self.live_evidence.stale_instances.add(eid)
             self._entity_tags.setdefault(eid, {}).update(initial_tags(packet))
             if (packet.card_id and self._entity_tags[eid].get(T.ZONE) in (Zone.PLAY, Zone.GRAVEYARD)
@@ -1223,17 +1322,30 @@ class StreamingStateAdapter:
                 # Named player tags carry a lazy reference. Never guess whose
                 # resources or turn an unresolved name represents.
                 if ref.entity_id not in self._player_entities:
-                    if packet.tag == T.MULLIGAN_STATE:
-                        match = tokens.TAG_CHANGE_RE.fullmatch(body)
-                        pair = self._players.input_offers
-                        if (pair is not None and len(pair) < 2 and self.matchup.opening_turn
-                                and packet.value == Mulligan.INPUT
-                                and match and match[1] == ref.name):
-                            self._players.next_input = ref.name
-                        else:
-                            self._players.input_offers = None
-                    return self._unresolved_tag()
-                ref = coerce_to_entity_id(ref)
+                    if (packet.tag in _ACTOR_OWNER_TAGS and ref.name and "#" in ref.name
+                            and isinstance(previous_block, packets.Block)
+                            and isinstance(previous_block.parent, packets.PacketTree)
+                            and previous_block.type in (BlockType.PLAY, BlockType.ATTACK)
+                            and isinstance(previous_block.entity, int)):
+                        actor_ctrl = self._entity_tags.get(previous_block.entity, {}).get(T.CONTROLLER)
+                        if actor_ctrl in self._player_entities.values():
+                            self._players.action_claim(actor_ctrl, ref.name)
+                            resolved = self._players.resolve(ref.name)
+                            if resolved in self._player_entities:
+                                ref = resolved
+                    if isinstance(ref, PlayerReference) and ref.entity_id not in self._player_entities:
+                        if packet.tag == T.MULLIGAN_STATE:
+                            match = tokens.TAG_CHANGE_RE.fullmatch(body)
+                            pair = self._players.input_offers
+                            if (pair is not None and len(pair) < 2 and self.matchup.opening_turn
+                                    and packet.value == Mulligan.INPUT
+                                    and match and match[1] == ref.name):
+                                self._players.next_input = ref.name
+                            else:
+                                self._players.input_offers = None
+                        return self._unresolved_tag()
+                if isinstance(ref, PlayerReference):
+                    ref = coerce_to_entity_id(ref)
             if not isinstance(ref, int):
                 return self._unresolved_tag()
             if packet.tag == T.ZONE and packet.value == Zone.GRAVEYARD:
@@ -1245,6 +1357,7 @@ class StreamingStateAdapter:
         elif isinstance(packet, packets.HideEntity):
             self.live_evidence.stale_instances.add(packet.entity)
             self._entity_cards.pop(packet.entity, None)
+            self._public_hand_cards.pop(packet.entity, None)
             if self._hand_play and self._hand_play.block.entity == packet.entity:
                 self._hand_play.revealed = None
             self._update_tag(packet.entity, T.ZONE, packet.zone)
@@ -1294,17 +1407,21 @@ class StreamingStateAdapter:
         elif explicit_end and isinstance(previous_block, packets.Block):
             self._finish_block(previous_block)
         elif (ps.current_block is not previous_block and isinstance(ps.current_block, packets.Block)
-              and ps.current_block.parent is previous_block and ps.current_block.type == BlockType.PLAY):
+              and ps.current_block.parent is previous_block
+              and ps.current_block.type in (BlockType.PLAY, BlockType.ATTACK)):
             # hslog 1.20.0 updates current_block and returns None for BLOCK_START.
             packet = ps.current_block
             if isinstance(previous_block, packets.PacketTree):
                 tags = self._entity_tags.get(packet.entity, {}) if isinstance(packet.entity, int) else {}
                 self._hand_play = None
-                if (tags.get(T.ZONE) == Zone.HAND and tags.get(T.CONTROLLER) in self._player_entities.values()
+                self._action_probe = None
+                if (packet.type == BlockType.PLAY and tags.get(T.ZONE) == Zone.HAND
+                        and tags.get(T.CONTROLLER) in self._player_entities.values()
                         and not self.state.game_over and tags.get(T.CARDTYPE) != CardType.HERO_POWER):
                     self._hand_play = _HandPlay(packet, tags[T.CONTROLLER], self.counters.numbered_turn)
                     if self._hand_play.controller == self._my_player_id:
                         self._hand_play.secret = self.counters.single_secret()
+                        self._hand_play.stable_secrets = self.counters.active_secret_ids()
                         self._hand_play.kind = tags.get(T.CARDTYPE)
                         self._validate_probe(self._hand_play)
                     slot = self._unbound_slots.get(packet.entity)
@@ -1313,6 +1430,48 @@ class StreamingStateAdapter:
                         # played name alone does not establish a deck copy.
                         self._hand_play.drawn_original = slot.original_id
                         self._hand_play.local_draw = slot.hand_shown
+                elif (packet.type == BlockType.PLAY and self._my_player_id is not None
+                        and tags.get(T.ZONE) == Zone.PLAY and tags.get(T.CARDTYPE) == CardType.HERO_POWER
+                        and tags.get(T.CONTROLLER) == self._my_player_id
+                        and packet.entity not in self._untyped_changes
+                        and not self.state.game_over and self.counters.active_secret_ids()):
+                    self._action_probe = _ActionProbe(
+                        packet, "hero_power", self.counters.numbered_turn,
+                        self.counters.active_secret_ids(),
+                        opp_board_space=not self._secret_interference(True),
+                        own_has_minion=self._has_active_minion(self.state.board),
+                    )
+                    self._validate_action_probe(self._action_probe)
+                elif (packet.type == BlockType.ATTACK and self._my_player_id is not None
+                        and tags.get(T.CONTROLLER) == self._my_player_id
+                        and packet.entity not in self._untyped_changes
+                        and not self.state.game_over and self.counters.active_secret_ids()):
+                    target_id = getattr(packet, "target", None)
+                    ttags = (self._entity_tags.get(target_id, {})
+                             if isinstance(target_id, int)
+                             and target_id not in self._untyped_changes
+                             and target_id not in self._concealed_ids else {})
+                    tkind = ttags.get(T.CARDTYPE)
+                    tctrl = ttags.get(T.CONTROLLER)
+                    akind = tags.get(T.CARDTYPE)
+                    if tctrl in self._player_entities.values() and tctrl != self._my_player_id:
+                        action = None
+                        if tkind == CardType.HERO and akind == CardType.MINION:
+                            action = "attack_hero_minion"
+                        elif tkind == CardType.HERO and akind == CardType.HERO:
+                            action = "attack_hero_hero"
+                        elif tkind == CardType.MINION and akind in (CardType.MINION, CardType.HERO):
+                            action = "attack_minion"
+                        if action:
+                            self._action_probe = _ActionProbe(
+                                packet, action, self.counters.numbered_turn,
+                                self.counters.active_secret_ids(),
+                                attacker_is_minion=akind == CardType.MINION,
+                                opp_board_space=not self._secret_interference(True),
+                                own_has_minion=self._has_active_minion(self.state.board),
+                                any_minion_on_board=self._has_active_minion((*self.state.board, *self.state.opponent_board)),
+                            )
+                            self._validate_action_probe(self._action_probe)
         else:
             return body == "CREATE_GAME"
         return True
@@ -1424,10 +1583,11 @@ class StreamingStateAdapter:
                         continue
                 elif departures[eid] != original or self._entity_cards.get(eid) != original:
                     continue
-            generated = slot.generated or slot.zone == Zone.PLAY or original == "GAME_005"
+            generated = slot.generated or slot.zone == Zone.PLAY or is_coin_card_id(original)
             item = self.instances.move(eid, None, "me" if own else "opponent",
                                        Zone(slot.zone).name, self._entered_turn.get(eid, self.state.turn),
-                                       origin="generated" if generated else "deck")
+                                       origin="generated" if generated else "deck",
+                                       allow_origin_upgrade=eid not in self._opening_deck_entities)
             item.transferred = slot.transferred
             item.original_id = original
             if eid in self._pending_transforms:
@@ -1594,6 +1754,11 @@ class StreamingStateAdapter:
             if previous_zone == Zone.HAND:
                 self._entered_turn[eid] = self.state.turn
             self._non_original.add(eid)
+            self._public_hand_cards.pop(eid, None)
+            self._public_creators.pop(eid, None)
+            self._public_creator_dbfs.pop(eid, None)
+            if eid == self._opponent_coin_entity:
+                self._opponent_coin_entity = None
             self.live_evidence.stale_instances.add(eid)
             if eid in self._concealed_ids or previous_zone in (Zone.HAND, Zone.DECK, Zone.SECRET):
                 # Control alone cannot reveal an identity from a private packet.
@@ -1604,9 +1769,14 @@ class StreamingStateAdapter:
         if value and tag in (T.CREATOR, T.COPIED_FROM_ENTITY_ID, T.TRANSFORMED_FROM_CARD,
                              T.PENDING_TRANSFORM_TO_CARD, T.TRANSFORM, T.TIMES_BEEN_TRANSFORMED,
                              T.REAL_TIME_TRANSFORM):
-            self._non_original.add(eid)
+            if tag == T.CREATOR and inline and isinstance(packet, packets.FullEntity):
+                self._opening_deck_entities.discard(eid)
+                self._opening_direct_hand.discard(eid)
+            if tag != T.CREATOR or eid not in self._opening_deck_entities:
+                self._non_original.add(eid)
             if tag != T.CREATOR:
                 self._pending_draws.discard(eid)
+                self._public_hand_cards.pop(eid, None)
                 self.live_evidence.stale_instances.add(eid)
                 previous = self._before_packet if inline else self._original_identity(eid)
                 if tag == T.TIMES_BEEN_TRANSFORMED:
@@ -1615,7 +1785,11 @@ class StreamingStateAdapter:
                     elif value > self._identified_changes.get(eid, 0):
                         self._entity_cards.pop(eid, None)
                 self._pending_transforms.setdefault(eid, previous)
-            if tag in (T.CREATOR, T.COPIED_FROM_ENTITY_ID):
+            if tag == T.CREATOR and eid not in self._opening_deck_entities:
+                self._opponent_plays.pop(eid, None)
+                if self._hand_times.get(eid) == "opening":
+                    self._hand_times.pop(eid)
+            elif tag == T.COPIED_FROM_ENTITY_ID:
                 self._opponent_plays.pop(eid, None)
                 if self._hand_times.get(eid) == "opening":
                     self._hand_times.pop(eid)
@@ -1637,12 +1811,76 @@ class StreamingStateAdapter:
             self._recent_draws.clear()
             self.draw_epoch += 1
         tags[tag] = value
+        if not disputed:
+            if tag == T.DISPLAYED_CREATOR and isinstance(value, int) and 0 < value < 2**31:
+                self._public_creator_dbfs[eid] = int(value)
+            elif tag == T.CREATOR and isinstance(value, int) and value > 0 and eid not in self._public_creators:
+                if value not in self._concealed_ids:
+                    ctags = self._entity_tags.get(value, {})
+                    czone = ctags.get(T.ZONE)
+                    cctrl = ctags.get(T.CONTROLLER)
+                    if czone in (Zone.PLAY, Zone.GRAVEYARD) or (
+                            self._my_player_id is not None and cctrl == self._my_player_id and czone is not None):
+                        creator_cid = self._entity_cards.get(value)
+                        if creator_cid and creator_cid.strip().upper() not in {"", "?", "UNKNOWN", "UNKNOWN_CARD"}:
+                            self._public_creators[eid] = creator_cid
         if tag in (T.ZONE, T.CONTROLLER):
             self._observe_play(eid, self._hslog_parser._parsing_state.current_block)
         if (not self._zone_snapshot_ready and tags.get(T.ZONE) == Zone.DECK
                 and tags.get(T.CONTROLLER) in self._player_entities.values()):
             self._opening_deck_owners.add(tags[T.CONTROLLER])
+            if (inline and isinstance(packet, packets.FullEntity)
+                    and self.state.turn <= 1 and not self.matchup._closed
+                    and not tags.get(T.CREATOR)):
+                self._opening_deck_entities.add(eid)
+        if (inline and isinstance(packet, packets.FullEntity)
+                and self.state.turn <= 1 and not self.matchup._closed
+                and not self.counters.plays
+                and tags.get(T.ZONE) == Zone.HAND and not tags.get(T.CREATOR)
+                and eid not in self._opening_deck_entities and previous_zone is None):
+            self._opening_direct_hand.add(eid)
+        if (inline and isinstance(packet, packets.FullEntity)
+                and tag == T.NUM_TURNS_IN_HAND and value > 0
+                and tags.get(T.ZONE) == Zone.HAND and self.state.turn > 1
+                and eid not in self._hand_times):
+            self._reconnect_hand_turns[eid] = int(value)
+        if (inline and isinstance(packet, packets.ShowEntity) and not disputed
+                and tags.get(T.ZONE) == Zone.HAND and tag == T.REVEALED and value
+                and self._entity_cards.get(eid)):
+            cid = self._entity_cards[eid]
+            if cid.strip().upper() not in {"", "?", "UNKNOWN", "UNKNOWN_CARD"}:
+                self._public_hand_cards[eid] = cid
         if tag == T.ZONE and previous_zone != value:
+            if (value == Zone.DECK and self._zone_snapshot_ready and not self.state.game_over
+                    and self._my_player_id is not None and not disputed
+                    and tags.get(T.CONTROLLER) in self._player_entities.values()):
+                mulligan_active = any(
+                    self._entity_tags.get(pe, {}).get(T.MULLIGAN_STATE) not in (None, Mulligan.DONE)
+                    for pe in self._player_entities
+                )
+                if not mulligan_active and not tags.get(T.SUPPRESS_MILL_ANIMATION):
+                    own_dest = tags[T.CONTROLLER] == self._my_player_id
+                    side_label = "me" if own_dest else "opponent"
+                    # Only attach a card_id from already-public evidence; never leak private deck IDs.
+                    if previous_zone == Zone.HAND:
+                        pub_cid = self._entity_cards.get(eid) if own_dest else self._public_hand_cards.get(eid)
+                        if pub_cid and pub_cid.strip().upper() in {"", "?", "UNKNOWN", "UNKNOWN_CARD"}:
+                            pub_cid = None
+                        self.counters.shuffles.append((self.counters.numbered_turn, side_label, pub_cid, "HAND"))
+                    elif (previous_zone in (None, Zone.SETASIDE) and tags.get(T.CREATOR)
+                            and eid not in self._opening_deck_entities):
+                        pub_cid = (self._entity_cards.get(eid)
+                                   if (own_dest and isinstance(packet, packets.ShowEntity))
+                                   else None)
+                        if pub_cid and pub_cid.strip().upper() in {"", "?", "UNKNOWN", "UNKNOWN_CARD"}:
+                            pub_cid = None
+                        self.counters.shuffles.append((self.counters.numbered_turn, side_label, pub_cid, "CREATED"))
+            if value != Zone.HAND:
+                self._public_hand_cards.pop(eid, None)
+                self._reconnect_hand_turns.pop(eid, None)
+                if eid == self._opponent_coin_entity:
+                    self._opponent_coin_entity = None
+                self._opening_direct_hand.discard(eid)
             # Only a SHOW associated with this departure may be withdrawn.
             # Earlier turns and other effects provide independent evidence.
             if value == Zone.GRAVEYARD and eid in self._scope_reveals:
@@ -1696,8 +1934,10 @@ class StreamingStateAdapter:
                 and self._entity_cards.get(eid)):
             self.state.own_drawn_cards.append(self._entity_cards[eid])
         self._project_entity(eid)
-        if self._hand_play and self._hand_play.secret is not None and tag in _PROBE_TAGS:
+        if self._hand_play and (self._hand_play.secret is not None or self._hand_play.stable_secrets) and tag in _PROBE_TAGS:
             self._validate_probe(self._hand_play)
+        if self._action_probe and tag in _PROBE_TAGS:
+            self._validate_action_probe(self._action_probe)
 
     def _project_entity(self, eid: int) -> None:
         tags = self._entity_tags.get(eid, {})
@@ -1714,14 +1954,15 @@ class StreamingStateAdapter:
                 self._restore_original(eid, self._before_loss.pop(eid))
         if self._my_player_id is None:
             zone = tags.get(T.ZONE)
-            if (slot := self._unbound_slots.get(eid)) and tags.get(T.CREATOR):
+            if (slot := self._unbound_slots.get(eid)) and tags.get(T.CREATOR) and eid not in self._opening_deck_entities:
                 slot.generated = True
             if (tags.get(T.CONTROLLER) in self._player_entities.values()
                     and (zone in (Zone.HAND, Zone.DECK)
                          or (zone == Zone.PLAY and tags.get(T.CARDTYPE) == CardType.MINION))):
                 slot = self._unbound_slots.get(eid)
                 if slot is None:
-                    slot = self._unbound_slots[eid] = _UnboundSlot(tags[T.CONTROLLER], zone, generated=bool(tags.get(T.CREATOR)))
+                    is_gen = bool(tags.get(T.CREATOR)) and eid not in self._opening_deck_entities
+                    slot = self._unbound_slots[eid] = _UnboundSlot(tags[T.CONTROLLER], zone, generated=is_gen)
                 if not slot.transferred and not slot.original_id and eid not in self._pending_transforms:
                     cid = self._entity_cards.get(eid)
                     if cid and cid.upper() not in {"?", "UNKNOWN", "UNKNOWN_CARD"}:
@@ -1739,6 +1980,15 @@ class StreamingStateAdapter:
             if active == [self._turn_entity]:
                 self._turn_evidence = "me" if self._player_entities[active[0]] == self._my_player_id else "opponent"
             self.state.current_player = self._turn_evidence
+            if T.TIMEOUT in tags:
+                raw_timeout = int(tags[T.TIMEOUT])
+                if 1 <= raw_timeout <= 180:
+                    if not active or eid == active[0] or self.turn_timeout is None:
+                        self.turn_timeout = raw_timeout
+                elif not active or eid == active[0]:
+                    self.turn_timeout = None
+            if T.HERO_ENTITY in tags:
+                self.matchup.observe_hero(self, self._player_entities[eid])
             if T.FATIGUE in tags:
                 if own:
                     self.state.fatigue = max(0, tags[T.FATIGUE])
@@ -1765,7 +2015,8 @@ class StreamingStateAdapter:
         valid_controller = controller in self._player_entities.values()
         if zone is not None and (existing or (valid_controller and (
                 zone in {Zone.HAND, Zone.DECK} or (zone == Zone.PLAY and kind == CardType.MINION)))):
-            origin = "generated" if tags.get(T.CREATOR) or (own and card_id == "GAME_005") else "deck"
+            is_created = (bool(tags.get(T.CREATOR)) and eid not in self._opening_deck_entities) or (own and is_coin_card_id(card_id))
+            origin = "generated" if is_created else "deck"
             early = self._unbound_slots.get(eid)
             if (not existing and zone == Zone.PLAY) or (early and early.generated):
                 origin = "generated"
@@ -1773,7 +2024,8 @@ class StreamingStateAdapter:
             side = ("me" if own else "opponent") if valid_controller else "unknown"
             item = self.instances.move(eid, card_id, side,
                                        Zone(zone).name, self._entered_turn.get(eid, self.state.turn), origin=origin,
-                                       transformed=eid in self._pending_transforms)
+                                       transformed=eid in self._pending_transforms,
+                                       allow_origin_upgrade=eid not in self._opening_deck_entities)
             if eid in self._pending_transforms:
                 prior = self._pending_transforms.pop(eid)
                 item.original_id = (prior[1] if prior and prior[0] == self._my_player_id
@@ -1785,9 +2037,14 @@ class StreamingStateAdapter:
                 # A zone move may precede identification of the local player.
                 # CREATOR describes origin, not necessarily the most recent draw.
                 arrival = self._hand_arrivals.get(eid, "unknown")
-                item.source = "generated" if arrival == "unknown" and origin == "generated" else arrival
+                if self._is_public_opponent_coin(eid):
+                    item.source = "coin"
+                else:
+                    item.source = "generated" if arrival == "unknown" and origin == "generated" else arrival
             if before != (item.zone, item.controller, item.origin):
                 self.sync_deck_size()
+        if zone == Zone.PLAY and kind == CardType.HERO and controller in self._player_entities.values():
+            self.matchup.observe_hero(self, controller)
         destination = None
         if card_id and controller in self._player_entities.values():
             if zone == Zone.HAND and own:
@@ -1815,8 +2072,36 @@ class StreamingStateAdapter:
         card.coverage = (CardCoverage.PARTIAL_PROXY if known_body and (zone == Zone.PLAY or T.COST in tags)
                          else CardCoverage.OPAQUE)
 
+    def _is_public_opponent_coin(self, eid: int) -> bool:
+        """Identify the second player's opening Coin from strictly public zone/turn order."""
+        if eid in self._non_original:
+            return False
+        if eid == self._opponent_coin_entity:
+            return True
+        if (eid not in self._opening_direct_hand or self._my_player_id is None
+                or self._hand_arrivals.get(eid, "unknown") != "unknown"):
+            return False
+        own_entities = [pe for pe, pid in self._player_entities.items() if pid == self._my_player_id]
+        if len(own_entities) != 1 or not self.matchup.confirmed_first_player(own_entities[0]):
+            return False
+        opp_pid = next((pid for pid in self._player_entities.values() if pid != self._my_player_id), None)
+        if opp_pid is None or self._entity_tags.get(eid, {}).get(T.CONTROLLER) != opp_pid:
+            return False
+        direct = [e for e in self._opening_direct_hand
+                  if self._entity_tags.get(e, {}).get(T.CONTROLLER) == opp_pid
+                  and self._entity_tags.get(e, {}).get(T.ZONE) == Zone.HAND
+                  and e not in self._non_original]
+        deck_drawn = [e for e, t in self._entity_tags.items()
+                      if t.get(T.CONTROLLER) == opp_pid and t.get(T.ZONE) == Zone.HAND
+                      and self._hand_arrivals.get(e) == "deck"]
+        if len(direct) == 1 and direct[0] == eid and len(deck_drawn) >= 3:
+            self._opponent_coin_entity = eid
+            return True
+        return False
+
     def _conceal_identity(self, eid: int) -> None:
         self._concealed_ids.add(eid)
+        self._public_hand_cards.pop(eid, None)
         invalid = self._entity_cards.pop(eid, None)
         if item := self.instances.cards.get(eid):
             item.card_id = None
@@ -1951,6 +2236,9 @@ class StreamingStateAdapter:
         if not isinstance(block.entity, int):
             return
         eid = block.entity
+        if self._action_probe and self._action_probe.block is block:
+            probe, self._action_probe = self._action_probe, None
+            self._finish_action_probe(probe)
         if block.type == BlockType.ATTACK and self._my_player_id is not None:
             self.completed_steps.append(f"attack:{eid}")
         elif self._hand_play and self._hand_play.block is block:
@@ -1967,8 +2255,10 @@ class StreamingStateAdapter:
             if (not play.confirmed or tags.get(T.CARDTYPE) == CardType.HERO_POWER
                     or (not own and tags.get(T.ZONE) == Zone.SECRET)):
                 return
-            if own and play.secret is not None:
+            if own and (play.secret is not None or play.stable_secrets):
                 self._check_secret(play, tags)
+            if tags.get(T.CARDTYPE) == CardType.SPELL:
+                self.counters.record_spell("me" if own else "opponent", tags.get(T.SPELL_SCHOOL))
             instance = self.instances.cards.get(eid)
             eligible = not own and instance and instance.original_owner == "opponent" and eid in self._deck_draws
             self._record_play(play.confirmed, own, instance is None or instance.origin == "deck",
@@ -1988,7 +2278,7 @@ class StreamingStateAdapter:
         if minion and play.confirmed and play.confirmed == self._entity_cards.get(eid):
             slot.board_name = play.confirmed
         original = play.drawn_original
-        if (not original or original == "GAME_005" or slot.original_id != original or slot.generated
+        if (not original or is_coin_card_id(original) or slot.original_id != original or slot.generated
                 or tags.get(T.COPIED_FROM_ENTITY_ID)):
             return
         if eid in self._pending_transforms:
@@ -2016,6 +2306,54 @@ class StreamingStateAdapter:
         self._clear_secret_tags(self._entity_tags.get(eid, {}), inline=inline)
         if self._hand_play and self._hand_play.block.entity == eid:
             self._hand_play.secret = None
+            self._hand_play.stable_secrets = frozenset()
+        if self._action_probe and eid in self._action_probe.stable_secrets:
+            self._action_probe = None
+
+    def _action_probe_valid(self, probe: _ActionProbe) -> bool:
+        return not (
+            self.state.game_over or probe.turn is None or probe.turn != self.counters.numbered_turn
+            or self._turn_evidence != "me" or self.state.current_player != "me"
+            or self.counters.active_secret_ids() != probe.stable_secrets
+            or self._secret_interference(False)
+        )
+
+    def _validate_action_probe(self, probe: _ActionProbe) -> None:
+        if not self._action_probe_valid(probe):
+            self._action_probe = None
+
+    def _has_active_minion(self, board: Iterable[Card]) -> bool:
+        return any(
+            not self._entity_tags.get(int(c.instance_id), {}).get(T.DORMANT)
+            for c in board if c.instance_id is not None
+        )
+
+    @staticmethod
+    def _block_has_trigger(block: packets.Block) -> bool:
+        stack = list(block.packets)
+        while stack:
+            item = stack.pop()
+            if isinstance(item, packets.Block):
+                if item.type == BlockType.TRIGGER:
+                    return True
+                stack.extend(item.packets)
+            elif isinstance(item, packets.SubSpell):
+                stack.extend(item.packets)
+        return False
+
+    def _finish_action_probe(self, probe: _ActionProbe) -> None:
+        if (self._action_probe_valid(probe) and probe.turn is not None
+                and not self._block_has_trigger(probe.block)):
+            payload: dict[str, Any] = {
+                "action": probe.action,
+                "turn": probe.turn,
+                "opp_board_space": probe.opp_board_space and not self._secret_interference(True),
+                "own_has_minion": probe.own_has_minion,
+                "attacker_is_minion": probe.attacker_is_minion,
+            }
+            if probe.action == "attack_hero_hero":
+                payload["any_minion_on_board"] = probe.any_minion_on_board
+            self.counters.record_probe(probe.stable_secrets, payload)
 
     def _secret_interference(self, minion: bool) -> bool:
         occupied = 0
@@ -2038,27 +2376,54 @@ class StreamingStateAdapter:
     def _validate_probe(self, play: _HandPlay) -> None:
         # A lock, extra slot, counter or uncertainty at ANY point in the
         # interaction disqualifies it, even when resolved before BLOCK_END.
-        if play.secret is None:
+        if play.secret is None and not play.stable_secrets:
             return
         tags = self._entity_tags[play.block.entity]
-        if (play.secret is not self.counters.single_secret() or self.state.game_over
-                or play.turn is None or play.turn != self.counters.numbered_turn
-                or self._turn_evidence != "me" or self.state.current_player != "me"
-                or play.block.entity in self._untyped_changes
-                or tags.get(T.CONTROLLER) != self._my_player_id or tags.get(T.COUNTER)
-                or play.kind not in (CardType.SPELL, CardType.MINION) or tags.get(T.CARDTYPE) != play.kind
-                or self._secret_interference(play.kind == CardType.MINION)):
+        invalid = (
+            self.state.game_over or play.turn is None or play.turn != self.counters.numbered_turn
+            or self._turn_evidence != "me" or self.state.current_player != "me"
+            or play.block.entity in self._untyped_changes
+            or tags.get(T.CONTROLLER) != self._my_player_id or tags.get(T.COUNTER)
+            or play.kind not in (CardType.SPELL, CardType.MINION) or tags.get(T.CARDTYPE) != play.kind
+            or self._secret_interference(play.kind == CardType.MINION)
+        )
+        if invalid or play.secret is not self.counters.single_secret():
             play.secret = None
+        if invalid or self.counters.active_secret_ids() != play.stable_secrets:
+            play.stable_secrets = frozenset()
 
     def _check_secret(self, play: _HandPlay, tags: dict) -> None:
         self._validate_probe(play)
-        if (play.secret is None or play.turn is None
+        if (play.turn is None
                 or any(isinstance(p, (packets.Block, packets.SubSpell)) for p in play.block.packets)):
             return
-        if play.kind == CardType.SPELL and tags.get(T.ZONE) == Zone.GRAVEYARD:
-            play.secret.setdefault("spell", play.turn)
-        elif play.kind == CardType.MINION and tags.get(T.ZONE) == Zone.PLAY:
-            play.secret.setdefault("minion", play.turn)
+        valid_spell = play.kind == CardType.SPELL and tags.get(T.ZONE) == Zone.GRAVEYARD
+        valid_minion = play.kind == CardType.MINION and tags.get(T.ZONE) == Zone.PLAY
+        if not (valid_spell or valid_minion):
+            return
+        if play.secret is not None:
+            if valid_spell:
+                play.secret.setdefault("spell", play.turn)
+            elif valid_minion:
+                play.secret.setdefault("minion", play.turn)
+        if play.stable_secrets:
+            board_space = not self._secret_interference(True)
+            own_has_minion = self._has_active_minion(self.state.board)
+            self.counters.record_probe(play.stable_secrets, {
+                "action": "spell" if valid_spell else "minion",
+                "turn": play.turn,
+                "opp_board_space": board_space,
+                "own_has_minion": own_has_minion,
+            })
+            # Check if this play completed our exact 3rd card played this turn.
+            own_pe = next((pe for pe, pid in self._player_entities.items() if pid == self._my_player_id), None)
+            if own_pe is not None and int(self._entity_tags.get(own_pe, {}).get(T.NUM_CARDS_PLAYED_THIS_TURN, 0)) == 3:
+                self.counters.record_probe(play.stable_secrets, {
+                    "action": "third_card",
+                    "turn": play.turn,
+                    "opp_board_space": board_space,
+                    "own_has_minion": own_has_minion,
+                })
 
     def opponent_evidence(self) -> tuple[str, ...]:
         """Public original-card plays in first-play order, one observation per instance."""
@@ -2069,7 +2434,7 @@ class StreamingStateAdapter:
         if card_id.strip().upper() in {"", "?", "UNKNOWN", "UNKNOWN_CARD"}:
             return
         if (not own and original and evidence_id is not None and evidence_id not in self._non_original
-                and card_id.strip().upper() != "GAME_005"):
+                and not is_coin_card_id(card_id)):
             self._opponent_plays.setdefault(evidence_id, card_id)
         self.counters.plays.append((turn, "me" if own else "opponent", card_id))
         (self.state.own_played_cards if own else self.state.opponent_played_cards).append(card_id)

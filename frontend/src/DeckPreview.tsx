@@ -91,10 +91,29 @@ function RowList({ rows, owners = [] }: { rows: DeckRow[]; owners?: DeckRow[] })
     </li>)}</ul>
 }
 
+function ManaCurve({ rows }: { rows: DeckRow[] }) {
+  const buckets = Array.from({ length: 8 }, () => 0)
+  for (const row of rows) {
+    if (row.status !== 'mapped' || row.cost == null) continue
+    const idx = Math.max(0, Math.min(7, Math.floor(row.cost)))
+    buckets[idx] += row.count
+  }
+  const peak = Math.max(1, ...buckets)
+  if (buckets.every(n => n === 0)) return null
+  return <div className="mana-curve" aria-label="法力曲线">
+    {buckets.map((count, idx) => <div key={idx} className="curve-col" title={`${idx === 7 ? '7+' : idx} 费：${count} 张`}>
+      <small>{count || ''}</small>
+      <div className="curve-bar"><i style={{ height: `${Math.round((count / peak) * 100)}%` }} /></div>
+      <span>{idx === 7 ? '7+' : idx}</span>
+    </div>)}
+  </div>
+}
+
 export function DeckList({ deck }: { deck: Preview }) {
   return <div className="deck-result">
     <h3>{deck.format === 'standard' ? '标准' : '狂野'} · {deck.size} 张 <small>英雄 #{deck.hero_dbf_id}</small></h3>
     <p>主牌已映射 {deck.mapped} · 缺失 {deck.missing} · 冲突 {deck.ambiguous}</p>
+    <ManaCurve rows={deck.cards} />
     <div className="deck-preview-scroll" tabIndex={0} aria-label="主牌列表">
       <RowList rows={deck.cards} />
     </div>

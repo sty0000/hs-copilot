@@ -14,12 +14,18 @@ const {
 let overlay
 let dashboard
 let backendProcess
+let appQuitting = false
+let backendRestarts = 0
+let backendRestartTimer
+let backendStableTimer
 let preferences
 let preferencesSaved = true
 let preferencesRevision = 0
 let hovering = false
+let wideOverlay = false
 let analysisEnabled = false
 let analysisRegistered = false
+let rivalRegistered = false
 let coachRequest
 
 function resourceRoot() {
@@ -109,17 +115,37 @@ function startBackend(env) {
   } finally {
     fs.closeSync(logFd)
   }
+  if (typeof clearTimeout === 'function' && backendStableTimer) clearTimeout(backendStableTimer)
+  if (typeof setTimeout === 'function') {
+    backendStableTimer = setTimeout(() => { backendRestarts = 0 }, 60_000)
+    backendStableTimer.unref?.()
+  }
   backendProcess.on('error', error => log(`后端启动失败：${error.message}`))
   backendProcess.on('exit', (code, signal) => {
+    if (typeof clearTimeout === 'function' && backendStableTimer) clearTimeout(backendStableTimer)
     log(`后端已退出：code=${code ?? 'null'}, signal=${signal ?? 'null'}`)
     backendProcess = undefined
     // A tracker launch must not reconnect the windows to another service.
-    if (env.HS_COPILOT_TRACKER_SESSION && dashboard && !dashboard.isDestroyed()) app.quit()
+    if (env.HS_COPILOT_TRACKER_SESSION && dashboard && !dashboard.isDestroyed()) {
+      app.quit()
+      return
+    }
+    if (!appQuitting && !env.HS_COPILOT_TRACKER_SESSION && code !== 0 && backendRestarts < 3 && typeof setTimeout === 'function') {
+      backendRestarts++
+      log(`尝试自动重启后端（第 ${backendRestarts}/3 次）`)
+      backendRestartTimer = setTimeout(() => {
+        if (!appQuitting) startBackend(env)
+      }, 2000 * backendRestarts)
+    }
   })
   log(`已启动后端 PID ${backendProcess.pid}`)
 }
 
 function stopBackend() {
+  if (typeof clearTimeout === 'function') {
+    clearTimeout(backendRestartTimer)
+    clearTimeout(backendStableTimer)
+  }
   if (!backendProcess?.pid || backendProcess.exitCode !== null || backendProcess.killed) return
   log(`正在停止后端 PID ${backendProcess.pid}`)
   backendProcess.kill()
@@ -146,16 +172,30 @@ function syncShortcut() {
     globalShortcut.unregister('Alt+A')
     analysisRegistered = false
   }
+  const rivalReady = () => !!overlay && !overlay.isDestroyed() && overlay.isVisible() &&
+    !overlay.isMinimized() && !overlay.webContents.isDestroyed() &&
+    !overlay.webContents.isLoadingMainFrame() && overlay.webContents.getURL() === appUrl('overlay')
+  if (rivalReady()) {
+    if (!rivalRegistered) {
+      rivalRegistered = globalShortcut.register('Alt+O', () => {
+        if (rivalReady()) overlay.webContents.send('toggle-rival')
+      })
+    }
+  } else if (rivalRegistered) {
+    globalShortcut.unregister('Alt+O')
+    rivalRegistered = false
+  }
 }
 
 function placement() {
+  const baseWidth = wideOverlay ? 680 : 420
   const saved = preferences.position
   const display = saved
     ? screen.getDisplayMatching({ ...saved, width: Math.round(420 * preferences.scale / 100),
         height: Math.round(720 * preferences.scale / 100) })
     : dashboard && !dashboard.isDestroyed() && !dashboard.isMinimized()
       ? screen.getDisplayMatching(dashboard.getBounds()) : screen.getPrimaryDisplay()
-  return overlayPlacement(display.workArea, preferences)
+  return overlayPlacement(display.workArea, preferences, baseWidth)
 }
 
 function fitOverlay() {
@@ -212,6 +252,7 @@ function createOverlay() {
   const reset = () => {
     if (overlay !== window) return
     hovering = false
+    wideOverlay = false
     analysisEnabled = false
     applyInteraction()
     syncShortcut()
@@ -235,6 +276,7 @@ function createOverlay() {
   window.on('closed', () => {
     if (overlay !== window) return
     overlay = undefined
+    wideOverlay = false
     analysisEnabled = false
     syncShortcut()
   })
@@ -302,6 +344,7 @@ app.whenReady().then(async () => {
     applyPreferences({ ...preferences, locked: !preferences.locked })
   })
 }).catch(() => {
+  appQuitting = true
   const tracker = process.argv.includes('--tracker-only')
   const message = tracker
     ? '无法确认本次纯记牌服务。请退出其他 HS Copilot 实例，检查本机端口 8765 和启动日志后重试。'
@@ -431,6 +474,8 @@ function validHistoryFilter(key, value) {
       return ['DEATHKNIGHT', 'DEMONHUNTER', 'DRUID', 'HUNTER', 'MAGE', 'PALADIN', 'PRIEST',
         'ROGUE', 'SHAMAN', 'WARLOCK', 'WARRIOR', 'unknown'].includes(value)
     case 'first': return ['first', 'second', 'unknown'].includes(value)
+    case 'format': return ['standard', 'wild', 'classic', 'twist', 'unknown'].includes(value)
+    case 'game_type': return ['ranked', 'casual', 'arena', 'brawl', 'vs_ai', 'friendly', 'unknown'].includes(value)
     default: return false
   }
 }
@@ -468,6 +513,14 @@ ipcMain.on('set-ignore-mouse-events', (event, ignore) => {
   hovering = ignore === false
   applyInteraction()
 })
+ipcMain.on('set-overlay-wide', (event, wide) => {
+  if (!fromOverlay(event)) return
+  const next = wide === true
+  if (wideOverlay !== next) {
+    wideOverlay = next
+    fitOverlay()
+  }
+})
 ipcMain.on('set-analysis-enabled', (event, enabled) => {
   if (!fromOverlay(event)) return
   analysisEnabled = enabled === true
@@ -475,6 +528,11 @@ ipcMain.on('set-analysis-enabled', (event, enabled) => {
 })
 
 app.on('will-quit', () => {
+  appQuitting = true
+  if (typeof clearTimeout === 'function') {
+    clearTimeout(backendRestartTimer)
+    clearTimeout(backendStableTimer)
+  }
   globalShortcut.unregisterAll()
   ipcMain.removeAllListeners()
   stopBackend()
