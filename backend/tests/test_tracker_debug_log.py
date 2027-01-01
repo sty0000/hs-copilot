@@ -157,40 +157,42 @@ def test_manual_mark_sanitizes_all_identifiers_and_filters_noise(monkeypatch, tm
     logs_dir = tmp_path / "hs-logs"
     session = logs_dir / "Hearthstone_2027_01_01_10_00_00"
     session.mkdir(parents=True)
-    (session / "Decks.log").write_text(
-        "\n".join([
-            "D 12:00:00.1000000 Finding Game With Deck:",
-            "D 12:00:00.1000001 Finding Game With Deck:",
-            "D 12:00:00.1000002 My Secret Legend Climber Deck",
-            "D 12:00:00.1000003 Deck ID: 98765",
-            "D 12:00:00.1000004 Editing Deck:",
-            "D 12:00:00.1000005 Another Private Edited Deck",
-            "D 12:00:00.1000006 ### Third Private Title",
-        ]) + "\n",
-        encoding="utf-8",
-    )
-    (session / "Power.log").write_text(
-        "\n".join([
-            "D 12:00:00.9000000 GameState.DebugPrintPower() - CREATE_GAME",
-            "D 12:00:01.0000000 GameState.DebugPrintGame() - PlayerID=1, PlayerName=SecretRealName",
-            "D 12:00:01.0000001 GameState.DebugPrintPower() -     Player EntityID=2 PlayerID=1 GameAccountId=[hi=144115 lo=99999]",
-            "D 12:00:01.0000002 GameState.DebugPrintPower() -     TAG_CHANGE Entity=Alice#1234567890 tag=CURRENT_PLAYER value=1",
-            "D 12:00:01.0000003 GameState.DebugPrintPower() -     TAG_CHANGE Entity=玩家甲#5678 tag=TURN value=2",
-            "D 12:00:01.0000004 GameState.DebugPrintEntityChoices() - id=1 Player=ShortAlpha TaskList=1",
-            "D 12:00:01.0000005 GameState.DebugPrintPower() -     TAG_CHANGE Entity=ShortBravo tag=MULLIGAN_STATE value=INPUT",
-            "D 12:00:01.0000006 GameState.DebugPrintPower() -     TAG_CHANGE Entity=The Innkeeper tag=PLAYSTATE value=WON",
-            r"D 12:00:01.0000007 GameState.DebugPrintPower() -     Error reading C:\Users\alice\AppData\Local\Blizzard",
-            "D 12:00:01.0000008 PowerTaskList.DebugPrintPower() -     NOISY_DUPLICATE_TASKLIST_LINE",
-            "D 12:00:01.0000009 GameState.DebugPrintOptions() -       target 0 entity=10 error=NONE",
-        ]) + "\n",
-        encoding="utf-8",
-    )
     monkeypatch.setenv("HS_COPILOT_DATA_DIR", str(data_dir))
     monkeypatch.setenv("HS_LOGS_DIR", str(logs_dir))
     monkeypatch.delenv("HS_COPILOT_DEBUG_LOG", raising=False)
 
     with TestClient(main.app) as client:
+        # Enable debug BEFORE writing log files so the background consumer never
+        # consumes them while debug is still OFF.
         assert client.post("/api/tracker/debug", json={"enabled": True}, headers=LOCAL_HEADERS).status_code == 200
+        (session / "Decks.log").write_text(
+            "\n".join([
+                "D 12:00:00.1000000 Finding Game With Deck:",
+                "D 12:00:00.1000001 Finding Game With Deck:",
+                "D 12:00:00.1000002 My Secret Legend Climber Deck",
+                "D 12:00:00.1000003 Deck ID: 98765",
+                "D 12:00:00.1000004 Editing Deck:",
+                "D 12:00:00.1000005 Another Private Edited Deck",
+                "D 12:00:00.1000006 ### Third Private Title",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        (session / "Power.log").write_text(
+            "\n".join([
+                "D 12:00:00.9000000 GameState.DebugPrintPower() - CREATE_GAME",
+                "D 12:00:01.0000000 GameState.DebugPrintGame() - PlayerID=1, PlayerName=SecretRealName",
+                "D 12:00:01.0000001 GameState.DebugPrintPower() -     Player EntityID=2 PlayerID=1 GameAccountId=[hi=144115 lo=99999]",
+                "D 12:00:01.0000002 GameState.DebugPrintPower() -     TAG_CHANGE Entity=Alice#1234567890 tag=CURRENT_PLAYER value=1",
+                "D 12:00:01.0000003 GameState.DebugPrintPower() -     TAG_CHANGE Entity=玩家甲#5678 tag=TURN value=2",
+                "D 12:00:01.0000004 GameState.DebugPrintEntityChoices() - id=1 Player=ShortAlpha TaskList=1",
+                "D 12:00:01.0000005 GameState.DebugPrintPower() -     TAG_CHANGE Entity=ShortBravo tag=MULLIGAN_STATE value=INPUT",
+                "D 12:00:01.0000006 GameState.DebugPrintPower() -     TAG_CHANGE Entity=The Innkeeper tag=PLAYSTATE value=WON",
+                r"D 12:00:01.0000007 GameState.DebugPrintPower() -     Error reading C:\Users\alice\AppData\Local\Blizzard",
+                "D 12:00:01.0000008 PowerTaskList.DebugPrintPower() -     NOISY_DUPLICATE_TASKLIST_LINE",
+                "D 12:00:01.0000009 GameState.DebugPrintOptions() -       target 0 entity=10 error=NONE",
+            ]) + "\n",
+            encoding="utf-8",
+        )
         assert client.post("/api/logs/poll").status_code == 200
 
         # Reject invalid category, oversized note, whitespace-padded >400 note, and unknown fields
