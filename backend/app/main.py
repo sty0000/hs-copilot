@@ -23,7 +23,7 @@ from app.knowledge.engine import public_card_label
 from app.knowledge.secrets import SecretEncryptionError
 from app.llm import AsyncDAG, DAGNode, LLMEndpoint, LLMRequest, LLMRouter, schedule_game_over_review
 from app.llm.llama_manager import LlamaServerManager
-from app.logs import HearthstoneLogWatcher, LogModeAdapter
+from app.logs import HearthstoneLogWatcher, LogModeAdapter, TrackerDebugLogger, env_debug_enabled
 from app.logs.live import LiveLogs
 from app.logs.watcher import inspect_log_config
 from app.match_history import MatchHistory
@@ -37,6 +37,7 @@ router = LLMRouter()
 adapter = StreamingStateAdapter()
 mode_adapter = LogModeAdapter()
 llama_manager = LlamaServerManager()
+debug_logger = TrackerDebugLogger(app_version="0.2.0-rc.1", snapshot_builder=state_snapshot)
 
 
 @asynccontextmanager
@@ -62,6 +63,12 @@ async def lifespan(app: FastAPI):
     app.state.service_id = tracker_session or uuid.uuid4().hex
     router.inference_enabled = not adapter.tracker_only
     mode_adapter.reset()
+    debug_logger.configure(
+        log_dir=database_path.parent / "debug_logs",
+        enabled=env_debug_enabled(),
+        snapshot_builder=state_snapshot,
+        reset_history=True,
+    )
     app.state.history = MatchHistory(store.connection)
 
     def record_result(key: str, outcome: str) -> None:
@@ -74,7 +81,7 @@ async def lifespan(app: FastAPI):
         )
 
     app.state.logs = LiveLogs(HearthstoneLogWatcher(), adapter, mode_adapter, store.resolve_deck_ids,
-                              on_finish=record_result)
+                              on_finish=record_result, debug_logger=debug_logger)
     consumer = asyncio.create_task(app.state.logs.run(), name="hearthstone-log-consumer")
     try:
         yield
@@ -82,6 +89,7 @@ async def lifespan(app: FastAPI):
         consumer.cancel()
         with suppress(asyncio.CancelledError):
             await consumer
+        debug_logger.configure(enabled=False, reset_history=True, clear_log_dir=True)
         await llama_manager.stop()
         if store is not None:
             store.connection.close()
@@ -98,7 +106,7 @@ def _require_store() -> KnowledgeStore:
     return store
 
 
-add_phase3a_routes(app, get_store=_require_store, adapter=adapter, mode_adapter=mode_adapter, router=router)
+add_phase3a_routes(app, get_store=_require_store, adapter=adapter, mode_adapter=mode_adapter, router=router, debug_logger=debug_logger)
 
 
 coach = coach_guard(adapter)
@@ -145,6 +153,7 @@ async def diagnostics() -> dict[str, Any]:
         "version": app.version, "logs": app.state.logs.status(),
         "log_discovery": app.state.logs.watcher.discovery,
         "log_config": inspect_log_config(),
+        "debug_logging": debug_logger.enabled,
         "catalog": summary.pop("catalog"),
         "deck": {
             **summary, "received": received, "complete": complete,
@@ -193,7 +202,11 @@ def _cached_card_labels(db: KnowledgeStore, ids: set[str]) -> dict[str, dict[str
 @app.get("/api/state")
 async def current_state() -> dict[str, Any]:
     snapshot = state_snapshot(adapter, mode_adapter)
-    snapshot.update(service_id=app.state.service_id, mode_epoch=adapter.mode_epoch)
+    snapshot.update(
+        service_id=app.state.service_id,
+        mode_epoch=adapter.mode_epoch,
+        debug_logging=debug_logger.enabled,
+    )
     snapshot["log_status"] = app.state.logs.status()
     tracker = snapshot["live_tracker"]
     db = _require_store()

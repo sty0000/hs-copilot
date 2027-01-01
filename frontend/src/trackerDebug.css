@@ -1,0 +1,60 @@
+.tracker-debug { font-size: 13px; border-top: 1px solid var(--line); }
+.tracker-debug summary { padding: 11px 20px; font-size: 14px; font-weight: 600; cursor: pointer; }
+.tracker-debug summary :is(span, strong) { display: inline-block; margin-left: 12px; font-size: 12px; }
+.tracker-debug summary span { color: var(--secondary); font-weight: 400; }
+.tracker-debug summary strong { color: var(--problem); }
+
+.tracker-debug-body { padding: 4px 16px 14px; display: grid; gap: 10px; }
+.tracker-debug-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.tracker-debug-toggle { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; color: var(--ink); }
+.tracker-debug-path { font-size: 12px; color: var(--secondary); }
+.tracker-debug-path code { padding: 2px 6px; border-radius: 4px; background: var(--raised); color: var(--ink); }
+.tracker-debug-hint { margin: 0; font-size: 12px; color: var(--secondary); line-height: 1.5; }
+
+.tracker-debug-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.tracker-debug-form :is(select, input, button) {
+  padding: 6px 10px; color: var(--ink); background: var(--raised); border: 1px solid var(--line);
+  border-radius: 6px; font: inherit; font-size: 12px;
+}
+.tracker-debug-form input { flex: 1 1 240px; min-width: 180px; }
+.tracker-debug-form button { cursor: pointer; color: var(--draw); background: var(--draw-bg); border-color: var(--line); font-weight: 600; }
+.tracker-debug-form button:not(:disabled):hover { background: var(--hover); }
+.tracker-debug-form :disabled { opacity: .55; cursor: default; }
+
+.tracker-debug-feedback { font-size: 12px; color: var(--positive); }
+.tracker-debug-error { font-size: 12px; color: var(--problem); background: var(--alert-bg); padding: 6px 10px; border-radius: 6px; }
+
+.tracker-debug-events { display: grid; gap: 5px; max-height: 180px; overflow: auto; padding-top: 4px; border-top: 1px solid var(--line); }
+.tracker-debug-event { display: flex; align-items: center; gap: 8px; font-size: 12px; min-width: 0; }
+.tracker-debug-event strong { font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.tracker-debug-event small { color: var(--subtle); font-variant-numeric: tabular-nums; flex: none; }
+.debug-tag { padding: 1px 6px; border-radius: 4px; font-size: 11px; flex: none; }
+.debug-tag.auto { background: var(--alert-bg); color: var(--problem); }
+.debug-tag.manual { background: var(--draw-bg); color: var(--draw); }
+.debug-turn { font-size: 11px; color: var(--secondary); font-variant-numeric: tabular-nums; flex: none; }
+
+/* Overlay debug toggle & dedicated overflow-safe debug strip */
+.overlay .header-icons button.debug-active { color: var(--draw); background: var(--draw-bg); }
+.overlay[data-glance] .header-icons { flex: none; }
+.overlay[data-glance] .header-icons button { width: 22px; height: 22px; }
+.overlay[data-glance] .session-strip { flex: 1 1 0; min-width: 0; overflow: hidden; }
+.overlay[data-glance] .session-strip .notice { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.overlay[data-glance][data-debug] .overlay-titlebar { flex-wrap: wrap; row-gap: 5px; }
+
+.overlay .debug-strip {
+  flex: 1 0 100%; order: 2;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 3px 8px; border-radius: 6px;
+  background: var(--draw-bg); border: 1px solid var(--line);
+  font-size: 11px; color: var(--draw);
+  -webkit-app-region: no-drag;
+}
+.overlay .debug-strip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.overlay .debug-mark-btn {
+  -webkit-app-region: no-drag;
+  padding: 2px 8px; font-size: 11px; line-height: 1.4; font-weight: 600;
+  color: var(--ink); background: var(--raised); border: 1px solid var(--line);
+  border-radius: 5px; cursor: pointer; flex: none;
+}
+.overlay .debug-mark-btn:not(:disabled):hover { background: var(--hover); }
+.overlay .debug-mark-btn:disabled { opacity: .55; cursor: default; }

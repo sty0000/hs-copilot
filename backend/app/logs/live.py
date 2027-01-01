@@ -13,6 +13,7 @@ from pathlib import Path
 from app.game import StreamingStateAdapter
 from app.game.mechanics import expand_effective_deck
 from app.game.powerlog import LOG_RECORD, SPECTATOR_EXITS, spectator_marker
+from .debug_log import TrackerDebugLogger
 from .outcomes import OutcomeCursor
 from .parsers import DecksLogParser, LogModeAdapter, log_clock
 from .watcher import SESSION_PATTERN, HearthstoneLogWatcher
@@ -58,9 +59,11 @@ class _SpectatorWindow:
 class LiveLogs:
     def __init__(self, watcher: HearthstoneLogWatcher, adapter: StreamingStateAdapter, modes: LogModeAdapter,
                  resolve_deck: Callable[[list[int]], list[str]] | None = None,
-                 on_finish: Callable[[str, str], None] | None = None):
+                 on_finish: Callable[[str, str], None] | None = None,
+                 debug_logger: TrackerDebugLogger | None = None):
         self._resolve_deck = resolve_deck
         self._on_finish = on_finish
+        self.debug_logger = debug_logger
         self._outcomes = OutcomeCursor()
         self.watcher, self.adapter, self.modes = watcher, adapter, modes
         self._lock = asyncio.Lock()
@@ -281,6 +284,51 @@ class LiveLogs:
         self._ended_at = None
         self._deck_in_play = self.modes.state.decks
 
+    def _debug_observe(self, source: str, line: str, *, spectating: bool = False) -> None:
+        if self.debug_logger is None or not self.debug_logger.enabled:
+            return
+        try:
+            self.debug_logger.observe_line(source, line, spectating=spectating)
+        except Exception as exc:
+            logging.warning("Tracker debug observe failed (%s)", type(exc).__name__)
+
+    def _debug_inspect(self) -> None:
+        if self.debug_logger is None or not self.debug_logger.enabled:
+            return
+        try:
+            self.debug_logger.inspect_poll(
+                self.adapter,
+                self.modes,
+                log_status=self.status(),
+                poll_error=self._error,
+            )
+        except Exception as exc:
+            logging.warning("Tracker debug inspect failed (%s)", type(exc).__name__)
+
+    def _debug_poll_exception(self, exc_type: str) -> None:
+        if self.debug_logger is None or not self.debug_logger.enabled:
+            return
+        try:
+            self.debug_logger.record_poll_exception(
+                exc_type,
+                self.adapter,
+                self.modes,
+                log_status=self.status(),
+            )
+        except Exception as exc:
+            logging.warning("Tracker debug exception log failed (%s)", type(exc).__name__)
+
+    def _power_line_spectated(self, line: str, watching_before: bool) -> bool:
+        watching_after = bool(self.adapter._spectating or (self._spectator and self._spectator.watching))
+        resumed_unstarted = bool(self._spectator is not None and self._spectator.resumed and self._started_at is None)
+        return (
+            watching_before
+            or watching_after
+            or spectator_marker(line) is not None
+            or bool(getattr(self.adapter, "_awaiting_create", False))
+            or resumed_unstarted
+        )
+
     async def poll(self) -> int:
         async with self._lock:
             events = await self.watcher.poll_once()
@@ -354,6 +402,7 @@ class LiveLogs:
                 try:
                     if name == "Power.log":
                         line = line.lstrip("\ufeff")
+                        watching_before = bool(self.adapter._spectating or (self._spectator and self._spectator.watching))
                         if self._spectator and self._started_at is None and self._spectator.skip_replayed_start(line):
                             continue
                         previous = self.adapter.state
@@ -373,6 +422,8 @@ class LiveLogs:
                             if self._session and self._spectator:
                                 self._spectators.pop(self._session, None)
                                 self._spectator = None
+                        if not self._power_line_spectated(line, watching_before):
+                            self._debug_observe(name, line, spectating=False)
                         if self._on_finish and self._session and (
                                 previous is not self.adapter.state or (not was_over and self.adapter.state.game_over)):
                             finished = self._outcomes.boundary(self.adapter, self._session, line)
@@ -383,6 +434,8 @@ class LiveLogs:
                                     # A storage failure must not drop the remainder of this poll.
                                     logging.warning("Match recording failed (%s)", type(exc).__name__)
                     else:
+                        watching = bool(self.adapter._spectating or (self._spectator and self._spectator.watching))
+                        self._debug_observe(name, line, spectating=watching)
                         if name == "Decks.log":
                             # Never feed older editor/replay lines into a newer
                             # (possibly partial) native selection. Apply its mode
@@ -409,6 +462,8 @@ class LiveLogs:
                 except (ValueError, TypeError, LookupError, AttributeError):
                     if name == "Power.log":
                         self.adapter.parse_error = True
+                        if not self._power_line_spectated(line, bool(self.adapter._spectating or (self._spectator and self._spectator.watching))):
+                            self._debug_observe(name, line, spectating=False)
                     self._error = True
             # Limit cross-poll retention only after matching this batch.
             while len(self._early) > 16:
@@ -430,9 +485,15 @@ class LiveLogs:
                 self.last_event_at + self._stale_threshold() if self.last_event_at is not None else None
             )
             self.adapter.sync_revision()
+            self._debug_inspect()
             if self.adapter.log_health != "live" or self.adapter.state.game_over:
                 self.adapter.last_gated_summary = None
             return len(events)
+
+    def notify_clients(self) -> None:
+        """Wake waiting WebSocket listeners immediately after a control toggle."""
+        self.next_poll.set()
+        self.next_poll = asyncio.Event()
 
     async def run(self) -> None:
         while True:
@@ -446,6 +507,7 @@ class LiveLogs:
                 self.adapter.sync_revision()
                 self.adapter.last_gated_summary = None
                 logging.warning("Log poll failed (%s)", type(exc).__name__)
+                self._debug_poll_exception(type(exc).__name__)
             # One shared tick per consumer cycle, including idle and failed reads.
             # Slow clients catch up to the latest state without queuing log data.
             self.next_poll.set()
