@@ -5,6 +5,7 @@ let nextListenerId = 0
 contextBridge.exposeInMainWorld('hsCopilot', {
   importCards: (body) => ipcRenderer.invoke('import-cards', body),
   deckReference: (change) => ipcRenderer.invoke('deck-reference', change),
+  trackerDebug: (request) => ipcRenderer.invoke('tracker-debug', request),
   localHistory: (enabled, matchups, versions, times) => ipcRenderer.invoke('local-history', enabled, matchups, versions, times),
   filteredHistory: filters => ipcRenderer.invoke('filtered-history', filters),
   versionHistory: code => ipcRenderer.invoke('version-history', code),

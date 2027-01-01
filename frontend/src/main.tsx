@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Activity, AlertTriangle, BookOpen, BrainCircuit, Check, Copy, EyeOff, Gauge, Layers, Library, Minus, PackageOpen, PanelsTopLeft, Plus, Radio, RefreshCw, Settings2, ShieldCheck, SquareArrowUp, Trash2, Upload, X } from 'lucide-react'
+import { Activity, AlertTriangle, BookOpen, BrainCircuit, Bug, Check, Copy, EyeOff, Gauge, Layers, Library, Minus, PackageOpen, PanelsTopLeft, Plus, Radio, RefreshCw, Settings2, ShieldCheck, SquareArrowUp, Trash2, Upload, X } from 'lucide-react'
 import { motion } from 'framer-motion'
 import { hasReferenceList, TrackerPanel, TurnStrip, type PublicTracker } from './TrackerPanel'
 import { drawScope, useRecentDraws } from './recentDraws'
@@ -12,6 +12,7 @@ import { CardSearch } from './CardSearch'
 import { useDashboardRead } from './dashboardRead'
 import { OverlaySettings, useOverlayPreferences, type PreferenceState, type PreferenceChange } from './OverlaySettings'
 import { DeckPreview } from './DeckPreview'
+import { callTrackerDebug, notifyTrackerDebug, TrackerDebugPanel, type DebugTransportReply, type DebugTransportRequest } from './TrackerDebug'
 import { useReference } from './MatchReference'
 import type { ReferenceChange } from './deckReference'
 import { canAnalyze, LogHealth, logState, turnPause, type LiveState } from './logHealth'
@@ -26,6 +27,7 @@ declare global { interface Window { hsCopilot?: {
   filteredHistory: (filters: Record<string, string>) => Promise<unknown>
   versionHistory: (code: string) => Promise<unknown>
   deckReference: (change?: ReferenceChange) => Promise<unknown>
+  trackerDebug?: (request?: DebugTransportRequest) => Promise<DebugTransportReply>
   coachLog: (id: number, data: ArrayBuffer, game: number, serviceId: string, modeEpoch: number) => Promise<unknown>
   cancelCoach: (id: number) => void
   importCards: (body: string) => Promise<{ ok: boolean; result: { imported?: number; detail?: string } }>
@@ -345,6 +347,15 @@ export function TrackerRow({ tracker, live, ready, rival, selectRival, locked }:
 
 export function Overlay() {
   const preferences = useOverlayPreferences()
+  const [debugBusy, setDebugBusy] = useState(false)
+  const [debugMarking, setDebugMarking] = useState(false)
+  const [debugJustMarked, setDebugJustMarked] = useState(false)
+  const [debugError, setDebugError] = useState<string | null>(null)
+  const debugBusyRef = useRef(false)
+  const debugMarkingRef = useRef(false)
+  const mountedRef = useRef(true)
+  const resetLastRaw = useRef<() => void>(() => {})
+  const debugTimers = useRef<{ toast?: number; err?: number }>({})
   const [analysis, setAnalysis] = useState(fallback), [state, setState] = useState<any>({ turn: 1, mana: 1, completed_steps: [] }), [mode, setMode] = useState(0), [online, setOnline] = useState(false), [arenaText, setArenaText] = useState(''), [arenaPicks, setArenaPicks] = useState<any[]>([]), [packOpen, setPackOpen] = useState(false), [packType, setPackType] = useState('standard'), [pack, setPack] = useState<Pack | null>(null), [scanCandidates, setScanCandidates] = useState<any[]>([]), [message, setMessage] = useState('离线默认值；连接本机服务后显示实时数据')
   const fileInput = useRef<HTMLInputElement>(null)
   const stateRef = useRef(state)
@@ -379,6 +390,81 @@ export function Overlay() {
       setSwitching(false)
     }
   }
+  const showDebugError = (msg: string) => {
+    if (!mountedRef.current) return
+    setDebugError(msg)
+    if (typeof window !== 'undefined') {
+      window.clearTimeout(debugTimers.current.err)
+      debugTimers.current.err = window.setTimeout(() => {
+        if (mountedRef.current) setDebugError(null)
+      }, 4000)
+    }
+  }
+  const toggleDebug = async () => {
+    if (!onlineRef.current || debugBusyRef.current || debugMarkingRef.current) return
+    debugBusyRef.current = true
+    setDebugBusy(true)
+    setDebugError(null)
+    try {
+      const reply = await callTrackerDebug(API, { action: 'toggle', enabled: !stateRef.current.debug_logging })
+      if (!mountedRef.current) return
+      if (!reply.ok || typeof reply.result?.enabled !== 'boolean') {
+        const detail = typeof reply.result?.detail === 'string' && reply.result.detail.trim()
+          ? reply.result.detail : '切换 Debug 开关失败，请确认本机服务在线'
+        showDebugError(detail)
+        return
+      }
+      const enabled = reply.result.enabled
+      resetLastRaw.current()
+      stateRef.current = { ...stateRef.current, debug_logging: enabled }
+      setState((current: any) => ({ ...current, debug_logging: enabled }))
+      notifyTrackerDebug()
+    } catch {
+      showDebugError('切换 Debug 开关失败，请确认本机服务在线')
+    } finally {
+      debugBusyRef.current = false
+      if (mountedRef.current) setDebugBusy(false)
+    }
+  }
+  const markDebugMismatch = async () => {
+    if (!onlineRef.current || debugMarkingRef.current || debugBusyRef.current || !stateRef.current.debug_logging) return
+    debugMarkingRef.current = true
+    setDebugMarking(true)
+    setDebugError(null)
+    try {
+      const reply = await callTrackerDebug(API, { action: 'mark', category: 'other', note: '' })
+      if (!mountedRef.current) return
+      if (!reply.ok) {
+        const detail = typeof reply.result?.detail === 'string' && reply.result.detail.trim()
+          ? reply.result.detail : '记录异常失败，请确认 Debug 开关已开启'
+        showDebugError(detail)
+        return
+      }
+      setDebugJustMarked(true)
+      notifyTrackerDebug()
+      if (typeof window !== 'undefined') {
+        window.clearTimeout(debugTimers.current.toast)
+        debugTimers.current.toast = window.setTimeout(() => {
+          if (mountedRef.current) setDebugJustMarked(false)
+        }, 2000)
+      }
+    } catch {
+      showDebugError('记录异常失败，请确认本机服务在线')
+    } finally {
+      debugMarkingRef.current = false
+      if (mountedRef.current) setDebugMarking(false)
+    }
+  }
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (typeof window !== 'undefined') {
+        window.clearTimeout(debugTimers.current.toast)
+        window.clearTimeout(debugTimers.current.err)
+      }
+    }
+  }, [])
   const [kbContext, setKbContext] = useState(false)
   const kbRef = useRef(false)
   const loadPack = useCallback(async () => { try { const response = await safeFetch(`/api/packs/stats?pack_type_id=${encodeURIComponent(packType)}`); setPack(response.packs?.[0] || null) } catch { setPack(null) } }, [packType])
@@ -463,6 +549,7 @@ export function Overlay() {
         }
         armWatchdog()
         let lastRaw = ''
+        resetLastRaw.current = () => { lastRaw = '' }
         ws.onmessage = event => {
           if (disposed || socket !== ws || reconnectTimer !== undefined) return
           try {
@@ -582,8 +669,10 @@ export function Overlay() {
     <button className="refresh" disabled={!ready} onClick={() => void runAnalysis()}>重新分析</button>
   </div>
   const overlayAnalysis = <>{state.completed_steps?.length > 0 && <section className="completed-steps"><span className="eyebrow">真机步序进度</span>{state.completed_steps.map((step: string, index: number) => <div key={`${step}-${index}`}><Check size={12} /> {step}</div>)}</section>}{mode === GATED_MODE && analysis.decision && <GateSummary decision={analysis.decision} />}{mode > 0 && analysis.analysis && <section className="llm-analysis"><ModelAdvice text={analysis.analysis} />{analysis.degraded && <Badge tone="gold">已降级为本地/纯算法</Badge>}</section>}</>
+  const showDebugStrip = online && !!state.debug_logging && !preferences?.locked
   return <main className="overlay" data-locked={preferences?.locked || undefined} data-glance={glance || undefined}
     data-dual={Boolean(dualRail && glance) || undefined}
+    data-debug={showDebugStrip || undefined}
     style={{ '--tracker-size': (preferences?.font ?? 12) + 'px' } as React.CSSProperties}
     onMouseEnter={() => window.hsCopilot?.setIgnoreMouseEvents(false)}
     onMouseLeave={() => window.hsCopilot?.setIgnoreMouseEvents(true)}>
@@ -593,6 +682,13 @@ export function Overlay() {
         {glance && <button onClick={toggleDualRail} title={dualRail ? '切换单栏悬浮窗' : '切换双侧并排悬浮窗'}
           aria-label={dualRail ? '切换单栏悬浮窗' : '切换双侧并排悬浮窗'} aria-pressed={dualRail}>
           <PanelsTopLeft size={15} />
+        </button>}
+        {online && <button className={state.debug_logging ? 'debug-active' : undefined} disabled={debugBusy || debugMarking}
+          onClick={() => void toggleDebug()}
+          title={state.debug_logging ? '关闭记牌 Debug 日志' : '开启记牌 Debug 日志（对不上时自动/手动记录）'}
+          aria-label={state.debug_logging ? '关闭记牌 Debug 日志' : '开启记牌 Debug 日志'}
+          aria-pressed={!!state.debug_logging}>
+          <Bug size={15} />
         </button>}
         <button onClick={() => setPackOpen(value => !value)} title="开包保底" aria-label="开包保底"
           aria-expanded={packVisible}><PackageOpen size={15} /></button>
@@ -619,8 +715,18 @@ export function Overlay() {
           {switching ? '切换中…' : glance ? '纯记牌' : '纯记牌模式'}
         </label>
       </div>
+      {showDebugStrip && <div className="debug-strip" aria-label="Debug 异常抓拍栏">
+        <span>Debug 已开启 · 对不上可点右侧抓拍</span>
+        <button type="button" className="debug-mark-btn" disabled={debugMarking || debugBusy}
+          title="立刻抓拍当前局面、牌库诊断与最近日志到 debug_logs/"
+          aria-label="记录当前对不上"
+          onClick={() => void markDebugMismatch()}>
+          {debugMarking ? '记录中…' : debugJustMarked ? '已记录' : '记异常'}
+        </button>
+      </div>}
     </header>
     {switchError && <div role="alert" className="notice">切换失败，请确认服务状态</div>}
+    {debugError && <div role="alert" className="notice">{debugError}</div>}
     {showTracker && <div className="tracker-pinned">
       <TrackerRow tracker={tracker} live={live} ready={ready} rival={rival} locked={preferences?.locked}
         selectRival={railScope ? show => setRivalScope(show ? railScope : undefined) : undefined} />
@@ -726,6 +832,7 @@ export function Dashboard() {
     <div className="tracker-settings">
       <OverlaySettings />
       <DeckPreview api={API} />
+      <TrackerDebugPanel api={API} />
     </div>
     {status && <div className="statusline">{status}</div>}
     <div className="dashboard-grid tracker-tools">

@@ -491,6 +491,44 @@ ipcMain.handle('filtered-history', (event, filters) => {
   return dashboardHistory(event, '/filter', filters)
 })
 
+const DEBUG_CATEGORIES = new Set(['deck', 'hand', 'counter', 'secret', 'board', 'other'])
+
+ipcMain.handle('tracker-debug', async (event, req) => {
+  const allowed = () => fromDashboard(event) || fromOverlay(event)
+  if (!allowed()) throw new Error('Invalid debug request')
+  let pathSuffix = ''
+  let body
+  if (req === undefined) {
+    pathSuffix = ''
+  } else if (req && typeof req === 'object' && !Array.isArray(req) &&
+      Object.prototype.toString.call(req) === '[object Object]') {
+    const keys = Object.keys(req)
+    if (req.action === 'status' && keys.length === 1) {
+      pathSuffix = ''
+    } else if (req.action === 'toggle' && keys.length === 2 && typeof req.enabled === 'boolean') {
+      pathSuffix = ''
+      body = { enabled: req.enabled }
+    } else if (req.action === 'mark' && keys.length === 3 &&
+        typeof req.category === 'string' && DEBUG_CATEGORIES.has(req.category) &&
+        typeof req.note === 'string' && req.note.length <= 400) {
+      pathSuffix = '/mark'
+      body = { category: req.category, note: req.note }
+    } else {
+      throw new Error('Invalid debug request')
+    }
+  } else {
+    throw new Error('Invalid debug request')
+  }
+  const response = await fetch('http://127.0.0.1:8765/api/tracker/debug' + pathSuffix, {
+    redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(4500),
+    headers: { 'Content-Type': 'application/json', 'X-Local-Debug': 'local' },
+    ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }),
+  })
+  const result = await response.json().catch(() => null)
+  if (!allowed()) throw new Error('Invalid debug request')
+  return { ok: response.ok, status: response.status, result }
+})
+
 ipcMain.handle('import-cards', async (event, body) => {
   if (!fromDashboard(event) || typeof body !== 'string') throw new Error('Invalid import request')
   const response = await fetch('http://127.0.0.1:8765/api/knowledge/cards/import', {

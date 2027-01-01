@@ -39,7 +39,8 @@ from app.llm import (
 from app.llm.gating import candidate_coverage as _candidate_coverage
 from app.llm.prompt import public_scene
 from app.llm.router import _is_loopback_url
-from app.logs import LogModeAdapter
+from app.logs import LogModeAdapter, TrackerDebugLogger
+from app.logs.debug_log import MAX_NOTE_LENGTH, VALID_CATEGORIES
 
 
 def remaining_deck(adapter: StreamingStateAdapter, mode_adapter: LogModeAdapter, draws: int = 3) -> dict[str, Any]:
@@ -238,8 +239,10 @@ def add_phase3a_routes(
     mode_adapter: LogModeAdapter,
     router: LLMRouter,
     summary_queue: AsyncSummaryQueue | None = None,
+    debug_logger: TrackerDebugLogger | None = None,
 ) -> None:
     coach = coach_guard(adapter)
+    debug = debug_logger or TrackerDebugLogger(snapshot_builder=state_snapshot)
 
     @app.get("/api/tracker/mode")
     async def current_tracker_mode() -> dict[str, Any]:
@@ -254,6 +257,70 @@ def add_phase3a_routes(
         adapter.tracker_only = enabled
         router.inference_enabled = not enabled
         return await current_tracker_mode()
+
+    def _require_local_debug(request: Request, response: Response) -> None:
+        # Null origins include sandboxed web pages. Packaged Electron windows use IPC.
+        response.headers["Cache-Control"] = "no-store"
+        if (request.headers.get("x-local-debug") != "local" or
+                request.headers.get("origin") not in (None, "http://127.0.0.1:5173", "http://localhost:5173")):
+            raise HTTPException(status_code=403, detail="请从本机界面操作记牌 Debug 日志")
+
+    @app.get("/api/tracker/debug")
+    async def current_tracker_debug(request: Request, response: Response) -> dict[str, Any]:
+        _require_local_debug(request, response)
+        return debug.status(service_id=getattr(app.state, "service_id", None))
+
+    @app.post("/api/tracker/debug")
+    async def set_tracker_debug(
+        request: Request,
+        response: Response,
+        enabled: bool = Body(embed=True, strict=True),
+    ) -> dict[str, Any]:
+        _require_local_debug(request, response)
+        debug.set_enabled(enabled)
+        logs = getattr(app.state, "logs", None)
+        if logs is not None and hasattr(logs, "notify_clients"):
+            logs.notify_clients()
+        return debug.status(service_id=getattr(app.state, "service_id", None))
+
+    @app.post("/api/tracker/debug/mark")
+    async def mark_tracker_debug(
+        request: Request,
+        response: Response,
+        payload: dict[str, Any] = Body(default_factory=dict),
+    ) -> dict[str, Any]:
+        _require_local_debug(request, response)
+        if not isinstance(payload, dict) or not set(payload) <= {"category", "note"}:
+            raise HTTPException(status_code=422, detail="仅支持 category 和 note 字段")
+        category = payload.get("category", "other")
+        note = payload.get("note", "")
+        if not isinstance(category, str) or category not in VALID_CATEGORIES:
+            raise HTTPException(status_code=422, detail="无效的异常分类")
+        if not isinstance(note, str) or len(note) > MAX_NOTE_LENGTH:
+            raise HTTPException(status_code=422, detail=f"备注必须为不超过 {MAX_NOTE_LENGTH} 字的文本")
+        logs = getattr(request.app.state, "logs", None)
+        log_status = logs.status() if logs is not None else {}
+        try:
+            event = debug.record_manual(
+                adapter,
+                mode_adapter,
+                category=category,
+                note=note,
+                log_status=log_status,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except OverflowError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="无法写入本地 Debug 日志") from exc
+        return {
+            "recorded": True,
+            "event": event,
+            "status": debug.status(service_id=getattr(app.state, "service_id", None)),
+        }
 
     async def summary_worker(prompt: str) -> str:
         if adapter.tracker_only:
