@@ -288,7 +288,7 @@ class LiveLogs:
         if self.debug_logger is None or not self.debug_logger.enabled:
             return
         try:
-            self.debug_logger.observe_line(source, line, spectating=spectating)
+            self.debug_logger.observe_line(source, line, spectating=spectating, adapter=self.adapter)
         except Exception as exc:
             logging.warning("Tracker debug observe failed (%s)", type(exc).__name__)
 

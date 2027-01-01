@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from hearthstone.enums import GameTag as T, Zone
 from hslog import packets
 
 from app.game.mechanics import expand_effective_deck
@@ -62,6 +63,18 @@ _DECK_STRUCTURED_RE = re.compile(r"(?:selected|active|current)[_ ]?deck(?:id)?\s
 _DECK_NAME_KV_RE = re.compile(r"(\b(?:deck_?name|name)\s*[=:]\s*)[^,\r\n]+", re.IGNORECASE)
 _SHARD_RE = re.compile(r"^tracker_debug_(\d{8})(?:_(\d{3}))?\.jsonl$")
 
+# Entity & card identity patterns for enforcing public-information-only visibility on buffered Power.log lines.
+_PACKET_HEADER_RE = re.compile(r"\b(?:FULL_ENTITY|SHOW_ENTITY|CHANGE_ENTITY)\b")
+_ENTITY_ID_RE = re.compile(
+    r"\b(?:Creating\s+ID=|Updating\s+Entity=|Entity=|(?<!\w)id=)(\d+)\b|\"entity_id\"\s*:\s*(\d+)"
+)
+_HAS_CARD_IDENTITY_RE = re.compile(r"\b(?:CardID|cardId)=[^\s\]]+|\bentityName=.*?\sid=\d+|\"card_?[Ii]d\"\s*:\s*\"[^\"]+\"")
+_CARD_ID_UPPER_RE = re.compile(r"\bCardID=[^\s\]]+")
+_CARD_ID_CAMEL_RE = re.compile(r"\bcardId=[^\s\]]+")
+_ENTITY_NAME_RE = re.compile(r"\bentityName=.*?(?=\s+id=\d+)")
+_JSON_CARD_ID_RE = re.compile(r"\"card_?[Ii]d\"\s*:\s*\"[^\"]+\"")
+_PUBLIC_ZONE_IN_LINE_RE = re.compile(r"\bzone=(?:PLAY|GRAVEYARD)\b")
+
 
 def env_debug_enabled() -> bool:
     raw = os.environ.get("HS_COPILOT_DEBUG_LOG", "").strip().lower()
@@ -92,6 +105,76 @@ def _redact_common(text: str) -> str:
     text = _TAG_CHANGE_PLAYER_RE.sub(r"\1<PLAYER>\3", text)
     text = _BATTLETAG_RE.sub("<PLAYER>", text)
     return text
+
+
+def _redact_card_identity(text: str) -> str:
+    """Replace card identities on concealed Power.log records with <CONCEALED>."""
+    text = _CARD_ID_UPPER_RE.sub("CardID=<CONCEALED>", text)
+    text = _CARD_ID_CAMEL_RE.sub("cardId=<CONCEALED>", text)
+    text = _ENTITY_NAME_RE.sub("entityName=<CONCEALED>", text)
+    text = _JSON_CARD_ID_RE.sub('"card_id":"<CONCEALED>"', text)
+    return text
+
+
+def _extract_entity_id(text: str) -> int | None:
+    match = _ENTITY_ID_RE.search(text)
+    if not match:
+        return None
+    raw = match.group(1) or match.group(2)
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_card_id(text: str) -> str | None:
+    match = _CARD_ID_UPPER_RE.search(text)
+    if match:
+        val = match.group(0).split("=", 1)[1].strip()
+        if val and val != "<CONCEALED>":
+            return val
+    match = _CARD_ID_CAMEL_RE.search(text)
+    if match:
+        val = match.group(0).split("=", 1)[1].strip()
+        if val and val != "<CONCEALED>":
+            return val
+    return None
+
+
+def _is_entity_identity_public(adapter: Any, eid: int | None, expected_card_id: str | None = None) -> bool:
+    """Mirror StreamingStateAdapter's public-information visibility policy."""
+    if adapter is None or eid is None:
+        return False
+    invalid_show = getattr(adapter, "_invalid_show", None)
+    if invalid_show is not None:
+        try:
+            raw_ent = getattr(invalid_show, "entity", None)
+            if raw_ent == eid or getattr(raw_ent, "id", None) == eid:
+                return False
+        except Exception:
+            pass
+    my_pid = getattr(adapter, "_my_player_id", None)
+    if my_pid is None:
+        return False
+    concealed = getattr(adapter, "_concealed_ids", ())
+    tags = getattr(adapter, "_entity_tags", {}).get(eid)
+    if not tags:
+        # Compact JSON replays may populate instances without _entity_tags.
+        inst = getattr(getattr(adapter, "instances", None), "cards", {}).get(eid)
+        if inst is None:
+            return False
+        if inst.controller == "me":
+            return bool(inst.card_id) and (expected_card_id is None or inst.card_id == expected_card_id)
+        return eid not in concealed and inst.zone in {"PLAY", "GRAVEYARD"}
+    controller = tags.get(T.CONTROLLER)
+    if controller is None:
+        return False
+    accepted_card = getattr(adapter, "_entity_cards", {}).get(eid)
+    if expected_card_id is not None and accepted_card != expected_card_id:
+        return False
+    if controller == my_pid:
+        return bool(accepted_card)
+    return eid not in concealed and tags.get(T.ZONE) in (Zone.PLAY, Zone.GRAVEYARD)
 
 
 def sanitize_log_line(line: str, *, source: str = "Power.log") -> str:
@@ -249,6 +332,7 @@ class TrackerDebugLogger:
         max_recent_events: int = 30,
         max_file_bytes: int = 5 * 1024 * 1024,
         max_daily_bytes: int = 20 * 1024 * 1024,
+        retry_backoff_seconds: float = 5.0,
     ) -> None:
         self._lock = threading.Lock()
         self._log_dir = log_dir
@@ -259,12 +343,15 @@ class TrackerDebugLogger:
         self._max_recent_events = max(5, int(max_recent_events))
         self._max_file_bytes = max(1024, int(max_file_bytes))
         self._max_daily_bytes = max(self._max_file_bytes, int(max_daily_bytes))
+        self._retry_backoff_seconds = max(0.0, float(retry_backoff_seconds))
 
         self._line_seq = 0
         self._event_seq = 0
         self._recent_lines: deque[dict[str, Any]] = deque(maxlen=self._max_recent_lines)
+        self._pending_entity_entry: dict[str, Any] | None = None
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=self._max_recent_events)
         self._seen_signatures: set[tuple[Any, ...]] = set()
+        self._retry_after: dict[tuple[Any, ...], float] = {}
         self._current_scope: tuple[int, str | None] | None = None
         self._was_exact = False
         self._mid_packet_streak = 0
@@ -316,13 +403,17 @@ class TrackerDebugLogger:
         self._enabled = enabled
         if not enabled:
             self._recent_lines.clear()
+            self._pending_entity_entry = None
             self._seen_signatures.clear()
+            self._retry_after.clear()
             self._current_scope = None
             self._was_exact = False
             self._mid_packet_streak = 0
             self._last_write_error = None
         elif changed:
+            self._pending_entity_entry = None
             self._seen_signatures.clear()
+            self._retry_after.clear()
             self._current_scope = None
             self._was_exact = False
             self._mid_packet_streak = 0
@@ -336,7 +427,31 @@ class TrackerDebugLogger:
         from app.knowledge.paths import get_database_path
         return get_database_path().parent / "debug_logs"
 
-    def observe_line(self, source: str, line: str, *, spectating: bool = False) -> None:
+    def _finalize_pending_entity_locked(self, adapter: Any, *, force: bool = False) -> None:
+        pending = self._pending_entity_entry
+        if pending is None or adapter is None:
+            return
+        eid = pending.get("eid")
+        if not force and getattr(adapter, "_active_inline_entity", None) == eid:
+            # Inline packet still receiving trailing tags; only finalize once the packet ends.
+            return
+        # Inline entity packet has closed: confirm or scrub based on final adapter visibility.
+        if not pending.get("scrubbed"):
+            if _is_entity_identity_public(adapter, eid, pending.get("expected_card_id")):
+                pending["confirmed_public"] = True
+            else:
+                pending["line"] = _redact_card_identity(pending["line"])
+                pending["scrubbed"] = True
+        self._pending_entity_entry = None
+
+    def observe_line(
+        self,
+        source: str,
+        line: str,
+        *,
+        spectating: bool = False,
+        adapter: Any = None,
+    ) -> None:
         if not self._enabled or spectating or not line.lstrip("\ufeff").strip():
             return
         if source == "Power.log" and _is_low_signal_power_line(line):
@@ -347,14 +462,61 @@ class TrackerDebugLogger:
             cleaned = sanitize_log_line(line, source=source)
             if not cleaned:
                 return
+            is_header = source == "Power.log" and bool(_PACKET_HEADER_RE.search(cleaned))
+            if source == "Power.log" and adapter is not None:
+                self._finalize_pending_entity_locked(adapter, force=is_header)
+            entry: dict[str, Any] = {"seq": 0, "src": source, "line": cleaned}
+            if source == "Power.log" and _HAS_CARD_IDENTITY_RE.search(cleaned):
+                eid = _extract_entity_id(cleaned)
+                expected_card_id = _extract_card_id(cleaned)
+                if adapter is not None:
+                    if is_header:
+                        # Defer final public confirmation until trailing tags of this packet complete,
+                        # so PLAY reveals stay readable while hidden/disputed reveals are scrubbed.
+                        entry["eid"] = eid
+                        entry["expected_card_id"] = expected_card_id
+                        entry["confirmed_public"] = False
+                        self._pending_entity_entry = entry
+                    elif _is_entity_identity_public(adapter, eid, expected_card_id):
+                        entry["confirmed_public"] = True
+                    else:
+                        cleaned = _redact_card_identity(cleaned)
+                        entry["line"] = cleaned
+                        entry["scrubbed"] = True
+                else:
+                    entry["eid"] = eid
+                    entry["expected_card_id"] = expected_card_id
+                    entry["confirmed_public"] = False
             self._line_seq += 1
-            self._recent_lines.append({"seq": self._line_seq, "src": source, "line": cleaned})
+            entry["seq"] = self._line_seq
+            self._recent_lines.append(entry)
+
+    def _public_recent_lines_locked(self, adapter: Any) -> list[dict[str, Any]]:
+        """Project buffered lines to public-only records, scrubbing any unconfirmed/concealed identities."""
+        self._finalize_pending_entity_locked(adapter)
+        projected: list[dict[str, Any]] = []
+        for entry in self._recent_lines:
+            line = entry["line"]
+            if (
+                entry["src"] == "Power.log"
+                and not entry.get("confirmed_public")
+                and not entry.get("scrubbed")
+                and _HAS_CARD_IDENTITY_RE.search(line)
+            ):
+                eid = entry.get("eid")
+                if not _is_entity_identity_public(adapter, eid, entry.get("expected_card_id")) and not (
+                    eid is None and _PUBLIC_ZONE_IN_LINE_RE.search(line)
+                ):
+                    line = _redact_card_identity(line)
+            projected.append({"seq": entry["seq"], "src": entry["src"], "line": line})
+        return projected
 
     def _reset_match_scope_locked(self, draw_epoch: int, match_id: str | None) -> tuple[int, str | None]:
         scope = (draw_epoch, match_id)
         if scope != self._current_scope:
             self._current_scope = scope
             self._seen_signatures.clear()
+            self._retry_after.clear()
             self._was_exact = False
             self._mid_packet_streak = 0
         return scope
@@ -400,6 +562,7 @@ class TrackerDebugLogger:
     def _write_record_locked(
         self,
         *,
+        adapter: Any,
         kind: str,
         reason: str,
         category: str,
@@ -433,7 +596,7 @@ class TrackerDebugLogger:
             "deck_diagnostics": deck_diag,
             "log_status": log_status or {},
             "snapshot": snapshot,
-            "recent_lines": list(self._recent_lines),
+            "recent_lines": self._public_recent_lines_locked(adapter),
         }
         serialized = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
         payload_bytes = len(serialized.encode("utf-8"))
@@ -498,6 +661,7 @@ class TrackerDebugLogger:
         with self._lock:
             if not self._enabled:
                 return []
+            self._finalize_pending_entity_locked(adapter)
             state = adapter.state
             match_id = state.match_id
             scope = self._reset_match_scope_locked(int(getattr(adapter, "draw_epoch", 0)), match_id)
@@ -538,6 +702,9 @@ class TrackerDebugLogger:
                 self._mid_packet_streak += 1
             else:
                 self._mid_packet_streak = 0
+
+            deck_exact_lost_sig: tuple[Any, ...] | None = None
+            clear_was_exact_without_lost_event = False
 
             # Defer consistency checks when Power.log flushed mid-entity/mid-block
             # across a poll boundary; still evaluate if stuck for > _MID_PACKET_DEFER_LIMIT polls.
@@ -619,14 +786,16 @@ class TrackerDebugLogger:
                         reasons.append("exact_lost")
                     reasons_key = tuple(sorted(set(reasons)))
                     if not (specific_deck_reasons and set(reasons_key) <= specific_deck_reasons):
+                        deck_exact_lost_sig = ("deck_exact_lost", scope, reasons_key)
                         anomalies.append((
-                            ("deck_exact_lost", scope, reasons_key),
+                            deck_exact_lost_sig,
                             "deck_exact_lost",
                             "deck",
                             f"牌库精确计数降级：{'、'.join(reasons_key)}",
                             {"reasons": list(reasons_key)},
                         ))
-                    self._was_exact = False
+                    else:
+                        clear_was_exact_without_lost_event = True
 
                 if adapter.has_zone_snapshot and deck_diag["unassigned_zones"]:
                     zones = tuple(deck_diag["unassigned_zones"])
@@ -673,15 +842,22 @@ class TrackerDebugLogger:
                             },
                         ))
 
-            new_anomalies = [item for item in anomalies if item[0] not in self._seen_signatures]
+            now_mono = time.monotonic()
+            new_anomalies = [
+                item for item in anomalies
+                if item[0] not in self._seen_signatures and now_mono >= self._retry_after.get(item[0], 0.0)
+            ]
             if not new_anomalies:
+                if clear_was_exact_without_lost_event:
+                    self._was_exact = False
                 return []
 
             snapshot = self._build_snapshot(adapter, mode_adapter)
             written: list[dict[str, Any]] = []
+            written_sigs: set[tuple[Any, ...]] = set()
             for signature, reason, category, summary, details in new_anomalies:
-                self._seen_signatures.add(signature)
                 entry = self._write_record_locked(
+                    adapter=adapter,
                     kind="auto",
                     reason=reason,
                     category=category,
@@ -695,7 +871,17 @@ class TrackerDebugLogger:
                     turn=state.turn,
                 )
                 if entry is not None:
+                    self._seen_signatures.add(signature)
+                    self._retry_after.pop(signature, None)
+                    written_sigs.add(signature)
                     written.append(entry)
+                else:
+                    self._retry_after[signature] = time.monotonic() + self._retry_backoff_seconds
+
+            if (deck_exact_lost_sig is not None and deck_exact_lost_sig in written_sigs) or (
+                clear_was_exact_without_lost_event and written
+            ):
+                self._was_exact = False
             return written
 
     def record_poll_exception(
@@ -715,12 +901,13 @@ class TrackerDebugLogger:
             match_id = state.match_id
             scope = self._reset_match_scope_locked(int(getattr(adapter, "draw_epoch", 0)), match_id)
             sig = ("poll_exception", scope, exc_type)
-            if sig in self._seen_signatures:
+            now_mono = time.monotonic()
+            if sig in self._seen_signatures or now_mono < self._retry_after.get(sig, 0.0):
                 return None
-            self._seen_signatures.add(sig)
             deck_diag, _, _, _, _ = _deck_diagnostics(adapter, mode_adapter, log_status=log_status)
             snapshot = self._build_snapshot(adapter, mode_adapter)
-            return self._write_record_locked(
+            entry = self._write_record_locked(
+                adapter=adapter,
                 kind="auto",
                 reason="poll_exception",
                 category="other",
@@ -733,6 +920,12 @@ class TrackerDebugLogger:
                 match_id=match_id,
                 turn=state.turn,
             )
+            if entry is not None:
+                self._seen_signatures.add(sig)
+                self._retry_after.pop(sig, None)
+            else:
+                self._retry_after[sig] = time.monotonic() + self._retry_backoff_seconds
+            return entry
 
     def record_manual(
         self,
@@ -759,6 +952,7 @@ class TrackerDebugLogger:
             label = CATEGORY_LABELS[category]
             summary = f"手动标记（{label}）" + (f"：{cleaned_note[:40]}" if cleaned_note else "")
             entry = self._write_record_locked(
+                adapter=adapter,
                 kind="manual",
                 reason="manual_report",
                 category=category,

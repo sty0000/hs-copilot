@@ -557,3 +557,106 @@ def test_real_power_log_mid_packet_distinguishes_root_packet_tree_from_open_bloc
     assert logger.inspect_poll(adapter, modes, log_status=live_status) == []
     assert logger._mid_packet_streak == 0
     assert not debug_dir.exists()
+
+
+def test_concealed_opponent_identities_scrubbed_from_recent_lines(monkeypatch, tmp_path):
+    """Ensure opponent concealed CardIDs (including post-return & disputed SHOW_ENTITY) never leak into recent_lines."""
+    logs_dir = tmp_path / "hs-logs"
+    session = logs_dir / "Hearthstone_2027_01_01_13_00_00"
+    session.mkdir(parents=True)
+    debug_dir = tmp_path / "debug_logs"
+    monkeypatch.setenv("HS_LOGS_DIR", str(logs_dir))
+
+    power = session / "Power.log"
+    power.write_text(
+        "\n".join([
+            "D 12:00:00.0000000 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:00:00.0000001 GameState.DebugPrintPower() -     GameEntity EntityID=1",
+            "D 12:00:00.0000002 GameState.DebugPrintPower() -     Player EntityID=2 PlayerID=1 GameAccountId=[hi=1 lo=1]",
+            "D 12:00:00.0000003 GameState.DebugPrintPower() -     Player EntityID=3 PlayerID=2 GameAccountId=[hi=2 lo=0]",
+            # Own visible card in HAND -> stays readable
+            "D 12:00:00.0000004 GameState.DebugPrintPower() -     FULL_ENTITY - Creating ID=10 CardID=OWN_PUBLIC_CARD",
+            "D 12:00:00.0000005 GameState.DebugPrintPower() -         tag=CONTROLLER value=1",
+            "D 12:00:00.0000006 GameState.DebugPrintPower() -         tag=ZONE value=HAND",
+            # Opponent card created with CardID in hidden HAND -> retroactively scrubbed when packet finishes
+            "D 12:00:00.0000007 GameState.DebugPrintPower() -     FULL_ENTITY - Creating ID=40 CardID=OPP_HIDDEN_HAND_SECRET",
+            "D 12:00:00.0000008 GameState.DebugPrintPower() -         tag=CONTROLLER value=2",
+            "D 12:00:00.0000009 GameState.DebugPrintPower() -         tag=ZONE value=HAND",
+            # Opponent card played onto board (PUBLIC), then bounced to HAND, then SHOW_ENTITY with PRIVATE_AFTER_RETURN
+            "D 12:00:00.0000010 GameState.DebugPrintPower() -     FULL_ENTITY - Creating ID=41 CardID=",
+            "D 12:00:00.0000011 GameState.DebugPrintPower() -         tag=CONTROLLER value=2",
+            "D 12:00:00.0000012 GameState.DebugPrintPower() -         tag=ZONE value=HAND",
+            "D 12:00:00.0000013 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=41 EffectCardId= EffectIndex=0 Target=0 SubOption=-1",
+            "D 12:00:00.0000014 GameState.DebugPrintPower() -     SHOW_ENTITY - Updating Entity=41 CardID=PUBLIC_BOARD_CARD",
+            "D 12:00:00.0000015 GameState.DebugPrintPower() -         tag=ZONE value=PLAY",
+            "D 12:00:00.0000016 GameState.DebugPrintPower() -     TAG_CHANGE Entity=41 tag=ZONE value=PLAY",
+            "D 12:00:00.0000017 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:00.0000018 GameState.DebugPrintPower() -     HIDE_ENTITY - Entity=41 tag=ZONE value=HAND",
+            "D 12:00:00.0000019 GameState.DebugPrintPower() -     TAG_CHANGE Entity=41 tag=ZONE value=HAND",
+            "D 12:00:00.0000020 GameState.DebugPrintPower() -     SHOW_ENTITY - Updating Entity=41 CardID=PRIVATE_AFTER_RETURN",
+            "D 12:00:00.0000021 GameState.DebugPrintPower() -         tag=ZONE_POSITION value=1",
+            # Disputed SHOW_ENTITY whose visibility is withdrawn by a conflicting trailing CONTROLLER tag
+            "D 12:00:00.0000022 GameState.DebugPrintPower() -     SHOW_ENTITY - Updating Entity=10 CardID=DISPUTED_SECRET_REVEAL",
+            "D 12:00:00.0000023 GameState.DebugPrintPower() -         tag=CONTROLLER value=2",
+            "D 12:00:00.0000024 GameState.DebugPrintPower() - TAG_CHANGE Entity=1 tag=TURN value=2",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    adapter = StreamingStateAdapter()
+    modes = LogModeAdapter()
+    logger = TrackerDebugLogger(log_dir=debug_dir, enabled=True)
+    live = LiveLogs(HearthstoneLogWatcher(), adapter, modes, debug_logger=logger)
+    asyncio.run(live.poll())
+
+    logger.record_manual(adapter, modes, category="hand", note="check concealment", log_status=live.status())
+    raw = "\n".join(p.read_text(encoding="utf-8") for p in debug_dir.glob("tracker_debug_*.jsonl"))
+    for concealed in ("OPP_HIDDEN_HAND_SECRET", "PRIVATE_AFTER_RETURN", "DISPUTED_SECRET_REVEAL"):
+        assert concealed not in raw, f"Concealed identity leaked: {concealed}"
+    assert "CardID=<CONCEALED>" in raw
+    assert "OWN_PUBLIC_CARD" in raw
+    assert "PUBLIC_BOARD_CARD" in raw
+
+
+def test_transient_write_failure_retries_and_deduplicates_only_after_success(monkeypatch, tmp_path):
+    """A transient filesystem error must NOT permanently suppress an anomaly or poll exception."""
+    debug_dir = tmp_path / "debug_logs"
+    logger = TrackerDebugLogger(log_dir=debug_dir, enabled=True, retry_backoff_seconds=0.01)
+    adapter, modes = _make_active_adapter()
+    live_status = {"connected": True, "status": "live", "last_event_at": 100.0, "stale_after_seconds": 30}
+
+    # Establish exactness first, then introduce deck_size_mismatch
+    assert logger.inspect_poll(adapter, modes, log_status=live_status) == []
+    adapter.state.deck_size = 28
+
+    orig_open = Path.open
+    fail_writes = {"fail": True}
+
+    def flaky_open(self, mode="r", *args, **kwargs):
+        if "a" in str(mode) and fail_writes["fail"]:
+            raise OSError("temporary disk busy")
+        return orig_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", flaky_open)
+
+    # First attempt fails to write -> NOT marked seen, dropped_count increments
+    assert logger.inspect_poll(adapter, modes, log_status=live_status) == []
+    assert logger.status()["dropped_count"] == 1
+    assert logger.status()["auto_count"] == 0
+
+    # Poll exception also fails to write -> NOT permanently suppressed
+    assert logger.record_poll_exception("OSError", adapter, modes, log_status=live_status) is None
+    assert logger.status()["dropped_count"] == 2
+
+    # Recover filesystem and wait past tiny backoff -> both now succeed and then deduplicate!
+    fail_writes["fail"] = False
+    import time as _time
+    _time.sleep(0.02)
+
+    retried = logger.inspect_poll(adapter, modes, log_status=live_status)
+    assert [item["reason"] for item in retried] == ["deck_size_mismatch"]
+    assert logger.inspect_poll(adapter, modes, log_status=live_status) == []
+
+    retried_exc = logger.record_poll_exception("OSError", adapter, modes, log_status=live_status)
+    assert retried_exc is not None and retried_exc["reason"] == "poll_exception"
+    assert logger.record_poll_exception("OSError", adapter, modes, log_status=live_status) is None
